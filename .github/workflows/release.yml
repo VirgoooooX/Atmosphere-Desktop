@@ -18,7 +18,8 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $v = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
-          if ($env:GITHUB_REF_NAME -cne "v$v") { throw 'Version mismatch' }
+          # A verification tag runs the same build without creating a release.
+          if ($env:GITHUB_REF_NAME -cnotin @("v$v", "v$v-verify")) { throw 'Version mismatch' }
           $section = (Get-Content CHANGELOG.md -Raw) -csplit '(?m)(?=^## )' |
               Where-Object { $_.StartsWith("## v$v · ") }
           if (@($section).Count -ne 1) { throw 'Missing or duplicate changelog section' }
@@ -33,6 +34,7 @@ jobs:
           Copy-Item target/release/Atmosphere.exe $name
           "$((Get-FileHash $name -Algorithm SHA256).Hash)  $name" | Set-Content "$name.sha256" -Encoding ascii
       - name: Publish executable and checksum
+        if: ${{ !endsWith(github.ref_name, '-verify') }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
