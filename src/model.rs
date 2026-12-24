@@ -24,7 +24,7 @@ pub const PICKS: [&str; 20] = [
     "春雨绵绵",
     "春风花落",
     "春山月夜",
-    "夏日晴空",
+    "盛夏晴空",
     "夏日多云",
     "盛夏雷雨",
     "雨后彩虹",
@@ -94,7 +94,7 @@ impl Scene {
         }
     }
 }
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub always: bool,
@@ -120,15 +120,58 @@ pub fn read_package(name: &str) -> Result<Vec<u8>, String> {
     file.take((64 << 20) + 1)
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
-    crate::pack::parse(&data)?;
     Ok(data)
 }
-pub fn package(id: &str) -> Result<Vec<u8>, String> {
-    if id.is_empty() || id.len() > 48 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == 45) {
+fn valid_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 48 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == 45)
+}
+
+fn package_entry(id: &str) -> Result<(crate::pack::Manifest, Vec<u8>), String> {
+    if !valid_id(id) {
         return Err("场景 ID 无效".into());
     }
-    read_package(&path(&format!("scene-{id}.atmos")).to_string_lossy())
+    let data = read_package(&path(&format!("scene-{id}.atmos")).to_string_lossy())?;
+    let m = crate::pack::parse(&data)?.0;
+    if !m.id.eq_ignore_ascii_case(id) {
+        return Err("场景文件与 ID 不匹配".into());
+    }
+    Ok((m, data))
 }
+
+pub fn package(id: &str) -> Result<Vec<u8>, String> {
+    package_entry(id).map(|(_, data)| data)
+}
+
+// Only scan on demand. Keep damaged entries visible so they can be removed.
+pub fn installed() -> Result<Vec<(String, String)>, String> {
+    let mut entries = Vec::new();
+    let files = match fs::read_dir(path("")) {
+        Ok(files) => files,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+        Err(e) => return Err(e.to_string()),
+    };
+    for file in files.flatten() {
+        let name = file.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix("scene-"))
+            .and_then(|s| s.strip_suffix(".atmos"))
+            .filter(|s| valid_id(s))
+        else {
+            continue;
+        };
+        if !file.file_type().is_ok_and(|f| f.is_file()) {
+            continue;
+        }
+        let label = package_entry(id)
+            .map(|(m, _)| format!("{} · v{} ({id})", m.name.replace('&', "&&"), m.version))
+            .unwrap_or_else(|_| format!("{id} · 无法读取"));
+        entries.push((id.to_owned(), label));
+    }
+    entries.sort();
+    Ok(entries)
+}
+
 pub fn save(file: &str, data: &[u8]) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::*;
     fs::create_dir_all(path(""))?;
@@ -141,12 +184,30 @@ pub fn save(file: &str, data: &[u8]) -> std::io::Result<()> {
             MOVEFILE_REPLACE_EXISTING,
         ) == 0
         {
-            return Err(std::io::Error::last_os_error());
+            let error = std::io::Error::last_os_error();
+            let _ = fs::remove_file(tmp);
+            return Err(error);
         }
     }
     Ok(())
 }
 impl Config {
+    pub fn store(&self) -> Result<(), String> {
+        let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        save("settings.json", &data).map_err(|e| e.to_string())
+    }
+
+    pub fn forget_package(&mut self, id: &str) {
+        for scene in std::iter::once(&mut self.common)
+            .chain(self.screens.values_mut())
+            .chain(&mut self.favorites)
+        {
+            if scene.package.eq_ignore_ascii_case(id) {
+                scene.package.clear();
+            }
+        }
+    }
+
     pub fn load() -> Self {
         let mut cfg: Self = fs::read(path("settings.json"))
             .ok()
@@ -179,25 +240,27 @@ impl Config {
     pub fn forecast(&self) -> Option<&Forecast> {
         self.cache.as_ref().filter(|c| {
             Some(&c.city) == self.city.as_ref()
-                && Utc::now().timestamp().saturating_sub(c.at) < 86400
+                && Utc::now().timestamp().saturating_sub(c.at) < 7200
         })
     }
 }
 #[derive(Default, Clone)]
 pub struct Simulation {
     pub elapsed: f64,
-    pub params: [f32; 24],
+    pub params: [f32; 32],
     pub initialized: bool,
     seed: u32,
+    surface: f32,
+    residue: f32,
 }
 impl Simulation {
     pub fn tick(&mut self, scene: &Scene, cfg: &Config, dt: f32) {
         if !self.initialized {
-            self.seed = Utc::now().timestamp() as u32;
+            self.seed = Utc::now().timestamp_millis() as u32;
         }
         self.elapsed += dt as f64;
         let t = self.elapsed as f32;
-        let mut target = [0.; 24];
+        let mut target = [0.; 32];
         let forecast = cfg.forecast();
         let offset = cfg
             .cache
@@ -209,11 +272,19 @@ impl Simulation {
         let now = Utc::now().naive_utc() + chrono::Duration::seconds(offset as _);
         let date = scene.date.unwrap_or(now.date());
         let random = scene.mode == 3;
-        let seed = ((self.elapsed / 300.) as u32)
-            .wrapping_add(self.seed)
-            .wrapping_mul(2654435761);
         let flow = scene.mode == 1;
-        let season = if random {
+        let cycle = t * 4. / scene.day.max(60) as f32;
+        let index = cycle as usize % 4;
+        let part = cycle.fract();
+        let epoch = if flow {
+            cycle as u32
+        } else {
+            (self.elapsed / scene.day.max(1) as f64) as u32 * u32::from(scene.day != 0)
+        };
+        let seed = self.seed.wrapping_add(epoch).wrapping_mul(2654435761);
+        let season = if flow {
+            [1, 0, 2, 3][index]
+        } else if random {
             seed % 4
         } else if scene.season > 0 {
             (scene.season - 1).min(3) as u32
@@ -221,12 +292,12 @@ impl Simulation {
             [3, 3, 1, 1, 1, 0, 0, 0, 2, 2, 2, 3][date.month0() as usize]
         };
         if flow {
-            let f = (t / 90.) % 4.;
-            let i = f.floor() as usize;
-            let order = [1, 0, 2, 3, 1];
-            target[4 + order[i]] = 1. - f.fract();
-            target[4 + order[i + 1]] = f.fract();
-        } else if scene.season == 0 && !random && scene.mode == 0 {
+            let x = (4. * part - 3.).max(0.);
+            let fade = x * x * (3. - 2. * x);
+            target[5] = [1. - fade, 0., 0., fade][index];
+            target[6] = [0., fade, 1. - fade, 0.][index];
+            target[7] = if index >= 2 { 1. } else { 0. };
+        } else if scene.season == 0 && !random && (scene.mode == 0 || scene.date.is_some()) {
             let ramp = |a, b| {
                 let day =
                     |md: u32| NaiveDate::from_ymd_opt(date.year(), md / 100, md % 100).unwrap();
@@ -237,12 +308,16 @@ impl Simulation {
             target[5] = ramp(210, 405) * (1. - ramp(420, 601));
             target[6] = ramp(901, 1028) * (1. - ramp(1112, 1231));
             let winter = date.month() * 100 + date.day();
-            target[if !(405..1112).contains(&winter) { 7 } else { 4 }] = 1. - target[5] - target[6];
+            if !(405..1112).contains(&winter) {
+                target[7] = 1.;
+            } else {
+                target[4] = 1.;
+            }
         } else {
             target[4 + season as usize] = 1.
         }
         let hour = if random {
-            ((seed >> 8) % 24) as f32
+            ((seed >> 8) % 1440) as f32 / 60.
         } else {
             scene.hour.unwrap_or_else(|| {
                 if scene.mode == 2 {
@@ -252,97 +327,288 @@ impl Simulation {
                 }
             })
         };
-        let hour = if scene.day > 0 {
+        let hour = if flow {
+            ((part * 1440. + 720.) % 1440.).floor() / 60.
+        } else if scene.day > 0 && !random {
             (scene.hour.unwrap_or(0.) + t * 24. / scene.day as f32) % 24.
         } else {
             hour
         };
-        let (lat, lon) = cfg
-            .city
-            .as_ref()
-            .map(|c| (c.latitude as f32, c.longitude as f32))
-            .unwrap_or((31.5, offset as f32 / 240.));
-        let solar = hour + lon / 15. - offset as f32 / 3600.;
-        let decl = (23.44 * ((date.ordinal() as f32 - 81.) * 0.0172).sin()).to_radians();
-        let angle = (solar - 12.) * std::f32::consts::PI / 12.;
-        let lat = lat.to_radians();
-        let elevation = lat.sin() * decl.sin() + lat.cos() * decl.cos() * angle.cos();
-        target[8] = ((0.08 - elevation) * 5.).clamp(0., 1.);
-        target[16] = 0.5 + angle.sin() * 0.43;
-        target[17] = 0.45 - elevation * 0.38;
-        let phase = scene.phase.unwrap_or_else(|| {
-            ((date
-                .signed_duration_since(NaiveDate::from_ymd_opt(2000, 1, 6).unwrap())
-                .num_days() as f64
-                / 29.53059)
-                .rem_euclid(1.)) as f32
-        });
-        target[20] = phase;
-        let ma = if scene.pick != 0 && target[8] > 0.5 {
-            angle - std::f32::consts::PI
-        } else {
-            angle - phase * std::f32::consts::TAU
-        };
-        target[18] = 0.5 + ma.sin() * 0.43;
-        target[19] = 0.45 - 0.36 * (lat.sin() * decl.sin() + lat.cos() * decl.cos() * ma.cos());
-        let k = if random {
-            ((seed >> 16) % 14) as u8
+        let k = if (random || flow) && scene.kind == 0 {
+            let choices: &[u8] = match season {
+                0 => &[0, 1, 2, 3, 4, 5, 6, 7, 8],
+                1 => &[0, 1, 2, 3, 4, 5, 6],
+                2 => &[0, 1, 2, 3, 4, 5, 6, 9],
+                _ => &[0, 1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 13],
+            };
+            choices[(seed >> 16) as usize % choices.len()]
         } else if scene.kind != 0 {
             (scene.kind - 1).min(13)
         } else if scene.mode == 2 {
             0
         } else {
-            forecast.map(|f| f.kind.min(13)).unwrap_or_else(|| {
-                [0, 1, 2, 3, 4, if season == 3 { 10 } else { 5 }]
-                    [(date.ordinal() as usize + now.hour() as usize / 4) % 6]
-            })
+            forecast.map(|f| f.kind.min(13)).unwrap_or(4)
         };
-        target[9] = [
-            0., 0.10, 0.20, 0.35, 0.22, 0.40, 0.45, 0.50, 0.56, 0.40, 0.45, 0.50, 0.58, 0.48,
-        ][k as usize];
-        target[10] = if k == 4 { 1. } else { 0. };
-        target[12] = match k {
-            5 => 0.22,
-            6 => 0.5,
-            7 | 8 => 1.,
-            13 => 0.42,
-            _ => 0.,
-        };
-        target[13] = match k {
-            9 => 0.17,
-            10 => 0.42,
-            11 | 13 => 0.72,
-            12 => 1.,
-            _ => 0.,
-        };
-        target[14] = if k == 12 {
-            0.78
+        // solar.js: simulated days have fixed 06/18 edges. Presets are relative to sunrise/sunset.
+        let pick = scene.pick.min(20) as usize;
+        let live = scene.kind == 0 && scene.mode == 0;
+        let meteo = forecast.filter(|_| live);
+        let staged = pick > 0 && scene.day == 0 && scene.hour == Scene::preset(pick - 1).hour;
+        let manual = scene.day > 0 || scene.hour.is_some() && !staged || random || flow;
+        let [rise, set] = if manual {
+            [360., 1080.]
         } else {
-            0.12 + 0.08 * (t * 0.18).sin()
+            meteo
+                .and_then(|f| f.daylight)
+                .unwrap_or(if (5..=8).contains(&now.month()) {
+                    [312., 1140.]
+                } else {
+                    [408., 1032.]
+                })
         };
-        target[15] = match scene.pick {
-            1 | 19 => 0.75,
-            9 => 0.68,
-            _ => target[12],
+        let minutes = if staged {
+            match pick {
+                1 | 11 | 16 => rise,
+                19 => rise + 48.,
+                12 => set - 28.,
+                14 => set,
+                5 | 10 | 15 | 20 => set + 120.,
+                _ => (rise + set) * 0.5,
+            }
+        } else {
+            hour * 60.
         };
-        target[21] = if k == 8 { 1. } else { 0. };
-        target[23] = scene.pick as f32;
-        let depth = match scene.pick {
+        let edge = (minutes - rise).min(set - minutes);
+        let morning = minutes <= (rise + set) * 0.5;
+        let smooth = |x: f32| {
+            let v = x.clamp(0., 1.);
+            v * v * (3. - 2. * v)
+        };
+        let band = |a, b, c| smooth((edge - a) / (b - a)) * smooth((c - edge) / (c - b));
+        let night = 1. - smooth((edge + 60.) / 105.);
+        let day = ((minutes - rise) / (set - rise).max(1.)).clamp(0., 1.);
+        target[8] = night;
+        target[9] = [
+            0., 0.10, 0.20, 0.35, 0.70, 0.40, 0.45, 0.50, 0.50, 0.40, 0.45, 0.50, 0.50, 0.45,
+        ][k as usize];
+        target[11] = match pick {
+            11 => 0.65 * 0.15,
             16 => 0.85,
+            17 => 0.5,
+            18 => 0.25,
+            19 => 0.32 * 0.15,
             20 => 1.,
-            18 => 0.5,
-            19 => 0.24,
-            _ if scene.kind == 0 && !random => forecast.map(|f| f.depth).unwrap_or(target[13]),
-            _ => target[13],
+            _ => meteo.map(|f| f.depth).unwrap_or(match k {
+                9 => 0.12,
+                10 => 0.5,
+                11 | 12 => 1.,
+                _ => 0.,
+            }),
         };
-        target[11] = depth;
+        target[12] = k as f32;
+        target[13] = match k {
+            1 | 5 | 9 => 1.,
+            7 | 8 | 11 | 12 => 3.,
+            4 if pick == 18 || meteo.is_some() => 3.,
+            _ => 2.,
+        };
+        let simulated = pick == 0 && !live;
+        let [humidity, wind, cloud, visibility] = if simulated {
+            [
+                match k {
+                    0 => 48.,
+                    1 | 2 => 63.,
+                    3 => 72.,
+                    4 => 98.,
+                    _ => 90.,
+                },
+                if k == 4 {
+                    4.
+                } else if target[13] == 3. {
+                    42.
+                } else if k == 1 || k == 2 {
+                    18.
+                } else {
+                    12.
+                },
+                match k {
+                    0 => 0.,
+                    1 => 25.,
+                    2 => 55.,
+                    _ => 100.,
+                },
+                10000.,
+            ]
+        } else {
+            meteo.and_then(|f| f.air).unwrap_or([
+                65.,
+                if live { 8. } else { 9. },
+                if k == 1 || k == 2 { 55. } else { 0. },
+                10000.,
+            ])
+        };
+        let humidity = match pick {
+            1 => 96.,
+            11 => 94.,
+            13 => 92.,
+            18 => 99.,
+            19 => 88.,
+            _ => humidity,
+        };
+        let wind = match pick {
+            1 | 19 => 3.,
+            2 | 10 | 18 => 6.,
+            4 => 22.,
+            5 => 4.,
+            7 => 18.,
+            11 => 2.,
+            13 => 19.,
+            14 => 26.,
+            _ => wind,
+        };
+        let temp = if simulated {
+            match k {
+                9..=12 => -target[13],
+                13 => 1.,
+                _ => [28., 16., 13., 3.][season as usize],
+            }
+        } else if pick > 0 {
+            [
+                12., 20., 14., 18., 13., 30., 27., 24., 23., 25., 2., 6., 11., 13., 16., 6., -2.,
+                -3., 4., -3.,
+            ][pick - 1]
+        } else {
+            meteo
+                .map(|m| m.temp)
+                .unwrap_or(if (9..=12).contains(&k) { -1.5 } else { 3. })
+        };
+        target[10] = smooth((humidity - 25.) / 75.);
+        target[14] = (wind / 20.).clamp(0., 4.);
+        target[15] = match (k, pick) {
+            (13, _) => 0.72,
+            (_, 9) => 0.68,
+            _ => meteo.map_or(0., |f| f.residue),
+        };
+        if simulated {
+            let prev = self.params[12] as u8;
+            let change = !self.initialized || prev != k;
+            if change {
+                if random {
+                    self.surface = 0.;
+                    self.residue = 0.;
+                } else if (5..=8).contains(&prev) || prev == 13 {
+                    self.residue = 0.65;
+                }
+                if (9..=12).contains(&k) {
+                    self.surface = self.surface.max([0.18, 0.52, 0.78, 0.95][(k - 9) as usize]);
+                }
+            }
+            if !random && t.floor() > (t - dt).floor() {
+                if (10..=12).contains(&k) {
+                    self.surface = (self.surface + (target[13] - 1.) * 0.01).min(1.);
+                } else if temp > 0. {
+                    self.surface = (self.surface - (temp / 6.).ceil() * 0.01).max(0.);
+                }
+                self.residue = (self.residue - 0.05).max(0.);
+            }
+            if flow && index == 0 && !(9..=12).contains(&k) {
+                self.surface = self.surface.min((1. - part * 2.).max(0.));
+            }
+            target[11] = self.surface;
+            if !(5..=8).contains(&k) && k != 13 {
+                target[15] = self.residue;
+            }
+        } else {
+            self.surface = target[11];
+            self.residue = target[15];
+        }
+        target[16] = band(-60., -34., -6.);
+        target[17] = band(-30., 0., 32.);
+        if k == 0 && edge < -60. {
+            let lunar = if flow {
+                let year = now.year() + (cycle / 4.) as i32;
+                let day =
+                    NaiveDate::from_ymd_opt(year, 3 + index as u32 * 3, [5, 19, 26, 12][index])
+                        .unwrap_or(date);
+                let days = (day.and_hms_opt(4, 0, 0).unwrap().and_utc().timestamp() as f64
+                    - 946728000.)
+                    / 86400.
+                    + part as f64;
+                crate::moon::local(days, 31.5323, 120.3813)
+            } else if let Some(phase) = if random {
+                Some(seed as f32 / u32::MAX as f32)
+            } else {
+                scene.phase
+            } {
+                let arc =
+                    (0.5 + if morning { 360. + edge } else { -360. - edge } / 720.).clamp(0., 1.);
+                [
+                    0.18 + 0.64 * arc,
+                    0.40 - 0.27 * (std::f32::consts::PI * arc).sin(),
+                    (1. - (phase * std::f32::consts::TAU).cos()) * 0.5,
+                    if phase > 0.5 {
+                        std::f32::consts::PI - 0.35
+                    } else {
+                        0.35
+                    },
+                ]
+            } else {
+                let (lat, lon) = cfg
+                    .city
+                    .as_ref()
+                    .map(|c| (c.latitude, c.longitude))
+                    .unwrap_or((31.5323, 120.3813));
+                let days = (date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() as f64
+                    - offset as f64
+                    + minutes as f64 * 60.
+                    - 946728000.)
+                    / 86400.;
+                crate::moon::local(days, lat, lon)
+            };
+            target[18..22].copy_from_slice(&lunar);
+        }
+        target[23] = if pick == 9 {
+            0.92
+        } else {
+            meteo.map_or(0., |f| f.rainbow)
+        };
+        target[24] = band(-5., 28., 80.);
+        target[25] = (day * std::f32::consts::PI).sin().powi(2);
+        target[26] = if morning { 1. } else { 0. };
+        target[27] = smooth((temp + 12.) / 48.);
+        target[28] = if k >= 3 { 1. } else { cloud / 100. };
+        target[29] = 1. - smooth(visibility / 10000.);
+        target[30] = if pick == 10 || season == 0 && edge < -60. && temp >= 20. && k == 0 {
+            1.
+        } else {
+            0.
+        };
+        target[31] = if pick == 4 || pick == 14 {
+            pick as f32
+        } else if live && edge >= -60. && wind >= 8. && (k == 0 || k == 4 && target[13] < 3.) {
+            match date.month() {
+                3..=5 if (8.0..=26.0).contains(&temp) => 4.,
+                9 if temp < 20. => 14.,
+                10 | 11 if temp <= 22. => 14.,
+                _ => 0.,
+            }
+        } else if pick == 0 && !live && k <= 2 && edge >= -60. && wind >= 8. {
+            match season {
+                1 => 4.,
+                2 => 14.,
+                _ => 0.,
+            }
+        } else {
+            0.
+        };
         if self.initialized {
-            for i in 4..22 {
-                let rate = match i {
-                    11 if scene.pick != 0 => 1.0,
-                    11 => 0.035,
-                    15 => 0.19,
-                    _ => 1.6,
+            for i in [4, 5, 6, 7, 8, 9, 10, 11, 14, 16, 17, 24, 25, 27, 28, 29] {
+                let rate = if i == 11 && live {
+                    0.035
+                } else if scene.day > 0 || flow {
+                    16.
+                } else {
+                    6.
                 };
                 target[i] = self.params[i] + (target[i] - self.params[i]) * (dt * rate).min(1.);
             }
@@ -365,4 +631,95 @@ fn snow_at_night() {
         sim.tick(&Scene::preset(i), &cfg, 0.02);
         assert!(sim.params.iter().all(|v| v.is_finite()));
     }
+}
+
+#[test]
+fn moon_visibility() {
+    let cfg = Config::default();
+    let draw = |scene: &Scene| {
+        let mut sim = Simulation::default();
+        sim.tick(scene, &cfg, 0.);
+        sim.params
+    };
+    for i in 0..20 {
+        let params = draw(&Scene::preset(i));
+        assert_eq!(params[20] > 0., matches!(i, 4 | 9 | 14 | 19));
+    }
+    let mut scene = Scene::preset(14);
+    scene.phase = Some(0.);
+    assert_eq!(draw(&scene)[20], 0.);
+    scene.phase = Some(0.5);
+    scene.kind = 7;
+    assert_eq!(draw(&scene)[20], 0.);
+    scene.kind = 1;
+    scene.hour = Some(12.);
+    assert_eq!(draw(&scene)[20], 0.);
+}
+#[test]
+fn web_moon_wuxi() {
+    let utc = NaiveDate::from_ymd_opt(2026, 12, 24)
+        .unwrap()
+        .and_hms_opt(14, 0, 0)
+        .unwrap()
+        .and_utc();
+    let moon = crate::moon::local(
+        (utc.timestamp() - 946728000) as f64 / 86400.,
+        31.5323,
+        120.3813,
+    );
+    for (v, expected) in moon
+        .into_iter()
+        .zip([0.21554596, 0.1995887, 0.994_922, -4.0549884])
+    {
+        assert!((v - expected).abs() < 0.000002);
+    }
+}
+#[test]
+fn web_cycle() {
+    let scene = Scene {
+        mode: 1,
+        day: 60,
+        ..Default::default()
+    };
+    let mut sim = Simulation::default();
+    for (second, expected) in [
+        (0., [1., 0., 0.]),
+        (15., [0., 0., 0.]),
+        (30., [0., 1., 1.]),
+        (45., [0., 0., 1.]),
+    ] {
+        sim.elapsed = second;
+        sim.initialized = false;
+        sim.tick(&scene, &Default::default(), 0.);
+        assert_eq!(&sim.params[5..8], &expected);
+        assert_eq!(sim.params[8], 0.);
+    }
+}
+
+#[test]
+fn remove_package_preserves_settings() {
+    let custom = Scene {
+        package: "Test".into(),
+        kind: 8,
+        ..Scene::default()
+    };
+    let mut cfg = Config {
+        common: custom.clone(),
+        favorites: vec![custom.clone()],
+        ..Config::default()
+    };
+    cfg.screens.insert("left".into(), custom);
+    cfg.screens.insert(
+        "right".into(),
+        Scene {
+            package: "other".into(),
+            ..Scene::default()
+        },
+    );
+    cfg.forget_package("test");
+    assert!(cfg.common.package.is_empty());
+    assert!(cfg.screens["left"].package.is_empty());
+    assert!(cfg.favorites[0].package.is_empty());
+    assert_eq!(cfg.favorites[0].kind, 8);
+    assert_eq!(cfg.screens["right"].package, "other");
 }

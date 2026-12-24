@@ -104,8 +104,9 @@ pub fn intersects(a: RECT, b: RECT) -> bool {
         && b.left < b.right
         && b.top < b.bottom
 }
-unsafe fn bounds(h: HWND) -> Option<RECT> {
-    if IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
+pub unsafe fn foreground_bounds() -> Option<RECT> {
+    let h = GetForegroundWindow();
+    if h.is_null() || IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
         return None;
     }
     let mut pid = 0;
@@ -137,6 +138,7 @@ unsafe fn bounds(h: HWND) -> Option<RECT> {
         | "Shell_TrayWnd"
         | "Shell_SecondaryTrayWnd"
         | "#32768"
+        | "Microsoft.UI.Content.PopupWindowSiteBridge"
         | "tooltips_class32"
         | "TaskListThumbnailWnd"
         | "NotifyIconOverflowWindow"
@@ -161,19 +163,6 @@ unsafe fn bounds(h: HWND) -> Option<RECT> {
         return None;
     }
     Some(r)
-}
-pub unsafe fn windows() -> Vec<(RECT, String)> {
-    unsafe extern "system" fn collect(h: HWND, p: LPARAM) -> i32 {
-        unsafe {
-            if let Some(r) = bounds(h) {
-                (*(p as *mut Vec<(RECT, String)>)).push((r, class(h)))
-            }
-            1
-        }
-    }
-    let mut v = vec![];
-    EnumWindows(Some(collect), &mut v as *mut _ as _);
-    v
 }
 #[test]
 fn pixel() {

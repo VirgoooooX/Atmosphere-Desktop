@@ -2,7 +2,10 @@
 #![windows_subsystem = "windows"]
 mod desktop;
 mod model;
+mod moon;
+mod particles;
 mod ui;
+mod ui_draw;
 mod weather;
 use model::*;
 use weather::*;
@@ -12,6 +15,7 @@ mod pack;
 use desktop::*;
 use std::{
     ptr::{null, null_mut},
+    rc::Rc,
     sync::atomic::{AtomicU32, Ordering::Relaxed},
     time::{Duration, Instant},
 };
@@ -21,8 +25,36 @@ use windows_sys::Win32::{
     System::{LibraryLoader::*, Power::*, RemoteDesktop::*, Threading::*},
     UI::{Accessibility::*, HiDpi::*, Shell::*, WindowsAndMessaging::*},
 };
+// Allow a full 15 FPS frame plus scheduling jitter, but never replay a long stall.
+const MAX_STEP: f32 = 0.1;
+
+fn frame_step(now: Instant, last: Option<Instant>) -> f32 {
+    last.map_or(0., |p| {
+        now.saturating_duration_since(p).as_secs_f32().min(MAX_STEP)
+    })
+}
+
+#[test]
+fn low_fps_clock() {
+    let start = Instant::now();
+    assert_eq!(frame_step(start, None), 0.);
+    assert_eq!(
+        frame_step(start + Duration::from_secs(60), Some(start)),
+        MAX_STEP
+    );
+    for fps in [15, 30, 60, 90, 120] {
+        let frame = |n| start + Duration::from_secs_f64(n as f64 / fps as f64);
+        let elapsed: f64 = (1..=fps * 60)
+            .map(|i| frame_step(frame(i), Some(frame(i - 1))) as f64)
+            .sum();
+        assert!((elapsed - 60.).abs() < 0.001);
+    }
+}
+
 const TRAY: u32 = WM_APP + 1;
 const ACTION: u32 = WM_APP + 2;
+const RESTORE_TIMER: usize = 1;
+const WM_MOUSELEAVE: u32 = 0x02A3;
 static FLAGS: AtomicU32 = AtomicU32::new(0);
 static DIRTY: AtomicU32 = AtomicU32::new(1);
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
@@ -45,12 +77,130 @@ fn flag(bit: u32, on: bool) {
     }
     DIRTY.store(1, Relaxed);
 }
+unsafe fn panel_ptr(h: HWND) -> Option<&'static mut ui::Panel> {
+    let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut ui::Panel;
+    if p.is_null() { None } else { Some(&mut *p) }
+}
+struct UserDataGuard(HWND);
+impl Drop for UserDataGuard {
+    fn drop(&mut self) {
+        unsafe {
+            SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+        }
+    }
+}
 unsafe extern "system" fn proc(h: HWND, msg: u32, a: usize, b: isize) -> isize {
     unsafe {
         match msg {
+            WM_TIMER if a == RESTORE_TIMER => {
+                KillTimer(h, RESTORE_TIMER);
+                if IsWindowVisible(h) != 0 && IsIconic(h) != 0 {
+                    ShowWindow(h, SW_RESTORE);
+                    SetForegroundWindow(h);
+                }
+            }
+            WM_NCHITTEST => {
+                let mut pt = POINT {
+                    x: b as i16 as i32,
+                    y: (b >> 16) as i16 as i32,
+                };
+                if ScreenToClient(h, &mut pt) != 0
+                    && let Some(panel) = panel_ptr(h)
+                    && panel.caption_at(pt.x as f32, pt.y as f32)
+                {
+                    return HTCAPTION as isize;
+                }
+                return DefWindowProcW(h, msg, a, b);
+            }
+            WM_ERASEBKGND => {
+                if panel_ptr(h).is_some() {
+                    return 1;
+                }
+                return DefWindowProcW(h, msg, a, b);
+            }
+            WM_PAINT => {
+                if let Some(p) = panel_ptr(h) {
+                    let mut ps = PAINTSTRUCT::default();
+                    let hdc = BeginPaint(h, &mut ps);
+                    if !hdc.is_null() {
+                        p.paint(hdc);
+                    }
+                    EndPaint(h, &ps);
+                    return 0;
+                }
+                return DefWindowProcW(h, msg, a, b);
+            }
+            WM_MOUSEMOVE => {
+                if let Some(p) = panel_ptr(h) {
+                    let x = (b & 0xFFFF) as i16 as f32;
+                    let y = ((b >> 16) & 0xFFFF) as i16 as f32;
+                    p.on_mouse_move(x, y);
+                }
+            }
+            WM_MOUSELEAVE => {
+                if let Some(p) = panel_ptr(h) {
+                    p.on_mouse_leave();
+                }
+            }
+            WM_LBUTTONDOWN => {
+                if let Some(p) = panel_ptr(h) {
+                    let x = (b & 0xFFFF) as i16 as f32;
+                    let y = ((b >> 16) & 0xFFFF) as i16 as f32;
+                    p.on_mouse_down(x, y);
+                }
+            }
+            WM_LBUTTONUP => {
+                if let Some(p) = panel_ptr(h) {
+                    let x = (b & 0xFFFF) as i16 as f32;
+                    let y = ((b >> 16) & 0xFFFF) as i16 as f32;
+                    p.on_mouse_up(x, y);
+                }
+            }
+            WM_MOUSEWHEEL => {
+                if let Some(p) = panel_ptr(h) {
+                    let delta = ((a >> 16) & 0xFFFF) as i16;
+                    p.on_wheel(delta);
+                }
+            }
+            WM_KEYDOWN => {
+                if let Some(p) = panel_ptr(h)
+                    && p.on_key_down(a as u32)
+                {
+                    return 0;
+                }
+                return DefWindowProcW(h, msg, a, b);
+            }
+            WM_SETCURSOR => {
+                if (b & 0xFFFF) as u32 == 1
+                    && let Some(p) = panel_ptr(h)
+                    && p.on_set_cursor()
+                {
+                    return 1;
+                }
+                return DefWindowProcW(h, msg, a, b);
+            }
+            WM_DPICHANGED => {
+                if let Some(p) = panel_ptr(h) {
+                    let new_dpi = (a & 0xFFFF) as i32;
+                    p.handle_dpi_changed(new_dpi, b as *const RECT);
+                }
+            }
+            WM_CTLCOLOREDIT => {
+                if let Some(p) = panel_ptr(h) {
+                    SetTextColor(a as _, ui_draw::colorref(ui_draw::TEXT_PRIMARY));
+                    SetBkColor(a as _, ui_draw::colorref(ui_draw::BG_CARD));
+                    return p.edit_bg_brush() as isize;
+                }
+                return GetStockObject(WHITE_BRUSH) as isize;
+            }
             WM_CTLCOLORSTATIC => {
                 SetBkMode(a as _, TRANSPARENT as _);
                 return GetStockObject(WHITE_BRUSH) as isize;
+            }
+            WM_COMMAND if matches!(a >> 16, 0x0100 | 0x0200) => {
+                if let Some(p) = panel_ptr(h) {
+                    p.invalidate();
+                }
             }
             WM_CLOSE => {
                 PostMessageW(h, ACTION, 8, 0);
@@ -105,52 +255,51 @@ unsafe extern "system" fn event(
         DIRTY.store(1, Relaxed)
     }
 }
-unsafe fn mountain_icon() -> HICON {
-    let mut pixels = [0u32; 32 * 32];
-    for y in 0i32..32 {
-        for x in 0i32..32 {
-            let d = (x - 16).pow(2) + (y - 16).pow(2);
-            pixels[((31 - y) * 32 + x) as usize] = if d > 238 {
-                0
-            } else if (x - 22).pow(2) + (y - 10).pow(2) < 16 {
-                0xffffdb81
-            } else if y > 10 + (x - 12).abs() {
-                if y < 16 { 0xfff4fffa } else { 0xff125759 }
-            } else if y > 16 + (x - 22).abs() {
-                0xff359e89
-            } else {
-                0xff94d6f8
-            };
-        }
-    }
-    CreateIcon(
+const APP_ICON: *const u16 = 101 as *const u16; // app.rc
+
+unsafe fn load_app_icon(size: i32) -> HICON {
+    LoadImageW(
         GetModuleHandleW(null()),
-        32,
-        32,
-        1,
-        32,
-        [0u8; 128].as_ptr(),
-        pixels.as_ptr().cast(),
+        APP_ICON,
+        IMAGE_ICON,
+        size,
+        size,
+        LR_DEFAULTCOLOR,
     )
 }
+
 unsafe fn tray(h: HWND, op: u32) -> bool {
+    let icon = if op == NIM_ADD {
+        load_app_icon(GetSystemMetrics(SM_CXSMICON))
+    } else {
+        null_mut()
+    };
     let mut n = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as _,
         hWnd: h,
         uID: 1,
         uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
         uCallbackMessage: TRAY,
-        hIcon: GetClassLongPtrW(h, GCLP_HICON) as _,
+        hIcon: if icon.is_null() {
+            GetClassLongPtrW(h, GCLP_HICON) as _
+        } else {
+            icon
+        },
         ..Default::default()
     };
     let tip = w("Atmosphere · 山林");
     n.szTip[..tip.len()].copy_from_slice(&tip);
-    Shell_NotifyIconW(op, &n) != 0
+    let ok = Shell_NotifyIconW(op, &n) != 0;
+    if !icon.is_null() {
+        DestroyIcon(icon);
+    }
+    ok
 }
 struct Screen {
     h: HWND,
     mon: Monitor,
     gpu: gpu::Renderer,
+    thumbs: Rc<[ui_draw::Thumbnail]>,
     frames: u64,
     t: f64,
     last: Option<Instant>,
@@ -158,15 +307,16 @@ struct Screen {
     sim: Simulation,
 }
 impl Screen {
-    unsafe fn load(&mut self, cfg: &Config) -> Result<(), String> {
-        let id = &cfg.scene(&self.mon.id).package;
-        if !id.is_empty()
-            && let Ok(b) = package(id)
-            && self.gpu.load(&b).is_ok()
-        {
-            return Ok(());
+    unsafe fn prepare(&self, id: &str) -> Result<ui::PreparedScene, String> {
+        if id.is_empty() {
+            ui::prepare_scene(&self.gpu, pack::BUILTIN)
+        } else {
+            ui::prepare_scene(&self.gpu, &package(id)?)
         }
-        self.gpu.load(pack::BUILTIN)
+    }
+
+    fn apply(&mut self, scene: ui::PreparedScene) {
+        (self.gpu.layers, self.thumbs) = scene;
     }
 }
 impl Drop for Screen {
@@ -176,29 +326,42 @@ impl Drop for Screen {
         }
     }
 }
-unsafe fn screens(cfg: &Config) -> Result<Vec<Screen>, String> {
+unsafe fn screens(cfg: &mut Config) -> Result<Vec<Screen>, String> {
     let (parent, def) = host()?;
     let mut out = Vec::new();
+    let mut fallback = Vec::new();
     for mon in monitors() {
         let r = mon.rect;
         let h = mount(parent, def, r)?;
-        let gpu = gpu::Renderer::new(
+        let mut gpu = gpu::Renderer::new(
             h,
             (r.right - r.left) as u32 * cfg.scale / 100,
             (r.bottom - r.top) as u32 * cfg.scale / 100,
         )
         .map_err(|e| e.to_string())?;
+        gpu.viewport = [(r.right - r.left) as _, (r.bottom - r.top) as _];
         let mut s = Screen {
             h,
             mon,
             gpu,
+            thumbs: Rc::default(),
             frames: 0,
             t: 0.,
             last: None,
             reason: String::new(),
             sim: Simulation::default(),
         };
-        s.load(cfg)?;
+        let id = &cfg.scene(&s.mon.id).package;
+        let scene = match s.prepare(id) {
+            Ok(scene) => scene,
+            Err(e) if !id.is_empty() => {
+                eprintln!("{} 场景加载失败，恢复内置山林：{e}", s.mon.id);
+                fallback.push(s.mon.id.clone());
+                s.prepare("")?
+            }
+            Err(e) => return Err(e),
+        };
+        s.apply(scene);
         eprintln!(
             "{} mounted parent={parent:?} layer={h:?} above={:?} below={:?}",
             s.mon.id,
@@ -210,8 +373,68 @@ unsafe fn screens(cfg: &Config) -> Result<Vec<Screen>, String> {
     if out.is_empty() {
         return Err("未检测到显示器".into());
     }
+    if !fallback.is_empty() {
+        if !cfg.independent {
+            for s in &mut out {
+                if !fallback.contains(&s.mon.id) {
+                    s.apply(s.prepare("")?);
+                }
+            }
+        }
+        for id in fallback {
+            cfg.edit(&id).package.clear();
+        }
+        persist(cfg);
+    }
     Ok(out)
 }
+fn playback_reason(
+    rect: RECT,
+    blocker: Option<RECT>,
+    always: bool,
+    paused: bool,
+    state: u32,
+) -> &'static str {
+    if paused {
+        "手动暂停"
+    } else if state & 1 != 0 {
+        "锁屏"
+    } else if state & 6 != 0 {
+        "息屏或休眠"
+    } else if !always && blocker.is_some_and(|r| intersects(rect, r)) {
+        "窗口遮挡"
+    } else {
+        "播放中"
+    }
+}
+
+#[test]
+fn two_screen_playback() {
+    let rect = |left, right| RECT {
+        left,
+        right,
+        top: 0,
+        bottom: 1080,
+    };
+    let monitors = [rect(-1920, 0), rect(0, 1920)];
+    let reasons = |window| monitors.map(|r| playback_reason(r, window, false, false, 0));
+    assert_eq!(reasons(Some(rect(-50, 0))), ["窗口遮挡", "播放中"]);
+    assert_eq!(reasons(Some(rect(-1, 1))), ["窗口遮挡", "窗口遮挡"]);
+    assert_eq!(reasons(Some(rect(0, 50))), ["播放中", "窗口遮挡"]);
+    assert_eq!(reasons(None), ["播放中", "播放中"]);
+    for state in [0, 1, 2, 4] {
+        let window = Some(rect(-50, 50));
+        assert_eq!(
+            playback_reason(monitors[0], window, true, true, state),
+            "手动暂停"
+        );
+        assert_eq!(
+            playback_reason(monitors[0], window, true, false, state) == "播放中",
+            state == 0
+        );
+    }
+}
+
 unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
     let mut cfg = if probe {
         Config {
@@ -222,8 +445,10 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
     } else {
         Config::load()
     };
-    let mut panel = ui::Panel::new(h);
-    let mut list = screens(&cfg)?;
+    let mut panel = Box::new(ui::Panel::new(h));
+    SetWindowLongPtrW(h, GWLP_USERDATA, (&mut *panel as *mut ui::Panel) as isize);
+    let _guard = UserDataGuard(h);
+    let mut list = screens(&mut cfg)?;
     if let Some(f) = cfg.forecast() {
         panel.net.next = f.at.saturating_add(1800);
     }
@@ -237,7 +462,7 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
     let start = Instant::now();
     let mut check = start;
     let mut last_scan = start;
-    let mut blockers = windows();
+    let mut blocker = foreground_bounds();
 
     let timer = CreateWaitableTimerExW(null(), null(), 2, 0x1f0003);
     let mut power = SYSTEM_POWER_STATUS::default();
@@ -261,7 +486,21 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
                         Ok(false) => {}
                         Err(e) => alert(&e),
                     }
-                    if before.day != cfg.scene(&id).day || before.mode != cfg.scene(&id).mode {
+                    // WM_PAINT re-enters the panel. Finish command handling before dispatching it.
+                    if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && panel.first_frame_ready() {
+                        UpdateWindow(h);
+                    }
+                    if matches!(msg.wParam, 7 | 203) {
+                        if cfg.independent {
+                            list[panel.index].sim = Simulation::default();
+                        } else {
+                            shared = Simulation::default();
+                            for screen in &mut list {
+                                screen.sim = Simulation::default();
+                            }
+                        }
+                    } else if before.day != cfg.scene(&id).day || before.mode != cfg.scene(&id).mode
+                    {
                         if cfg.independent {
                             list[panel.index].sim.elapsed = 0.;
                         } else {
@@ -274,6 +513,8 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
                     update = Instant::now();
                 }
                 DIRTY.store(1, Relaxed);
+            } else if msg.message == WM_KEYDOWN && msg.wParam == 0x0D && panel.on_enter_in_edit() {
+                continue;
             } else if IsWindowVisible(h) == 0 || IsDialogMessageW(h, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -285,13 +526,14 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
                 .any(|s| IsWindow(s.h) == 0 || GetParent(s.h).is_null())
         {
             panel.index = 0;
+            playing = None;
             let previous = list
                 .iter()
                 .map(|s| (s.mon.id.clone(), s.sim.clone()))
                 .collect::<std::collections::BTreeMap<_, _>>();
             list.clear();
             for _ in 0..10 {
-                if let Ok(v) = screens(&cfg) {
+                if let Ok(v) = screens(&mut cfg) {
                     list = v;
                     break;
                 }
@@ -305,7 +547,7 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
                     screen.sim = sim.clone()
                 }
             }
-            panel.refresh(cfg.scene(&list[0].mon.id))?;
+            panel.refresh(&list[0]);
         }
         let now = Instant::now();
         let seconds = start.elapsed().as_secs_f32();
@@ -334,7 +576,7 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
         {
             GetSystemPowerStatus(&mut power);
             DIRTY.store(0, Relaxed);
-            blockers = windows();
+            blocker = foreground_bounds();
             last_scan = now;
             check = now + Duration::from_millis(750);
         }
@@ -355,19 +597,10 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
         }
         let mut shared_updated = false;
         let mut changed = false;
+        let mut draw_failed = false;
         for s in &mut list {
-            let state = FLAGS.load(Relaxed);
-            let reason = if paused {
-                "手动暂停"
-            } else if state & 1 != 0 {
-                "锁屏"
-            } else if state & 6 != 0 {
-                "息屏或休眠"
-            } else if !cfg.always && blockers.iter().any(|b| intersects(s.mon.rect, b.0)) {
-                "窗口遮挡"
-            } else {
-                "播放中"
-            };
+            let reason =
+                playback_reason(s.mon.rect, blocker, cfg.always, paused, FLAGS.load(Relaxed));
             if reason != s.reason {
                 eprintln!(
                     "{seconds:.3} {} {reason} frame={} t={:.6} x={:.6}",
@@ -385,40 +618,38 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
             }
             let scene = cfg.scene(&s.mon.id);
             active = true;
-            weather_needed |= scene.kind == 0 && scene.mode < 2;
+            weather_needed |= scene.kind == 0 && scene.mode == 0;
             let mut dt = 0.;
             if let Some(last) = s.last {
                 if last + interval > now {
                     next = next.min(last + interval);
                     continue;
                 }
-                dt = (now - last).as_secs_f32().min(0.05);
+                dt = frame_step(now, Some(last));
                 s.t += dt as f64;
             }
             if cfg.independent {
                 s.sim.tick(scene, &cfg, dt);
             } else {
                 if !shared_updated {
-                    shared.tick(
-                        scene,
-                        &cfg,
-                        playing.map_or(0., |p: Instant| {
-                            now.duration_since(p).as_secs_f32().min(0.05)
-                        }),
-                    );
+                    shared.tick(scene, &cfg, frame_step(now, playing));
                     playing = Some(now);
                     shared_updated = true;
                 }
-                if !s.sim.initialized || (shared.elapsed - s.sim.elapsed).abs() < 0.06 && dt > 0. {
+                if !s.sim.initialized
+                    || (shared.elapsed - s.sim.elapsed).abs() <= dt as f64 + 0.005 && dt > 0.
+                {
                     s.sim = shared.clone()
                 } else {
                     let diff = shared.elapsed - s.sim.elapsed;
                     s.sim.elapsed += diff.min(dt as f64 * 1.25);
 
-                    for i in 4..24 {
+                    for i in 4..shared.params.len() {
                         s.sim.params[i] += (shared.params[i] - s.sim.params[i]) * (dt * 5.).min(1.);
                     }
-                    s.sim.params[23] = shared.params[23];
+                    for i in [12, 13, 15, 20, 21, 23, 30, 31] {
+                        s.sim.params[i] = shared.params[i];
+                    }
                 }
             }
             let mut params = s.sim.params;
@@ -428,6 +659,7 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
                 if retries >= 2 {
                     return Err(e.to_string());
                 }
+                draw_failed = true;
                 retries += 1;
                 PostMessageW(h, ACTION, 99, 0);
                 break;
@@ -436,27 +668,33 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
             s.last = Some(now);
             next = next.min(now + interval);
         }
+        // Only consecutive failed rebuilds exhaust the recovery budget.
+        if !draw_failed && list.iter().all(|s| s.frames > 0) {
+            retries = 0;
+        }
         if !active {
             playing = None;
         }
-        if let Some(preview) = &panel.preview
-            && FLAGS.load(Relaxed) == 0
-        {
+        // Process the preview only after servicing input and the settings window's first paint.
+        let preview_active = panel.preview_active() && FLAGS.load(Relaxed) == 0;
+        if preview_active && let Err(e) = panel.prepare_preview(&list[panel.index]) {
+            alert(&e);
+        }
+        if preview_active && let Some(preview) = &mut panel.preview {
             let sc = cfg.scene(&list[panel.index].mon.id);
-            weather_needed |= sc.kind == 0 && sc.mode < 2;
+            weather_needed |= sc.kind == 0 && sc.mode == 0;
             if now >= panel.last + Duration::from_millis(33) || !panel.sim.initialized {
-                panel.sim.tick(
-                    sc,
-                    &cfg,
-                    now.saturating_duration_since(panel.last)
-                        .as_secs_f32()
-                        .min(0.05),
-                );
+                panel.sim.tick(sc, &cfg, frame_step(now, Some(panel.last)));
                 let mut p = panel.sim.params;
                 p[2] = panel.sim.elapsed as _;
                 p[22] = -1.;
+                let child = GetDlgItem(h, 80);
                 if preview.draw(p).is_err() {
                     panel.preview = None;
+                    ShowWindow(child, SW_HIDE);
+                    panel.invalidate();
+                } else if IsWindowVisible(child) == 0 {
+                    ShowWindow(child, SW_SHOWNA);
                 }
                 panel.last = now;
             }
@@ -525,10 +763,8 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
     }
 }
 fn persist(cfg: &Config) {
-    if let Ok(data) = serde_json::to_vec(cfg)
-        && let Err(e) = save("settings.json", &data)
-    {
-        unsafe { alert(&e.to_string()) }
+    if let Err(e) = cfg.store() {
+        unsafe { alert(&e) }
     }
 }
 unsafe fn app() -> Result<(), String> {
@@ -574,7 +810,7 @@ unsafe fn app() -> Result<(), String> {
         RegisterClassW(&WNDCLASSW {
             lpfnWndProc: cb,
             hIcon: if n == name {
-                mountain_icon()
+                LoadIconW(instance, APP_ICON)
             } else {
                 null_mut()
             },
@@ -594,14 +830,14 @@ unsafe fn app() -> Result<(), String> {
         Relaxed,
     );
     let h = CreateWindowExW(
-        WS_EX_TOOLWINDOW,
+        0,
         name.as_ptr(),
-        w("Atmosphere    ·    山林与天气").as_ptr(),
-        WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
+        w("Atmosphere · 山林与天气").as_ptr(),
+        WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        660,
-        450,
+        ui::WIN_W as i32,
+        ui::WIN_H as i32,
         null_mut(),
         null_mut(),
         instance,

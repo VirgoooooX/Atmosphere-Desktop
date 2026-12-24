@@ -11,3 +11,6 @@
 .idea/
 Thumbs.db
 /.codegraph/
+
+# Extracted D1 assets are tracked. Keep the duplicate source archive local.
+/Atmosphere-D1.zip
