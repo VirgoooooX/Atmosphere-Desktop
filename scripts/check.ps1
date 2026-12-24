@@ -6,7 +6,7 @@ try {
     $version = (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
     cargo test --locked --target-dir target
     cargo build --locked --release --target-dir target
-    if ((& ./target/release/Atmosphere.exe --version) -cne "Atmosphere Desktop $version") {
+    if ((& ./target/release/Atmosphere.exe --version | Out-String).Trim() -cne "Atmosphere Desktop $version") {
         throw 'Executable version mismatch'
     }
 } finally { Pop-Location }
