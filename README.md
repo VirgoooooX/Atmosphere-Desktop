@@ -41,6 +41,8 @@ Windows 10 / 11 x64 的写实动态桌面壁纸。首个场景为山林四季，
 
 ## 版本与分发
 
+[首个正式版 v0.1.0](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/v0.1.0) 已在私有仓库发布。[发布记录](docs/validation.md)列出构建来源、校验值及实测范围。
+
 唯一版本源为 [Cargo.toml](Cargo.toml) 的 `package.version`。干净的 `main` 分支可执行 `./scripts/release.ps1 patch -DryRun` 预览，也支持 `minor`、`major` 或明确的新 SemVer。移除 `-DryRun` 会更新清单、锁文件和变更日志，通过检查后生成本地发布提交及附注标签，不会推送。
 
-推送 `v*` 标签后，[Windows 发布工作流](.github/workflows/release.yml) 将核对版本和对应变更日志，构建 `Atmosphere-v<版本>-windows-x64.exe` 并附 SHA-256。闭源工程只在私有环境维护源代码，分享时仅提供选定二进制及校验值。
+推送 `v*` 标签后，[Windows 发布工作流](.github/workflows/release.yml) 按配置核对版本和对应变更日志，构建 `Atmosphere-v<版本>-windows-x64.exe` 并附 SHA-256。闭源工程只在私有环境维护源代码，分享时仅提供选定二进制及校验值。
