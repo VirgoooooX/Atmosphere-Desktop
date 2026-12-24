@@ -8,7 +8,8 @@ cbuffer Frame : register(b0) {
  float gold,noon,morning,heat;
  float cover,fog,flies,botanical;
  float flash,drift;float2 viewport;
- float hasField,hasSky,legacy;
+ float hasField,hasSky,legacy,covered;
+ float wet,glassOpacity;
 }
 Texture2D summer,spring,autumn,winter,white,mist,dark,terrain,sky,atlas;
 SamplerState s;
@@ -33,7 +34,8 @@ float digit(float2 p,float value){
 
 float2 crop(float2 screen){
  float aspect=size.x/size.y*.5625;
- return .5+(screen-.5)*min(1,float2(aspect,1/aspect));
+ // Match the centred Web cover scale without pointer parallax.
+ return .5+(screen-.5)*min(1,float2(aspect,1/aspect))/1.035;
 }
 float localSnow(float2 uv){
  float4 field=terrain.SampleLevel(s,uv,0);
@@ -70,9 +72,6 @@ float4 tint(float3 rgb,float alpha,float warm,float cool){
 }
 float cloudAmount(){
  float m=max(fog,max(.30*damp*damp,smoothstep(0,1,cover)*(.56+.34*damp)));
- if(kind==4)m=max(m,level==3?1:.25+.45*damp);
- if((kind>=5&&kind<=8)||kind==13)m=max(m,.55+level*.15);
- if(kind>=9&&kind<=12)m=max(m,.48);
  return saturate(m);
 }
 // engine.js updateWallpaper: layer order and premultiplied CSS gradient.
@@ -86,20 +85,20 @@ float3 background(float2 screen){
  c=lerp(c,dark.SampleLevel(s,uv,0).rgb,night);
  [branch]if(pack>0)c=lerp(c,white.SampleLevel(s,uv,0).rgb*(1-.72*night),snowMask(uv));
  float cloud=cloudAmount(),bare=season.w*(1-season.y)*(1-season.z);
- float direct=kind>=3?0:1-smoothstep(0,1,cloud);
+ float direct=(1-covered)*(1-smoothstep(0,1,cloud));
  float warmth=(glow*.22+gold*.15)*direct*(1+.15*season.z-.08*bare);
  float cold=blue*(1-.45*cloud);
  float4 top=tint(float3(18,38,68),.22-night*.07+cloud*.06,warmth*.32,cold*.25);
  float4 mid=tint(float3(20,39,66),.16-night*.04+cloud*.05,warmth,cold*.13);
  float4 low=tint(float3(10,24,46),.14+night*.05,warmth*.06,cold*.06);
- float4 tone=screen.y<.48?lerp(top,mid,screen.y/.48):lerp(mid,low,(screen.y-.48)/.52);
+ float y=.5+(screen.y-.5)/1.035;
+ float4 tone=y<.48?lerp(top,mid,y/.48):lerp(mid,low,(y-.48)/.52);
  c=c*(1-tone.a)+tone.rgb;
- bool wet=(kind>=5&&kind<=8)||kind==13;
- float brightness=lerp(.94+.09*noon-.03*bare-cloud*(wet?.13:.07)+warmth*.4,
- .98-.15*max(season.y,max(season.z,season.w))*(1-pack)-.08*pack-cloud*(wet?.23:.14)*(1-.65*pack),night)-.06*cold;
- c=saturate(c*brightness*(kind>=3?.88:1));
+ float brightness=lerp(.94+.09*noon-.03*bare-cloud*lerp(.07,.13,wet)+warmth*.4,
+ .98-.15*max(season.y,max(season.z,season.w))*(1-pack)-.08*pack-cloud*lerp(.14,.23,wet)*(1-.65*pack),night)-.06*cold;
+ c=saturate(c*brightness*lerp(1,.88,covered));
  c=saturate(lerp(dot(c,float3(.213,.715,.072)),c,1.04-.23*cloud-.08*night+warmth*.32));
- return saturate((.5+(c-.5)*(kind>=3?.90:1))*exposure);
+ return saturate((.5+(c-.5)*lerp(1,.90,covered))*exposure);
 }
 float density(float2 p){
  float v=0;
@@ -107,7 +106,7 @@ float density(float2 p){
  float2 m=float2(i,i/2),q=p*m-.5,f=saturate(frac(q));
  float2 a=floor(q),b=a+1;
  a.x=frac(a.x/i)*i;b.x=frac(b.x/i)*i;
- a.y=max(a.y,0);b.y=min(b.y,i/2-1);
+ a.y=clamp(a.y,0,i/2-1);b.y=clamp(b.y,0,i/2-1);
  float n=lerp(lerp(hash(a),hash(float2(b.x,a.y)),f.x),lerp(hash(float2(a.x,b.y)),hash(b),f.x),f.y);
  v=lerp(v,n,i==8?1:.39*pow(16./i,.60));
  }
@@ -133,7 +132,7 @@ float3 air(float3 c,float2 screen){
  float d=density(q);
  float shade=245-95*cover-(d-128)*.68+(density(q-float2(0,.0125))-d)*.8;
  float alpha=224./255*smoothstep(0,54,d-181+122*cover)*(1-smoothstep(.44,1,q.y));
- c=lerp(c,saturate((lerp(shade,shade*.31-7,night)+float3(0,10,21))/255),.92*alpha*min(1,cover*3)*(cover==1?.24:.76-.30*night));
+ c=lerp(c,saturate((lerp(shade,shade*.31-7,night)+float3(0,10,21))/255),.92*alpha*min(1,cover*3)*lerp(.76-.30*night,.24,smoothstep(.95,1,cover)));
  }
  }
  return lerp(base,c,visible);
@@ -142,7 +141,7 @@ float4 ps(float4 pos:SV_Position):SV_Target{
  float2 screen=pos.xy/size;
  float2 p=(screen-.5)*float2(size.x/size.y,1);
  float3 c=air(background(screen),screen);
- float direct=kind>=3?0:1-smoothstep(0,1,cloudAmount());
+ float direct=(1-covered)*(1-smoothstep(0,1,cloudAmount()));
  float sunFactor=direct*(1-night)*(.64+.36*noon);
  float twilight=(glow+gold*.38)*direct;
  if(sunFactor>.01&&twilight>.02){
@@ -164,7 +163,7 @@ float4 ps(float4 pos:SV_Position):SV_Target{
  }}
  if(flash>.004&&screen.y<.62){
  float d=length((screen-float2(.72,.10))*size)/(.68*size.x);
- c=lerp(c,float3(225,240,255)/255,flash*.92*lerp(1,.42,saturate(d/.55))*saturate((1-d)/.45));
+ c=lerp(c,lerp(float3(225,240,255),float3(180,210,248),saturate(d/.55))/255,flash*.92*lerp(1,.42,saturate(d/.55))*saturate((1-d)/.45));
  }
  if(frame>=0){
  float2 q=(screen-float2(.44,.46))*100;
@@ -187,6 +186,7 @@ Vertex spriteVS(uint id:SV_VertexID,uint idx:SV_InstanceID){
  float2 d=v.q*v.dim*.5;
  float sn=sin(v.meta.x),cs=cos(v.meta.x);
  float2 uv=(a.rect.xy+float2(cs*d.x-sn*d.y,sn*d.x+cs*d.y))/viewport-.5;
+ if(a.meta.y>=0)uv*=1.035; // The Web glass shares the photo transform.
  v.pos=float4(uv*float2(2,-2),0,1);
  return v;
 }
@@ -196,22 +196,28 @@ float4 spritePS(Vertex v):SV_Target{
  float2 screen=v.pos.xy/size;
  [branch]if(tile>=0){
  float2 tc=float2(fmod(tile,4),floor(tile*.25))*.25+.125+q*.121;
- float4 normal=atlas.SampleLevel(s,tc,log2(247.808/max(1,min(v.dim.x*size.x/viewport.x,v.dim.y*size.y/viewport.y))));
+ float diameter=max(1,min(v.dim.x*size.x/viewport.x,v.dim.y*size.y/viewport.y)*1.035);
+ float4 normal=atlas.SampleLevel(s,tc,log2(247.808/diameter));
  clip(normal.a-.02);
  float2 n=normal.rg*2-1;
  float sn=sin(v.meta.x),cs=cos(v.meta.x);
  float2 rn=float2(n.x*cs-n.y*sn,n.x*sn+n.y*cs);
- float3 col=background(clamp(screen-rn*float2(size.y/size.x,1)*k,.002,.998));
+ float3 col=background(clamp(screen-rn*float2(size.y/size.x,1)*k*1.035,.002,.998));
  float rim=smoothstep(.5,.98,length(rn));
  float bottom=smoothstep(.12,.95,rn.y),top=smoothstep(.12,.95,-rn.y);
- col*=1+bottom*.18-top*.07;
- col+=float3(.84,.92,1)*bottom*rim*.15-float3(.04,.08,.14)*top*rim*.06;
- float spec=pow(saturate(dot(normalize(float3(rn,max(.05,normal.b*2-1))),normalize(float3(-.34,-.52,.78)))),42);
- col+=float3(.95,.98,1)*spec*.44+float3(.82,.90,1)*flash*(.25+rim*.55);
+ col*=1+bottom*.20-top*.18;
+ col+=float3(.84,.92,1)*bottom*rim*.21-float3(.04,.08,.14)*top*rim*.06;
+ // A narrow reflection breaks up on subpixel beads. Widen only the small glints.
+ float focus=smoothstep(4,15,diameter);
+ float spec=pow(saturate(dot(normalize(float3(rn,max(.05,normal.b*2-1))),normalize(float3(-.34,-.52,.78)))),lerp(12,42,focus));
+ col+=float3(.95,.98,1)*spec*lerp(.40,.62,focus)+float3(.82,.90,1)*flash*(.25+rim*.55);
+ // Mirror WebGL SRC_ALPHA on transparent glass, then fade the entire glass layer.
  float opacity=normal.a*a;
- return float4(col*opacity,opacity*opacity*(residue>0?saturate(residue*1.6):1));
+ float glass=(kind>=5&&kind<=8) || residue==0 ? 1 : saturate(residue*1.6);
+ return float4(col*opacity,opacity*opacity*glass*glassOpacity);
  }
- a*=.92;
+ // The foreground bokeh is on the separate, full-opacity surface canvas.
+ if(tile!=-3)a*=.92;
  if(tile==-1){
  bool tail=q.y<.04;
  float width=k*(tail?.58:1);
@@ -220,6 +226,12 @@ float4 spritePS(Vertex v):SV_Target{
  }
  if(tile==-2||tile==-3||tile==-4){
  bool misty=tile==-4;
+ // Keep small flakes legible against the sharper native background.
+ if(tile==-2){
+ float mid=smoothstep(4,7,v.dim.x);
+ r*=lerp(.90,.95,mid);
+ a=min(1,a*lerp(1.12,1.06,mid));
+ }
  float4 values=misty?float4(.30,.15,.04,0):tile==-2?float4(.96,.72,.18,0):float4(.50,.28,.05,0);
  float2 stops=misty?float2(.38,.72):tile==-2?float2(.42,.75):float2(.45,.82);
  float u=saturate(r/stops.x),w=saturate((r-stops.x)/(stops.y-stops.x));

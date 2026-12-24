@@ -252,7 +252,25 @@ pub struct Simulation {
     seed: u32,
     surface: f32,
     residue: f32,
+    fade_from: [f32; 32],
+    fade_age: f32,
+    last_pick: u8,
 }
+
+// Web CSS ease is cubic-bezier(.25,.1,.25,1). Solve the time component first.
+pub(crate) fn layer_ease(seconds: f32, duration: f32) -> f32 {
+    let x = seconds / duration;
+    if !(0.0..1.).contains(&x) || x == 0. {
+        return x.clamp(0., 1.);
+    }
+    let mut u = x;
+    for _ in 0..5 {
+        let err = u * (0.75 + u * (u - 0.75)) - x;
+        u = (u - err / (0.75 + u * (3. * u - 1.5))).clamp(0., 1.);
+    }
+    u * (0.3 + u * (2.4 - 1.7 * u))
+}
+
 impl Simulation {
     pub fn tick(&mut self, scene: &Scene, cfg: &Config, dt: f32) {
         if !self.initialized {
@@ -577,7 +595,15 @@ impl Simulation {
         target[26] = if morning { 1. } else { 0. };
         target[27] = smooth((temp + 12.) / 48.);
         target[28] = if k >= 3 { 1. } else { cloud / 100. };
-        target[29] = 1. - smooth(visibility / 10000.);
+        // Blend the weather-specific minimum with visibility before changing the sky.
+        let minimum = match k {
+            4 if target[13] == 3. => 1.,
+            4 => 0.25 + 0.45 * target[10],
+            5..=8 | 13 => 0.55 + target[13] * 0.15,
+            9..=12 => 0.48,
+            _ => 0.,
+        };
+        target[29] = (1. - smooth(visibility / 10000.)).max(minimum);
         target[30] = if pick == 10 || season == 0 && edge < -60. && temp >= 20. && k == 0 {
             1.
         } else {
@@ -601,8 +627,27 @@ impl Simulation {
         } else {
             0.
         };
-        if self.initialized {
-            for i in [4, 5, 6, 7, 8, 9, 10, 11, 14, 16, 17, 24, 25, 27, 28, 29] {
+        // The renderer moves these two values to the end of its constant buffer.
+        target[0] = u8::from(k >= 3) as f32;
+        target[1] = u8::from((5..=8).contains(&k) || k == 13) as f32;
+        if !self.initialized {
+            self.fade_age = 1.8;
+        } else {
+            if self.params[12] != target[12] || self.last_pick != scene.pick {
+                self.fade_from = self.params;
+                self.fade_age = 0.;
+            }
+            self.fade_age = (self.fade_age + dt).min(1.8);
+            let layer = layer_ease(self.fade_age, 1.8);
+            let light = layer_ease(self.fade_age, 1.6);
+            for i in [
+                0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 23, 24, 25, 27, 28, 29,
+            ] {
+                if self.fade_age < 1.8 && !flow && scene.day == 0 && !(live && i == 11) {
+                    let weight = if (4..=9).contains(&i) { layer } else { light };
+                    target[i] = self.fade_from[i] + (target[i] - self.fade_from[i]) * weight;
+                    continue;
+                }
                 let rate = if i == 11 && live {
                     0.035
                 } else if scene.day > 0 || flow {
@@ -613,10 +658,33 @@ impl Simulation {
                 target[i] = self.params[i] + (target[i] - self.params[i]) * (dt * rate).min(1.);
             }
         }
+        self.last_pick = scene.pick;
         self.params = target;
         self.initialized = true;
     }
 }
+#[test]
+fn weather_transition() {
+    let mut sim = Simulation::default();
+    let cfg = Config::default();
+    sim.tick(&Scene::preset(16), &cfg, 0.);
+    let snow = sim.params[11];
+    let thaw = Scene::preset(18);
+    sim.tick(&thaw, &cfg, 0.44);
+    assert!((0.048..snow).contains(&sim.params[11]));
+    let held = sim.params;
+    sim.tick(&thaw, &cfg, 0.);
+    assert_eq!(held, sim.params);
+    sim.tick(&thaw, &cfg, 0.44);
+    assert!(sim.params[11] < held[11]);
+    assert!((0.0..1.0).contains(&sim.params[0]));
+    sim.tick(&thaw, &cfg, 1.);
+    assert_eq!(sim.params[0], 0.);
+    assert_eq!(sim.params[9], 0.);
+    assert!((sim.params[11] - 0.048).abs() < 0.0001);
+    assert!((layer_ease(0.9, 1.8) - 0.8024).abs() < 0.001);
+}
+
 #[test]
 fn snow_at_night() {
     let mut sim = Simulation::default();

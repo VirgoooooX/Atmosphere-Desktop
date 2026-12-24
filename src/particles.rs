@@ -206,6 +206,10 @@ pub struct Weather {
     active_count: usize,
 }
 impl Weather {
+    pub fn glass_opacity(&self) -> f32 {
+        crate::model::layer_ease(self.previous - self.fade_start, 0.48)
+    }
+
     pub fn update(&mut self, p: &[f32; 32], [w, h]: [f32; 2]) -> [f32; 4] {
         let (t, night, k, l, wind, residue) = (
             p[2],
@@ -215,15 +219,37 @@ impl Weather {
             p[14],
             p[15],
         );
-        let key = (k, l, p[31] as usize, p[30] > 0., residue > 0.06);
+        let rain = (5..=8).contains(&k);
+        let lvl = if rain { l } else { 0 };
+        let key = (k, l, p[31] as usize, p[30] > 0., !rain && residue > 0.06);
         let init = self.key != Some(key) || t < self.previous;
         if init {
             let mut previous_sprites = std::mem::take(&mut self.batch);
             previous_sprites.truncate(self.active_count);
-            previous_sprites.retain(|s| s[5] < 0.);
+            previous_sprites.retain(|v| v[5] < 0.);
+            // The Web glass only rebuilds for a different rain level.
+            let keep_glass = self.key.is_some_and(|(kind, level, _, _, lingering)| {
+                if rain {
+                    (5..=8).contains(&kind) && level == lvl
+                } else {
+                    lingering && key.4
+                }
+            });
+            let drops = if keep_glass {
+                std::mem::take(&mut self.drops)
+            } else {
+                Vec::new()
+            };
+            let children = if keep_glass {
+                std::mem::take(&mut self.children)
+            } else {
+                Vec::new()
+            };
             *self = Self {
+                drops,
+                children,
                 previous_sprites,
-                fade_start: t,
+                fade_start: if self.key.is_some() { t } else { t - 0.95 },
                 drift: self.drift,
                 key: Some(key),
                 next_flash: t + 7.,
@@ -239,15 +265,18 @@ impl Weather {
         let step = dt * 60.;
         self.drift += dt * wind * 19.;
         let sleet = k == 13;
-        let rain = (5..=8).contains(&k);
-        let lvl = if rain { l } else { 0 };
         let heavy = lvl == 3;
         let rng = &mut self.rng;
         let out = &mut self.batch;
         out.clear();
-        if init && (rain || residue > 0.06) {
+        if init && self.drops.is_empty() && (rain || residue > 0.06) {
             for (g, count) in [
-                [(90. + 180. * residue).round() as usize, 580, 380, 440][lvl],
+                [
+                    (90. + 180. * residue.clamp(0.2, 1.)).round() as usize,
+                    580,
+                    380,
+                    440,
+                ][lvl],
                 [0, 0, 18, 54][lvl],
                 [0, 0, 3, 9][lvl],
             ]
@@ -278,13 +307,15 @@ impl Weather {
             ]);
             true
         });
+        let trails = out.len();
+        let mut beads = 0;
         for d in &mut self.drops {
             let fast = d.group == 2;
             let mut angle = d.seed;
             let mut stretch = 1.;
             d.age += dt;
             if d.group > 0 {
-                let (target, rate, vx) = if fast {
+                let (target, rate, sway) = if fast {
                     let burst = fbm(d.seed + t * 0.65, d.y * 0.008);
                     let sway = noise(d.seed * 2.3 + d.y * 0.018, t * 0.35) * 2. - 1.;
                     (
@@ -294,18 +325,20 @@ impl Weather {
                             80. + burst * 120.
                         },
                         6.,
-                        sway * (22. + d.vy * 0.22),
+                        sway,
                     )
                 } else {
                     let gate = ((fbm(d.seed + t * 0.42, d.y * 0.006) - 0.46) / 0.54).max(0.);
                     let sway = noise(d.seed * 1.7 + d.y * 0.015, t * 0.25) * 2. - 1.;
-                    (
-                        gate * gate * if heavy { 165. } else { 95. },
-                        5.,
-                        sway * (12. + d.vy * 0.26),
-                    )
+                    (gate * gate * if heavy { 165. } else { 95. }, 5., sway)
                 };
                 d.vy += (target - d.vy) * dt * rate;
+                let vx = sway
+                    * if fast {
+                        22. + d.vy * 0.22
+                    } else {
+                        12. + d.vy * 0.26
+                    };
                 d.x += vx * dt;
                 angle = (-vx).atan2(d.vy.max(if fast { 60. } else { 40. })) * 0.45;
                 stretch = if fast {
@@ -345,6 +378,7 @@ impl Weather {
                 * (u / if fast { 0.06 } else { 0.08 }).min(1.)
                 * ((1. - u) / [0.14, 0.16, 0.15][d.group as usize]).min(1.);
             if a > 0.01 {
+                beads += usize::from(d.group == 0);
                 out.push([
                     d.x,
                     d.y,
@@ -357,6 +391,8 @@ impl Weather {
                 ])
             }
         }
+        // Static beads, shrinking trails, then sliding drops.
+        out[..trails + beads].rotate_left(trails);
         let mut r = || rng.next();
         if k == 8 {
             if t > self.next_flash {
@@ -772,11 +808,13 @@ impl Weather {
             if d[0] < -28. {
                 d[0] = w + 28.
             }
+            // Let the mid-distance flakes stand out from the forest, keeping near flakes soft.
+            let diameter = d[2] * if z == 1 { 1.10 } else { 1. };
             out.push([
                 d[0],
                 d[1],
-                d[2],
-                d[2],
+                diameter,
+                diameter,
                 0.,
                 if z == 2 { -3. } else { -2. },
                 d[8],
@@ -815,11 +853,11 @@ impl Weather {
             ]);
         }
         self.active_count = out.len();
-        let u = ((t - self.fade_start) / 0.95).clamp(0., 1.);
-        if u < 1. {
+        let age = t - self.fade_start;
+        if age < 0.95 {
+            let u = (age / 0.95).clamp(0., 1.);
             let opacity = 1. - u * u * (3. - 2. * u);
-            out.extend(self.previous_sprites.iter().map(|&mut_sprite| {
-                let mut v = mut_sprite;
+            out.extend(self.previous_sprites.iter().copied().map(|mut v| {
                 v[6] *= opacity;
                 v
             }));
@@ -875,4 +913,32 @@ fn web_weather_pools() {
         assert_eq!(w.children.is_empty(), fast == 0);
         assert!(w.children.len() <= 340);
     }
+}
+
+#[test]
+fn glass_transition() {
+    let mut weather = Weather::default();
+    let mut p = [0.; 32];
+    p[12] = 8.;
+    p[13] = 3.;
+    weather.update(&p, [1720., 720.]);
+    let life = weather.drops[0].life;
+    p[12] = 7.;
+    p[15] = 0.1;
+    weather.update(&p, [1720., 720.]);
+    assert_eq!(weather.drops[0].life, life);
+    assert_eq!(weather.glass_opacity(), 0.);
+    p[2] = 0.24;
+    weather.update(&p, [1720., 720.]);
+    assert!((0.0..1.).contains(&weather.glass_opacity()));
+    p[2] = 0.48;
+    weather.update(&p, [1720., 720.]);
+    assert_eq!(weather.glass_opacity(), 1.);
+    p[12] = 0.;
+    weather.update(&p, [1720., 720.]);
+    assert_eq!(weather.drops.len(), 126);
+    assert!(weather.children.is_empty());
+    p[15] = 0.;
+    weather.update(&p, [1720., 720.]);
+    assert!(weather.batch.iter().all(|v| v[5] < 0.));
 }

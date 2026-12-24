@@ -339,7 +339,12 @@ unsafe fn screens(cfg: &mut Config) -> Result<Vec<Screen>, String> {
             (r.bottom - r.top) as u32 * cfg.scale / 100,
         )
         .map_err(|e| e.to_string())?;
-        gpu.viewport = [(r.right - r.left) as _, (r.bottom - r.top) as _];
+        // Web particle sizes and velocities are in CSS pixels, independent of render scale.
+        let scale = 96. / GetDpiForWindow(h).max(96) as f32;
+        gpu.viewport = [
+            (r.right - r.left) as f32 * scale,
+            (r.bottom - r.top) as f32 * scale,
+        ];
         let mut s = Screen {
             h,
             mon,
@@ -644,7 +649,7 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
                     let diff = shared.elapsed - s.sim.elapsed;
                     s.sim.elapsed += diff.min(dt as f64 * 1.25);
 
-                    for i in 4..shared.params.len() {
+                    for i in 0..shared.params.len() {
                         s.sim.params[i] += (shared.params[i] - s.sim.params[i]) * (dt * 5.).min(1.);
                     }
                     for i in [12, 13, 15, 20, 21, 23, 30, 31] {

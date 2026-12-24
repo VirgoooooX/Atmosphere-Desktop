@@ -3273,6 +3273,7 @@ impl Panel {
         }
         let id = list[self.index].mon.id.clone();
         let sc = cfg.scene(&id).clone();
+        let timing = (sc.day, sc.mode);
         a = match a {
             10 => {
                 let labels = list
@@ -3547,8 +3548,10 @@ impl Panel {
             401 => cfg.favorites.retain(|s| s != &sc),
             _ => {}
         }
-        if matches!(a, 6 | 7 | 200..=229 | 320..=324) {
+        if matches!(a, 7 | 203) {
             self.sim = Simulation::default();
+        } else if timing != (cfg.scene(&id).day, cfg.scene(&id).mode) {
+            self.sim.elapsed = 0.;
         }
         Ok(true)
     }

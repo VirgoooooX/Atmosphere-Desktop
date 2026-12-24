@@ -87,7 +87,7 @@ impl Renderer {
         )?;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 160,
+                ByteWidth: 176,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
                 ..Default::default()
             },
@@ -313,14 +313,17 @@ impl Renderer {
             ..Default::default()
         }]));
         self.ctx.PSSetShaderResources(0, Some(&self.layers.views));
+        let mut frame = [0f32; 44];
+        frame[39] = params[0]; // diffuse overcast light
+        frame[40] = params[1]; // wet-weather exposure
         params[..2].copy_from_slice(&self.size);
         params[3] = self.layers.exposure;
-        let mut frame = [0f32; 40];
         frame[36] = self.layers.views[pack::FIELD].is_some() as u8 as f32;
         frame[37] = self.layers.views[pack::SKY].is_some() as u8 as f32;
         frame[38] = self.layers.legacy as u8 as f32;
         frame[..32].copy_from_slice(&params);
         frame[32..36].copy_from_slice(&self.weather.update(&params, self.viewport));
+        frame[41] = self.weather.glass_opacity();
         self.ctx
             .UpdateSubresource(&self.constants, 0, None, frame.as_ptr().cast(), 0, 0);
         self.ctx.VSSetShader(&self.vs, None);
