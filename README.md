@@ -45,4 +45,19 @@ Windows 10 / 11 x64 的写实动态桌面壁纸。首个场景为山林四季，
 
 唯一版本源为 [Cargo.toml](Cargo.toml) 的 `package.version`。干净的 `main` 分支可执行 `./scripts/release.ps1 patch -DryRun` 预览，也支持 `minor`、`major` 或明确的新 SemVer。移除 `-DryRun` 会更新清单、锁文件和变更日志，通过检查后生成本地发布提交及附注标签，不会推送。
 
-推送 `v*` 标签后，[Windows 发布工作流](.github/workflows/release.yml) 按配置核对版本和对应变更日志，构建 `Atmosphere-v<版本>-windows-x64.exe` 并附 SHA-256。闭源工程只在私有环境维护源代码，分享时仅提供选定二进制及校验值。
+发布时先推送 `main`，再单独推送本次正式标签。以下命令在发布脚本完成、当前提交仍是发布提交时执行。只推送分支不会触发发布。
+
+```powershell
+$tag = 'v' + (cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json).packages[0].version
+if ((git tag --points-at HEAD --list $tag) -cne $tag) { throw '请先核对发布提交和标签' }
+git push origin main
+if ($LASTEXITCODE -ne 0) { throw 'main 推送失败' }
+git push origin "refs/tags/$tag"
+if ($LASTEXITCODE -ne 0) { throw '标签推送失败' }
+```
+
+在 [Actions](https://github.com/VirgoooooX/Atmosphere-Desktop/actions/workflows/release.yml) 确认本次标签与提交对应的运行，等待发布步骤成功。若没有运行记录，先核对远端标签和工作流状态。已有失败记录时查看对应步骤日志，不移动正式标签。
+
+推送 `v<版本>` 标签后，[Windows 发布工作流](.github/workflows/release.yml) 按配置核对版本和对应变更日志，构建 `Atmosphere-v<版本>-windows-x64.exe` 并附 SHA-256。闭源工程只在私有环境维护源代码，分享时仅提供选定二进制及校验值。
+
+仅验证自动构建时可使用 `v<版本>-verify` 标签。它执行同一套版本检查、测试和打包，跳过发布。验证后清理测试标签，避免干扰后续变更日志。
