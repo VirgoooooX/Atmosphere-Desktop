@@ -1,0 +1,12 @@
+[package]
+name = "atmosphere-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "Atmosphere"
+path = "src/main.rs"
+
+[profile.release]
+strip = "symbols"

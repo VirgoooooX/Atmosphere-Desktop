@@ -1,0 +1,13 @@
+/target/
+/.run/
+.env
+.env.*
+*.log
+*.pid
+*.pdb
+*.key
+*.pfx
+.vs/
+.idea/
+Thumbs.db
+/.codegraph/

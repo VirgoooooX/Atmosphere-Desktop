@@ -1,0 +1,41 @@
+name: Windows release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify version and extract changelog
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $v = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -cne "v$v") { throw 'Version mismatch' }
+          $section = (Get-Content CHANGELOG.md -Raw) -csplit '(?m)(?=^## )' |
+              Where-Object { $_.StartsWith("## v$v · ") }
+          if (@($section).Count -ne 1) { throw 'Missing or duplicate changelog section' }
+          $body = ($section -split '\r?\n', 2)[1].Trim()
+          if ($body -notmatch '(?m)^- \S') { throw 'Empty changelog' }
+          $body | Set-Content notes.md -Encoding utf8NoBOM
+      - name: Test and package
+        shell: pwsh
+        run: |
+          ./scripts/check.ps1
+          $name = "Atmosphere-$env:GITHUB_REF_NAME-windows-x64.exe"
+          Copy-Item target/release/Atmosphere.exe $name
+          "$((Get-FileHash $name -Algorithm SHA256).Hash)  $name" | Set-Content "$name.sha256" -Encoding ascii
+      - name: Publish executable and checksum
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = "Atmosphere-$env:GITHUB_REF_NAME-windows-x64.exe"
+          gh release create $env:GITHUB_REF_NAME --verify-tag --notes-file notes.md $name "$name.sha256"
