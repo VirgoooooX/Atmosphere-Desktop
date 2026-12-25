@@ -67,6 +67,7 @@ struct Snapshot {
     fps: u32,
     scale: u32,
     battery_full: bool,
+    sync_accent: bool,
     autorun: bool,
     disable_update_check: bool,
     favorites: Vec<Scene>,
@@ -647,6 +648,7 @@ impl Panel {
             fps: cfg.fps,
             scale: cfg.scale,
             battery_full: cfg.battery_full,
+            sync_accent: !cfg.disable_accent_sync,
             autorun: autorun(false),
             disable_update_check: cfg.disable_update_check,
             favorites: cfg.favorites.clone(),
@@ -3002,7 +3004,7 @@ impl Panel {
         let render = self.paint_card(cv, x, y + s(SECTION_OFFSET), w, 3.0 * rh + s(2.0), &s);
         y = render.bottom() + s(CARD_GAP);
         self.paint_section_title(cv, "常规", x, y, w);
-        let general = self.paint_card(cv, x, y + s(SECTION_OFFSET), w, 4.0 * rh + s(2.0), &s);
+        let general = self.paint_card(cv, x, y + s(SECTION_OFFSET), w, 5.0 * rh + s(2.0), &s);
         let right = x + w - s(CARD_PAD);
         let update_status = self.updater.status.clone();
         let rows = [
@@ -3012,6 +3014,11 @@ impl Panel {
                 Icon::Battery,
                 "电池供电时限制至 30 FPS",
                 "接通电源后恢复原帧率上限",
+            ),
+            (
+                Icon::Scene,
+                "联动 Windows 主题色",
+                "跟随主屏场景取色，关闭或退出时恢复原色",
             ),
             (Icon::Power, "开机自动启动", "登录 Windows 后在托盘运行"),
             (
@@ -3104,9 +3111,10 @@ impl Panel {
                 !self.snap.battery_full,
                 HitId::Cmd(348),
             ),
-            (general.y, self.snap.autorun, HitId::Cmd(349)),
+            (general.y, self.snap.sync_accent, HitId::Cmd(350)),
+            (general.y + rh, self.snap.autorun, HitId::Cmd(349)),
             (
-                general.y + 3.0 * rh,
+                general.y + 4.0 * rh,
                 !self.snap.disable_update_check,
                 HitId::Cmd(35),
             ),
@@ -3124,7 +3132,7 @@ impl Panel {
             cv,
             BoxF::new(
                 right - s(116.0),
-                general.y + rh + inset,
+                general.y + 2.0 * rh + inset,
                 s(116.0),
                 s(CONTROL_H),
             ),
@@ -3139,7 +3147,7 @@ impl Panel {
             cv,
             BoxF::new(
                 right - s(162.0),
-                general.y + 2.0 * rh + inset,
+                general.y + 3.0 * rh + inset,
                 s(162.0),
                 s(CONTROL_H),
             ),
@@ -3158,7 +3166,7 @@ impl Panel {
                 cv,
                 BoxF::new(
                     right - s(262.0),
-                    general.y + 2.0 * rh + inset,
+                    general.y + 3.0 * rh + inset,
                     s(90.0),
                     s(CONTROL_H),
                 ),
@@ -3622,6 +3630,7 @@ impl Panel {
                 PostMessageW(h, ACTION, 99, 0);
             }
             348 => cfg.battery_full = !cfg.battery_full,
+            350 => cfg.disable_accent_sync = !cfg.disable_accent_sync,
             400 => {
                 if !cfg.favorites.contains(&sc) {
                     cfg.favorites.push(sc)

@@ -1,5 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #![windows_subsystem = "windows"]
+mod accent;
 mod desktop;
 mod model;
 mod moon;
@@ -318,6 +319,7 @@ struct Screen {
     mon: Monitor,
     gpu: gpu::Renderer,
     thumbs: Rc<[ui_draw::Thumbnail]>,
+    layers_changed: bool,
     frames: u64,
     t: f64,
     last: Option<Instant>,
@@ -335,6 +337,7 @@ impl Screen {
 
     fn apply(&mut self, scene: ui::PreparedScene) {
         (self.gpu.layers, self.thumbs) = scene;
+        self.layers_changed = true;
     }
 }
 impl Drop for Screen {
@@ -368,6 +371,7 @@ unsafe fn screens(cfg: &mut Config) -> Result<Vec<Screen>, String> {
             mon,
             gpu,
             thumbs: Rc::default(),
+            layers_changed: true,
             frames: 0,
             t: 0.,
             last: None,
@@ -478,6 +482,11 @@ unsafe fn run(
     SetWindowLongPtrW(h, GWLP_USERDATA, (&mut *panel as *mut ui::Panel) as isize);
     let _guard = UserDataGuard(h);
     let mut list = screens(&mut cfg)?;
+    let mut accent = if diagnostic || cfg.disable_accent_sync {
+        None
+    } else {
+        accent::Sync::new()
+    };
     if let Some(f) = cfg.forecast() {
         panel.net.next = f.at.saturating_add(1800);
     }
@@ -510,10 +519,18 @@ unsafe fn run(
                 } else {
                     let id = list[panel.index].mon.id.clone();
                     let before = cfg.scene(&id).clone();
+                    let was_disabled = cfg.disable_accent_sync;
                     match panel.command(msg.wParam, &mut cfg, &mut list, &mut paused) {
                         Ok(true) => persist(&cfg),
                         Ok(false) => {}
                         Err(e) => alert(&e),
+                    }
+                    if !diagnostic && was_disabled != cfg.disable_accent_sync {
+                        accent = if cfg.disable_accent_sync {
+                            None
+                        } else {
+                            accent::Sync::new()
+                        };
                     }
                     // WM_PAINT re-enters the panel. Finish command handling before dispatching it.
                     if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && panel.first_frame_ready() {
@@ -684,14 +701,28 @@ unsafe fn run(
             let mut params = s.sim.params;
             params[2] = s.sim.elapsed as f32;
             params[22] = if diagnostic { s.frames as f32 } else { -1. };
-            if let Err(e) = s.gpu.draw(params) {
-                if retries >= 2 {
-                    return Err(e.to_string());
+            let primary = s.mon.rect.left == 0 && s.mon.rect.top == 0;
+            let sample = primary
+                && accent
+                    .as_mut()
+                    .is_some_and(|sync| sync.due(scene, &params, now, s.layers_changed));
+            s.layers_changed = false;
+            match s.gpu.draw(params, sample) {
+                Ok(Some(color)) => {
+                    if let Some(sync) = &mut accent {
+                        sync.apply(color);
+                    }
                 }
-                draw_failed = true;
-                retries += 1;
-                PostMessageW(h, ACTION, 99, 0);
-                break;
+                Ok(None) => {}
+                Err(e) => {
+                    if retries >= 2 {
+                        return Err(e.to_string());
+                    }
+                    draw_failed = true;
+                    retries += 1;
+                    PostMessageW(h, ACTION, 99, 0);
+                    break;
+                }
             }
             s.frames += 1;
             s.last = Some(now);
@@ -721,7 +752,7 @@ unsafe fn run(
                 p[2] = panel.sim.elapsed as _;
                 p[22] = -1.;
                 let child = GetDlgItem(h, 80);
-                if preview.draw(p).is_err() {
+                if preview.draw(p, false).is_err() {
                     panel.preview = None;
                     ShowWindow(child, SW_HIDE);
                     panel.invalidate();

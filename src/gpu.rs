@@ -303,7 +303,48 @@ impl Renderer {
             name: m.name,
         })
     }
-    pub unsafe fn draw(&mut self, mut params: [f32; 32]) -> Result<()> {
+    // Read a sparse grid from the finished landscape, before transient particles.
+    unsafe fn sample(&self) -> Result<[[u8; 4]; 512]> {
+        let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        back.GetDesc(&mut desc);
+        let (w, h) = (desc.Width, desc.Height);
+        desc.Height = 16;
+        desc.BindFlags = 0;
+        desc.MiscFlags = 0;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+        let mut staging = None;
+        self.device
+            .CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.unwrap();
+        for row in 0..16 {
+            let y = (2 * row + 1) * h / 32;
+            let area = D3D11_BOX {
+                left: 0,
+                top: y,
+                front: 0,
+                right: w,
+                bottom: y + 1,
+                back: 1,
+            };
+            self.ctx
+                .CopySubresourceRegion(&staging, 0, 0, row, 0, &back, 0, Some(&area));
+        }
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let pixels = std::array::from_fn(|i| {
+            let x = (2 * (i % 32) + 1) * w as usize / 64;
+            *map.pData
+                .byte_add(i / 32 * map.RowPitch as usize + 4 * x)
+                .cast::<[u8; 4]>()
+        });
+        self.ctx.Unmap(&staging, 0);
+        Ok(pixels)
+    }
+
+    pub unsafe fn draw(&mut self, mut params: [f32; 32], sample: bool) -> Result<Option<u32>> {
         self.ctx
             .OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
         self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -330,6 +371,14 @@ impl Renderer {
         self.ctx.PSSetShader(&self.ps, None);
         self.ctx.OMSetBlendState(None, None, u32::MAX);
         self.ctx.Draw(3, 0);
+        let accent = if sample && frame[32] < 0.01 {
+            self.sample()
+                .map(|pixels| crate::accent::color(&pixels, &params))
+                .inspect_err(|e| eprintln!("场景取色失败: {e}"))
+                .ok()
+        } else {
+            None
+        };
         if !self.weather.batch.is_empty() {
             let count = self.weather.batch.len();
             self.weather
@@ -347,7 +396,8 @@ impl Renderer {
             self.weather.batch.truncate(count);
         }
 
-        self.chain.Present(0, DXGI_PRESENT(0)).ok()
+        self.chain.Present(0, DXGI_PRESENT(0)).ok()?;
+        Ok(accent)
     }
 }
 

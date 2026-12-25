@@ -107,6 +107,7 @@ pub struct Config {
     pub fps: u32,
     pub scale: u32,
     pub battery_full: bool,
+    pub disable_accent_sync: bool,
     pub disable_update_check: bool,
 }
 pub fn path(file: &str) -> PathBuf {
