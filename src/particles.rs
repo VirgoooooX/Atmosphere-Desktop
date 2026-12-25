@@ -564,21 +564,27 @@ impl Weather {
                 let petal = key.2 == 4;
                 let f = ((wind * 20. - 5.) / 22.).clamp(0.25, 1.);
 
-                for (z, n) in [
-                    (4. + f * 6.).round() as usize,
-                    (4. + f * 7.).round() as usize,
-                    if f > 0.6 { 4 } else { 2 },
-                ]
-                .into_iter()
-                .enumerate()
-                {
+                let counts = if petal {
+                    [
+                        (5. + f * 7.).round() as usize,
+                        (5. + f * 8.).round() as usize,
+                        if f > 0.6 { 4 } else { 3 },
+                    ]
+                } else {
+                    [
+                        (5. + f * 8.).round() as usize,
+                        (5. + f * 9.).round() as usize,
+                        if f > 0.6 { 5 } else { 3 },
+                    ]
+                };
+                for (z, n) in counts.into_iter().enumerate() {
                     for _ in 0..n {
                         let speed = [0.58, 1., 1.48][z];
-                        let sz = (if petal {
-                            5.2 + r() * 3.4
+                        let sz = if petal {
+                            (6.4 + r() * 1.8) * [0.90, 1., 1.10][z]
                         } else {
-                            7.8 + r() * 4.8
-                        }) * [0.58, 1., 1.55][z];
+                            (6.6 + r().powf(1.25) * 7.6) * [0.48, 0.92, 1.52][z]
+                        };
                         let vx = (0.95 + r() * 1.35) * (0.65 + f * 1.15) * speed;
                         self.leaves.push([
                             r() * w,
@@ -591,7 +597,27 @@ impl Weather {
                             r() * TAU,
                             0.03 + r() * 0.045,
                             r() * TAU,
-                            [0.42, 0.78, 0.30][z] + r() * [0.20, 0.16, 0.16][z],
+                            if petal {
+                                let u = r();
+                                let solid = [0.24, 0.39, 0.30][z];
+                                if u < solid {
+                                    1.
+                                } else {
+                                    let x = (u - solid) / (1. - solid);
+                                    [0.48, 0.62, 0.50][z] + x * [0.43, 0.32, 0.40][z]
+                                }
+                            } else {
+                                // Stable per-leaf depth/opacity. A real subset has a fully opaque
+                                // interior; the rest are translucent at varying distances.
+                                let u = r();
+                                let solid = [0.19, 0.44, 0.32][z];
+                                if u < solid {
+                                    1.
+                                } else {
+                                    let x = (u - solid) / (1. - solid);
+                                    [0.42, 0.67, 0.34][z] + x * [0.34, 0.28, 0.50][z]
+                                }
+                            },
                             vx,
                         ]);
                     }
@@ -941,4 +967,50 @@ fn glass_transition() {
     p[15] = 0.;
     weather.update(&p, [1720., 720.]);
     assert!(weather.batch.iter().all(|v| v[5] < 0.));
+}
+
+#[test]
+fn autumn_leaves_have_stable_mixed_opacity_and_varied_size() {
+    let mut w = Weather::default();
+    let mut p = [0.; 32];
+    p[31] = 14.;
+    p[14] = 1.2;
+    w.update(&p, [1920., 1080.]);
+    let sizes: Vec<f32> = w.leaves.iter().map(|b| b[2]).collect();
+    let alpha: Vec<f32> = w.leaves.iter().map(|b| b[10]).collect();
+    assert!(sizes.len() >= 25 && sizes.len() <= 35);
+    assert!(sizes.iter().copied().fold(f32::INFINITY, f32::min) < 5.);
+    assert!(sizes.iter().copied().fold(0., f32::max) > 14.);
+    assert!(alpha.contains(&1.));
+    assert!(alpha.iter().any(|&a| a < 0.6));
+    for i in 1..=60 {
+        p[2] = i as f32 / 60.;
+        w.update(&p, [1920., 1080.]);
+        assert_eq!(w.leaves.iter().map(|b| b[10]).collect::<Vec<_>>(), alpha);
+        assert_eq!(w.leaves.iter().map(|b| b[2]).collect::<Vec<_>>(), sizes);
+    }
+    // Spring has similar-sized petals, a modest count increase and its own stable mixed alpha.
+    let mut spring = Weather::default();
+    p[31] = 4.;
+    p[2] = 0.;
+    spring.update(&p, [1920., 1080.]);
+    let petals: Vec<_> = spring.leaves.iter().map(|b| (b[2], b[10])).collect();
+    assert!(petals.len() >= 25 && petals.len() <= 30);
+    let lo = petals.iter().map(|b| b.0).fold(f32::INFINITY, f32::min);
+    let hi = petals.iter().map(|b| b.0).fold(0., f32::max);
+    assert!(hi / lo < 1.60);
+    assert!(petals.iter().any(|b| b.1 == 1.));
+    assert!(petals.iter().any(|b| b.1 < 0.7));
+    for i in 1..=60 {
+        p[2] = i as f32 / 60.;
+        spring.update(&p, [1920., 1080.]);
+        assert_eq!(
+            spring
+                .leaves
+                .iter()
+                .map(|b| (b[2], b[10]))
+                .collect::<Vec<_>>(),
+            petals
+        );
+    }
 }

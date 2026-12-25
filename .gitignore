@@ -1,5 +1,6 @@
 /target/
 /.run/
+/scene-sources/
 .env
 .env.*
 *.log

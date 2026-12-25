@@ -70,10 +70,10 @@ impl Scene {
             (0, 7.),
             (0, 17.),
             (6, 13.),
-            (0, 17.),
+            (0, 12.), // Autumn wind: bright clear daylight; falling leaves remain.
             (0, 21.),
-            (0, 7.),
-            (10, 12.),
+            (0, 12.),  // Snowy mountain preset: fully established snow under clear daylight.
+            (12, 12.), // Winter snowfall: real blizzard. Snow depth stays independent.
             (4, 10.),
             (0, 8.),
             (0, 22.),
@@ -140,8 +140,73 @@ fn package_entry(id: &str) -> Result<(crate::pack::Manifest, Vec<u8>), String> {
     Ok((m, data))
 }
 
-pub fn package(id: &str) -> Result<Vec<u8>, String> {
-    package_entry(id).map(|(_, data)| data)
+pub fn package(id: &str) -> Result<std::borrow::Cow<'static, [u8]>, String> {
+    use std::borrow::Cow;
+    if let Some(b) = crate::pack::builtin(id) {
+        // A local copy of equal or older version is preserved but never shadows the built-in.
+        // An absent or corrupt local upgrade likewise falls back to the built-in.
+        return Ok(match package_entry(b.id) {
+            Ok((m, data)) if m.version > b.version => Cow::Owned(data),
+            _ => Cow::Borrowed(b.bytes),
+        });
+    }
+    package_entry(id).map(|(_, data)| Cow::Owned(data))
+}
+
+pub fn validate_import(m: &crate::pack::Manifest) -> Result<(), String> {
+    if let Some(b) = crate::pack::builtin(&m.id) {
+        let active = package_entry(b.id)
+            .ok()
+            .map_or(b.version, |(old, _)| b.version.max(old.version));
+        if m.version <= active {
+            return Err(format!(
+                "「{}」已有内置或本地较新版（v{}），无需重复导入。请从「切换场景包」选择；如需独立版本，请使用不同场景 ID。",
+                b.name, active
+            ));
+        }
+    }
+    Ok(())
+}
+
+// A catalog always includes both built-ins, even when LOCALAPPDATA has no scenes.
+pub fn available() -> Result<Vec<(String, String)>, String> {
+    let mut entries = Vec::new();
+    for b in &crate::pack::BUILTINS {
+        let update = package_entry(b.id)
+            .ok()
+            .filter(|(m, _)| m.version > b.version);
+        let label = match update {
+            Some((m, _)) => format!("{} · 内置 / 本地更新 v{}", b.name, m.version),
+            None => format!("{} · 内置 v{}", b.name, b.version),
+        };
+        entries.push((crate::pack::selection_id(b.id).to_owned(), label));
+    }
+    entries.extend(
+        installed()?
+            .into_iter()
+            .filter(|(id, _)| crate::pack::builtin(id).is_none()),
+    );
+    Ok(entries)
+}
+
+// The removal menu only includes real removable external files, never built-in resources.
+// A newer override can explicitly be removed to return to its same built-in.
+pub fn removable() -> Result<Vec<(String, String)>, String> {
+    Ok(installed()?
+        .into_iter()
+        .filter_map(|(id, label)| match crate::pack::builtin(&id) {
+            Some(b) => package_entry(b.id)
+                .ok()
+                .filter(|(m, _)| m.version > b.version)
+                .map(|(m, _)| {
+                    (
+                        b.id.to_owned(),
+                        format!("{} · 移除本地更新 v{}（保留内置）", b.name, m.version),
+                    )
+                }),
+            None => Some((id, label)),
+        })
+        .collect())
 }
 
 // Only scan on demand. Keep damaged entries visible so they can be removed.
@@ -210,6 +275,23 @@ impl Config {
         }
     }
 
+    // An older saved named preset used medium snowfall. Explicit weather picks
+    // reset pick=0, so leave all manually selected weather and custom timing intact.
+    fn refresh_named_presets(&mut self) {
+        for scene in std::iter::once(&mut self.common)
+            .chain(self.screens.values_mut())
+            .chain(&mut self.favorites)
+        {
+            if scene.mode == 2 && scene.pick == 17 && scene.kind == 11 {
+                scene.kind = Self::winter_snow_kind();
+            }
+        }
+    }
+
+    fn winter_snow_kind() -> u8 {
+        Scene::preset(16).kind
+    }
+
     pub fn load() -> Self {
         let mut cfg: Self = fs::read(path("settings.json"))
             .ok()
@@ -221,6 +303,7 @@ impl Config {
         if ![50, 75, 100].contains(&cfg.scale) {
             cfg.scale = 100
         }
+        cfg.refresh_named_presets();
         cfg
     }
     pub fn scene(&self, id: &str) -> &Scene {
@@ -388,10 +471,9 @@ impl Simulation {
         };
         let minutes = if staged {
             match pick {
-                1 | 11 | 16 => rise,
+                1 | 11 => rise,
                 19 => rise + 48.,
                 12 => set - 28.,
-                14 => set,
                 5 | 10 | 15 | 20 => set + 120.,
                 _ => (rise + set) * 0.5,
             }
@@ -413,7 +495,7 @@ impl Simulation {
         ][k as usize];
         target[11] = match pick {
             11 => 0.65 * 0.15,
-            16 => 0.85,
+            16 => 1.,
             17 => 0.5,
             18 => 0.25,
             19 => 0.32 * 0.15,
@@ -484,6 +566,7 @@ impl Simulation {
             11 => 2.,
             13 => 19.,
             14 => 26.,
+            17 if k == 12 => 42., // Blizzard wind, matching explicit simulated severe weather.
             _ => wind,
         };
         let temp = if simulated {
@@ -792,4 +875,237 @@ fn remove_package_preserves_settings() {
     assert!(cfg.favorites[0].package.is_empty());
     assert_eq!(cfg.favorites[0].kind, 8);
     assert_eq!(cfg.screens["right"].package, "other");
+}
+
+#[test]
+fn four_clear_daylight_presets_and_full_snow() {
+    let cfg = Config::default();
+    for (i, season) in [(1, 5), (5, 4), (13, 6), (15, 7)] {
+        let mut sim = Simulation::default();
+        sim.tick(&Scene::preset(i), &cfg, 0.);
+        assert_eq!(sim.params[12], 0., "clear preset {}", i);
+        assert_eq!(sim.params[season], 1.);
+        assert_eq!(sim.params[8], 0., "no night overlay");
+        assert_eq!(sim.params[9], 0., "no mist overlay");
+        assert_eq!(sim.params[28], 0., "no baked cloud cover");
+        assert!(sim.params[25] > 0.99);
+        assert_eq!(sim.params[16], 0.);
+        assert_eq!(sim.params[17], 0.);
+        assert_eq!(sim.params[24], 0.);
+        if i == 13 {
+            assert_eq!(sim.params[31], 14., "keep autumn leaves");
+        }
+        if i == 15 {
+            assert_eq!(sim.params[11], 1., "full snow");
+        }
+    }
+}
+#[test]
+fn depth_transition_needs_no_direction_state() {
+    let cfg = Config::default();
+    let mut sim = Simulation::default();
+    let mut sc = Scene::preset(16);
+    sim.tick(&sc, &cfg, 0.);
+    let depth = sim.params[11];
+    sc.hour = Some(23.);
+    sim.tick(&sc, &cfg, 0.04);
+    assert_eq!(sim.params[11], depth);
+    assert_eq!(sim.params[3], 0.);
+    let thaw = Scene::preset(18);
+    sim.tick(&thaw, &cfg, 0.44);
+    let lower = sim.params[11];
+    assert!(lower < depth);
+    sim.tick(&thaw, &cfg, 0.2);
+    assert!(sim.params[11] < lower);
+    assert_eq!(sim.params[3], 0.);
+}
+
+// Integration contract: use actual candidate+legacy files, and the real atomic storage path.
+// Explicit invocation only with LOCALAPPDATA redirected to a dedicated isolated test directory.
+#[test]
+#[ignore = "Requires actual format-2/3 packages and isolated LOCALAPPDATA"]
+fn rich_package_storage_integration() {
+    let sandbox = std::env::var_os("ATMOSPHERE_QA_STORAGE_ROOT").expect("isolated storage root");
+    assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&sandbox));
+    let root = std::path::PathBuf::from(sandbox);
+    assert!(root.ends_with("import-storage-sandbox"));
+    let read = |var| read_package(&std::env::var(var).expect("actual package path")).unwrap();
+    let legacy = read("ATMOSPHERE_QA_FORMAT2");
+    let rich = read("ATMOSPHERE_QA_FORMAT3");
+    let old = crate::pack::parse(&legacy).unwrap().0;
+    let new = crate::pack::parse(&rich).unwrap().0;
+    assert_eq!((old.format, new.format), (2, 3));
+    assert_eq!(old.id, new.id);
+    assert!(new.version > old.version);
+    let name = format!("scene-{}.atmos", new.id);
+    let mut cfg = Config::default();
+    cfg.common.package = new.id.clone();
+    cfg.store().unwrap();
+    let original_settings = fs::read(path("settings.json")).unwrap();
+    save(&name, &legacy).unwrap();
+    assert_eq!(package_entry(&new.id).unwrap().0.version, old.version);
+    save(&name, &rich).unwrap();
+    let (installed_manifest, installed_bytes) = package_entry(&new.id).unwrap();
+    assert_eq!(installed_manifest.version, new.version);
+    assert_eq!(installed_bytes, rich);
+    assert!(installed().unwrap().iter().any(|(id, _)| id == &new.id));
+    assert_eq!(fs::read(path("settings.json")).unwrap(), original_settings);
+    // Reject corruption before installing it, preserving the last valid same-ID package.
+    let mut corrupt = rich.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(crate::pack::parse(&corrupt).is_err());
+    assert_eq!(package(&new.id).unwrap().as_ref(), rich.as_slice());
+    // Built-in scene remains independent from installed package state.
+    assert_eq!(
+        crate::pack::parse(crate::pack::BUILTIN).unwrap().0.id,
+        "mountain"
+    );
+    println!(
+        "ACTUAL ISOLATED STORAGE: format 2 -> 3 validated, same ID version update, config bytes preserved"
+    );
+}
+
+// QA only: capture the actual fixed-preset simulation parameters for D3D A/B.
+#[test]
+#[ignore = "Explicit QA output path required"]
+fn export_botanical_preset_parameters() {
+    let path = std::env::var_os("ATMOSPHERE_QA_PRESETS").expect("QA output file");
+    let cfg = Config::default();
+    let params: Vec<_> = [3usize, 13usize]
+        .into_iter()
+        .map(|index| {
+            let mut simulation = Simulation::default();
+            simulation.tick(&Scene::preset(index), &cfg, 0.);
+            simulation.params
+        })
+        .collect();
+    assert_eq!(params[0][31], 4.);
+    assert_eq!(params[1][31], 14.);
+    std::fs::write(path, serde_json::to_vec_pretty(&params).unwrap()).unwrap();
+}
+
+#[test]
+fn winter_snowfall_preset_is_real_blizzard_and_migrates_only_named_weather() {
+    let winter = Scene::preset(16);
+    assert_eq!(winter.pick, 17);
+    assert_eq!(winter.kind, 13);
+    assert_eq!(NAMES[winter.kind as usize - 1], "暴雪");
+    let mut sim = Simulation::default();
+    sim.tick(&winter, &Config::default(), 0.);
+    assert_eq!(sim.params[12], 12.);
+    assert_eq!(sim.params[13], 3.);
+    assert_eq!(sim.params[14], 2.1);
+    assert_eq!(
+        sim.params[11], 0.5,
+        "ground snow independent of falling snow"
+    );
+    let mut legacy = winter.clone();
+    legacy.kind = 11;
+    legacy.package = "lighthouse-coast".into();
+    legacy.hour = Some(14.);
+    let mut manual = legacy.clone();
+    manual.pick = 0;
+    let mut cfg = Config {
+        common: legacy.clone(),
+        favorites: vec![manual.clone(), legacy.clone()],
+        ..Default::default()
+    };
+    cfg.screens.insert("left".into(), legacy.clone());
+    cfg.screens.insert("right".into(), manual.clone());
+    cfg.refresh_named_presets();
+    legacy.kind = 13;
+    assert!(cfg.common == legacy && cfg.favorites[1] == legacy && cfg.screens["left"] == legacy);
+    assert!(cfg.favorites[0] == manual && cfg.screens["right"] == manual);
+    let mut old = Scene::preset(16);
+    old.kind = 11;
+    let mut old_sim = Simulation::default();
+    old_sim.tick(&old, &Config::default(), 0.);
+    let mut before = crate::particles::Weather::default();
+    before.update(&old_sim.params, [1280., 720.]);
+    let mut after = crate::particles::Weather::default();
+    after.update(&sim.params, [1280., 720.]);
+    let n = |w: &crate::particles::Weather| {
+        w.batch
+            .iter()
+            .filter(|v| v[5] >= -4. && v[5] <= -2.)
+            .count()
+    };
+    assert!(
+        n(&after) > n(&before) * 2,
+        "actual particle batch count: {} -> {}",
+        n(&before),
+        n(&after)
+    );
+}
+#[test]
+#[ignore = "Explicit QA output path required"]
+fn export_winter_blizzard_parameters() {
+    let path = std::env::var_os("ATMOSPHERE_QA_PRESETS").expect("QA output file");
+    let cfg = Config::default();
+    let mut old = Scene::preset(16);
+    old.kind = 11;
+    let params: Vec<_> = [old, Scene::preset(16), Scene::preset(3), Scene::preset(13)]
+        .iter()
+        .map(|scene| {
+            let mut sim = Simulation::default();
+            sim.tick(scene, &cfg, 0.);
+            sim.params
+        })
+        .collect();
+    std::fs::write(path, serde_json::to_vec_pretty(&params).unwrap()).unwrap();
+}
+
+// Explicit real file integration test; unrelated production configuration never touched.
+#[test]
+#[ignore = "Requires an isolated empty LOCALAPPDATA directory"]
+fn builtins_storage_upgrade_and_catalog() {
+    let root = std::env::var_os("ATMOSPHERE_QA_BUILTINS_ROOT").expect("isolated root");
+    assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
+    assert!(std::path::PathBuf::from(root).ends_with("builtins-storage-sandbox"));
+    assert!(installed().unwrap().is_empty());
+    let names = available().unwrap();
+    assert_eq!(
+        names.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
+        ["", "lighthouse-coast"]
+    );
+    assert!(removable().unwrap().is_empty());
+    for b in &crate::pack::BUILTINS {
+        assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
+        let (m, _) = crate::pack::parse(b.bytes).unwrap();
+        assert!(validate_import(&m).is_err());
+    }
+    let b = crate::pack::builtin("lighthouse-coast").unwrap();
+    let file = format!("scene-{}.atmos", b.id);
+    save(&file, b.bytes).unwrap();
+    assert_eq!(available().unwrap().len(), 2);
+    assert!(removable().unwrap().is_empty());
+    assert!(matches!(
+        package(b.id).unwrap(),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    // Real compatible update from identical authored layers, only manifest version differs.
+    let tail = b.bytes[4..].iter().position(|&x| x == 10).unwrap() + 4;
+    let mut m: serde_json::Value = serde_json::from_slice(&b.bytes[4..tail]).unwrap();
+    m["version"] = (b.version + 1).into();
+    let mut data = vec![0; 4];
+    data.extend(serde_json::to_vec(&m).unwrap());
+    data.push(10);
+    data.extend(&b.bytes[tail + 1..]);
+    let crc = crc32fast::hash(&data[4..]);
+    data[..4].copy_from_slice(&crc.to_le_bytes());
+    assert!(validate_import(&crate::pack::parse(&data).unwrap().0).is_ok());
+    save(&file, &data).unwrap();
+    assert_eq!(package(b.id).unwrap().as_ref(), data.as_slice());
+    assert_eq!(available().unwrap().len(), 2);
+    assert_eq!(removable().unwrap().len(), 1);
+    assert_eq!(removable().unwrap()[0].0, b.id);
+    assert!(validate_import(&crate::pack::parse(b.bytes).unwrap().0).is_err());
+    // A damaged copy never masks the built-in.
+    save(&file, b"corrupt").unwrap();
+    assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
+    assert_eq!(available().unwrap().len(), 2);
+    assert!(removable().unwrap().is_empty());
+    std::fs::remove_file(path(&file)).unwrap();
+    assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
+    assert!(removable().unwrap().is_empty());
 }

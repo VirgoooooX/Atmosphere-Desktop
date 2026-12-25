@@ -702,6 +702,7 @@ impl Panel {
             return Ok(());
         }
         let data = read_package(String::from_utf16_lossy(&file).trim_end_matches('\0'))?;
+        validate_import(&pack::parse(&data)?.0)?;
         if self.preview.is_none() {
             self.preview_pending = true;
             self.prepare_preview(screen)?;
@@ -1796,7 +1797,7 @@ impl Panel {
                 self.snap.package_name.as_str(),
                 if self.snap.has_candidate {
                     "待应用预览"
-                } else if scene.package.is_empty() {
+                } else if pack::builtin(&scene.package).is_some() {
                     "内置场景包"
                 } else {
                     "已导入场景包"
@@ -1948,7 +1949,7 @@ impl Panel {
         let cy = left.y + left.h * 0.5;
         let sc = &self.snap.scene;
         let candidate = self.snap.has_candidate;
-        let custom = !sc.package.is_empty();
+        let custom = pack::builtin(&sc.package).is_none();
         if self.thumbs.len() == 7 {
             cv.thumbnail(
                 &self.thumbs[1],
@@ -2068,9 +2069,8 @@ impl Panel {
         let by = left.bottom() + s(10.0);
         let mut bx = left.x;
         for (label, cmd, show) in [
-            ("已安装场景", 30, true),
+            ("切换场景包", 30, true),
             ("移除场景包", 31, true),
-            ("切回内置山林", 24, custom),
             ("取消预览", 32, candidate),
             (
                 if self.snap.independent {
@@ -3205,17 +3205,19 @@ impl Panel {
             23 => {
                 let data = self.candidate.as_deref().ok_or("请先预览")?;
                 let m = pack::parse(data)?.0;
-                next.edit(id).package = m.id.clone();
-                install = Some((m.id, data));
+                validate_import(&m)?;
+                let key = pack::builtin(&m.id).map_or_else(|| m.id.clone(), |b| b.id.to_owned());
+                next.edit(id).package = pack::selection_id(&key).to_owned();
+                install = Some((key, data));
             }
             24 => next.edit(id).package.clear(),
             30 | 31 => {
-                let items = installed()?;
+                let items = if a == 30 { available()? } else { removable()? };
                 if items.is_empty() {
                     MessageBoxW(
                         self.h,
-                        w("还没有安装外部场景，请先导入场景包。").as_ptr(),
-                        w("已安装场景").as_ptr(),
+                        w("没有可移除的外部场景或本地更新。内置场景不能移除。").as_ptr(),
+                        w("移除场景包").as_ptr(),
                         MB_ICONINFORMATION,
                     );
                     return Ok(());
@@ -3229,10 +3231,18 @@ impl Panel {
                 if a == 30 {
                     next.edit(id).package = key.clone();
                 } else {
-                    let question = format!(
-                        "移除本地场景包「{}」？\n使用它的显示器和收藏将改用内置山林，保留模拟参数。只删除本机安装目录中的副本。",
-                        label.replace("&&", "&")
-                    );
+                    let builtin = pack::builtin(key);
+                    let question = if let Some(b) = builtin {
+                        format!(
+                            "移除「{}」的本地更新？\n使用它的显示器和收藏仍使用同名内置场景 v{}，不会移除内置资源。",
+                            b.name, b.version
+                        )
+                    } else {
+                        format!(
+                            "移除本地场景包「{}」？\n使用它的显示器和收藏将改用内置山林，保留模拟参数。只删除本机安装目录中的副本。",
+                            label.replace("&&", "&")
+                        )
+                    };
                     if MessageBoxW(
                         self.h,
                         w(&question).as_ptr(),
@@ -3242,7 +3252,9 @@ impl Panel {
                     {
                         return Ok(());
                     }
-                    next.forget_package(key);
+                    if builtin.is_none() {
+                        next.forget_package(key);
+                    }
                     remove = Some(key.clone());
                 }
             }
@@ -3260,9 +3272,14 @@ impl Panel {
         for (i, screen) in list.iter().enumerate() {
             let key = &next.scene(&screen.mon.id).package;
             let scene = if let Some((install_id, data)) = &install
-                && key.eq_ignore_ascii_case(install_id)
+                && pack::same_scene(key, install_id)
             {
                 prepare_scene(&screen.gpu, data)?
+            } else if let Some(remove_id) = &remove
+                && pack::same_scene(key, remove_id)
+                && let Some(b) = pack::builtin(remove_id)
+            {
+                prepare_scene(&screen.gpu, b.bytes)?
             } else if key != &cfg.scene(&screen.mon.id).package {
                 screen.prepare(key)?
             } else {

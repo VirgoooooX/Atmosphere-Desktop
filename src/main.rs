@@ -328,10 +328,16 @@ struct Screen {
 }
 impl Screen {
     unsafe fn prepare(&self, id: &str) -> Result<ui::PreparedScene, String> {
-        if id.is_empty() {
-            ui::prepare_scene(&self.gpu, pack::BUILTIN)
-        } else {
-            ui::prepare_scene(&self.gpu, &package(id)?)
+        let bytes = package(id)?;
+        match ui::prepare_scene(&self.gpu, bytes.as_ref()) {
+            Err(e)
+                if matches!(bytes, std::borrow::Cow::Owned(_)) && pack::builtin(id).is_some() =>
+            {
+                // A newer local override with undecodable textures must not hide the built-in.
+                eprintln!("本地场景更新无法解码，恢复同 ID 内置场景：{e}");
+                ui::prepare_scene(&self.gpu, pack::builtin(id).unwrap().bytes)
+            }
+            result => result,
         }
     }
 
@@ -693,7 +699,7 @@ unsafe fn run(
                     for i in 0..shared.params.len() {
                         s.sim.params[i] += (shared.params[i] - s.sim.params[i]) * (dt * 5.).min(1.);
                     }
-                    for i in [12, 13, 15, 20, 21, 23, 30, 31] {
+                    for i in [3, 12, 13, 15, 20, 21, 23, 30, 31] {
                         s.sim.params[i] = shared.params[i];
                     }
                 }
@@ -868,7 +874,11 @@ unsafe fn app() -> Result<(), String> {
         return Err("未知启动参数".into());
     }
     if arg == "--licenses" {
-        println!("{}", include_str!("../docs/third-party.txt"));
+        println!(
+            "{}\n{}",
+            include_str!("../docs/third-party.txt"),
+            include_str!("../docs/scenes/lighthouse-coast-licenses.txt")
+        );
         return Ok(());
     }
     if arg == "--version" {
@@ -924,7 +934,7 @@ unsafe fn app() -> Result<(), String> {
     let h = CreateWindowExW(
         0,
         name.as_ptr(),
-        w("Atmosphere · 山林与天气").as_ptr(),
+        w("Atmosphere · 场景与天气").as_ptr(),
         WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,

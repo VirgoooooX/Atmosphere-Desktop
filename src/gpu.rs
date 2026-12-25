@@ -15,6 +15,7 @@ use windows::{
 #[derive(Clone, Default)]
 pub struct Layers {
     legacy: bool,
+    rich_snow: bool,
     views: Vec<Option<ID3D11ShaderResourceView>>,
     exposure: f32,
     pub name: String,
@@ -260,7 +261,7 @@ impl Renderer {
         mut on_layer: impl FnMut(usize, u32, u32, &[u8]),
     ) -> std::result::Result<Layers, String> {
         let (m, layers) = pack::parse(data)?;
-        let mut views = Vec::new();
+        let mut views = Vec::with_capacity(pack::PARTS);
         for (i, layer) in layers.into_iter().enumerate() {
             if layer.is_empty() {
                 views.push(None);
@@ -281,7 +282,7 @@ impl Renderer {
                     }
                 }
             }
-            let sky = i == pack::SKY;
+            let sky = i == pack::SKY || i == pack::SNOW_SKY;
             if sky {
                 for j in 0..p.len() / 4 {
                     p[j] = p[j * 4];
@@ -292,13 +293,13 @@ impl Renderer {
                     .map_err(|e| e.to_string())?,
             );
         }
-        views.push(
-            self.texture(1024, 1024, crate::particles::atlas(), true, false)
-                .map_err(|e| e.to_string())?,
-        );
+        views[pack::ATLAS] = self
+            .texture(1024, 1024, crate::particles::atlas(), true, false)
+            .map_err(|e| e.to_string())?;
         Ok(Layers {
             views,
             legacy: m.format == 1,
+            rich_snow: m.format == 3,
             exposure: m.exposure,
             name: m.name,
         })
@@ -365,6 +366,8 @@ impl Renderer {
         frame[..32].copy_from_slice(&params);
         frame[32..36].copy_from_slice(&self.weather.update(&params, self.viewport));
         frame[41] = self.weather.glass_opacity();
+        frame[42] = self.layers.rich_snow as u8 as f32;
+        frame[43] = self.layers.views[pack::SNOW_SKY].is_some() as u8 as f32;
         self.ctx
             .UpdateSubresource(&self.constants, 0, None, frame.as_ptr().cast(), 0, 0);
         self.ctx.VSSetShader(&self.vs, None);

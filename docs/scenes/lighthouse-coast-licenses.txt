@@ -1,0 +1,6 @@
+灯塔海岸 / Lighthouse Coast · 场景资产许可与署名
+原创灯塔、屋舍、砖瓦、地貌与草甸布局、相机、天气/积雪几何、材质节点与最终渲染由 Atmosphere Desktop 项目建立；参考图仅作建模构图依据，正式场景为 Blender/Cycles 真实三维重建，不包含原参考照片贴板或 AI 整图。
+第三方真实扫描：Poly Haven, CC0 1.0 Universal (https://polyhaven.com/license).
+使用/衍生的扫描资产包括 coastal_cliff_02 (Rob Tuytel), rock_face_02 (Dario Barresi), boulder_01, namaqualand_boulder_02 (Greg Zaal / Rico Cilliers), coastal_cliff_01, coast_line_01, grass_medium_02, white_plaster_rough_01, white_plaster_02, roof_tiles, weathered_planks. 各原始资产可在 https://polyhaven.com/assets 查找。源纹理、岩体与建筑表面经布局、尺度、微表面及材质修改。
+部分植被原型：Gary Caogan, “gary-hometown-3d”, https://github.com/garycaogan/gary-hometown-3d ; 场景及文档许可 Creative Commons Attribution 4.0 International, https://creativecommons.org/licenses/by/4.0/ ; 项目许可说明：https://github.com/garycaogan/gary-hometown-3d/blob/main/LICENSE-%E5%9C%BA%E6%99%AF%E5%92%8C%E6%96%87%E6%A1%A3.md 。原作者项目与几何/材质原型的植被经本项目选取、修改、实例化、生态分布与季节外观重制，渲染为独立灯塔海岸场景。此署名不表示原作者参与、认可或背书 Atmosphere Desktop。
+独立新建场景请逐项检查模型、贴图和照片再分发权；上列许可不涵盖任意第三方素材。

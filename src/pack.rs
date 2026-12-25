@@ -1,6 +1,68 @@
 use serde::Deserialize;
 use std::io::Cursor;
 pub static BUILTIN: &[u8] = include_bytes!("../mountain.atmos");
+pub static LIGHTHOUSE: &[u8] = include_bytes!("../lighthouse-coast.atmos");
+
+pub struct BuiltinScene {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub version: u32,
+    pub bytes: &'static [u8],
+}
+// Static compressed source only: Renderer decodes the selected scene on demand, not this catalog.
+pub static BUILTINS: [BuiltinScene; 2] = [
+    BuiltinScene {
+        id: "mountain",
+        name: "山林",
+        version: 3,
+        bytes: BUILTIN,
+    },
+    BuiltinScene {
+        id: "lighthouse-coast",
+        name: "灯塔海岸",
+        version: 2,
+        bytes: LIGHTHOUSE,
+    },
+];
+pub fn builtin(id: &str) -> Option<&'static BuiltinScene> {
+    let id = if id.is_empty() { "mountain" } else { id };
+    BUILTINS.iter().find(|b| b.id.eq_ignore_ascii_case(id))
+}
+pub fn selection_id(id: &str) -> &str {
+    builtin(id).map_or(id, |b| if b.id == "mountain" { "" } else { b.id })
+}
+pub fn same_scene(a: &str, b: &str) -> bool {
+    selection_id(a).eq_ignore_ascii_case(selection_id(b))
+}
+#[test]
+fn builtin_catalog_integrity() {
+    assert_eq!(builtin("").unwrap().id, "mountain");
+    assert_eq!(selection_id("Mountain"), "");
+    assert!(same_scene("MOUNTAIN", ""));
+    for entry in &BUILTINS {
+        let (m, layers) = parse(entry.bytes).unwrap();
+        assert_eq!(
+            (m.id.as_str(), m.name.as_str(), m.version),
+            (entry.id, entry.name, entry.version)
+        );
+        assert!(matches!(
+            (entry.id, m.format),
+            ("mountain", 2) | ("lighthouse-coast", 3)
+        ));
+        if m.format == 3 {
+            for (i, b) in layers.into_iter().enumerate() {
+                if i == ATLAS {
+                    assert!(b.is_empty());
+                    continue;
+                }
+                assert!(!b.is_empty(), "embedded layer {i}");
+                let mask = [FIELD, SKY, SNOW_SKY].contains(&i);
+                let (w, h, _) = decode(b, mask).unwrap();
+                assert_eq!((w, h), (3840, 2160));
+            }
+        }
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
@@ -16,7 +78,24 @@ pub struct Manifest {
 }
 pub const FIELD: usize = 7;
 pub const SKY: usize = 8;
-pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; 9]), String> {
+pub const ATLAS: usize = 9;
+pub const RICH_START: usize = 10;
+pub const SNOW_SKY: usize = 21;
+pub const PARTS: usize = 22;
+pub const RICH_LAYERS: [&str; 11] = [
+    "snow-thin",
+    "snow-medium",
+    "snow-overcast",
+    "snow-night",
+    "snow-thin-overcast",
+    "snow-medium-overcast",
+    "snow-thin-night",
+    "snow-medium-night",
+    "overcast",
+    "winter-overcast",
+    "winter-night",
+];
+pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
     let bad = "场景格式、尺寸或校验值无效";
     if !(10..=64 * 1024 * 1024).contains(&bytes.len())
         || crc32fast::hash(&bytes[4..]).to_le_bytes() != bytes[..4]
@@ -32,7 +111,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; 9]), String> {
         .ok_or(bad)?
         .0;
     let m: Manifest = serde_json::from_slice(&bytes[4..end]).map_err(|_| bad)?;
-    if !matches!(m.format, 1 | 2)
+    if !matches!(m.format, 1 | 2 | 3)
         || m.version == 0
         || m.id.is_empty()
         || m.id.len() > 48
@@ -51,17 +130,31 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; 9]), String> {
     match m.format {
         1 if m.layers.len() == 8 && m.layers[7] == "snowfield" && m.masks.is_empty() => (),
         2 if m.layers.len() == 7 => (),
+        3 if m.layers.len() == 7 + RICH_LAYERS.len()
+            && m.layers.iter().skip(7).map(String::as_str).eq(RICH_LAYERS)
+            && m.masks.len() == 3
+            && ["snowfield", "sky", "snow-sky"]
+                .iter()
+                .all(|x| m.masks.iter().any(|y| y == *x)) =>
+        {
+            ()
+        }
         _ => return Err(bad.into()),
     }
     let mut rest = &bytes[end + 1..];
-    let mut parts = [&[][..]; 9];
+    let mut parts = [&[][..]; PARTS];
     for (i, &len) in m.lengths.iter().enumerate() {
         let slot = if i < m.layers.len() {
-            i
+            if m.format == 3 && i >= 7 {
+                RICH_START + i - 7
+            } else {
+                i
+            }
         } else {
             match m.masks[i - m.layers.len()].as_str() {
                 "sky" => SKY,
                 "snowfield" => FIELD,
+                "snow-sky" if m.format == 3 => SNOW_SKY,
                 _ => return Err(bad.into()),
             }
         };
@@ -154,4 +247,43 @@ fn optional_masks() {
     }
     assert!(parse(&sample(2, &["sky", "sky"])).is_err());
     assert!(parse(&sample(2, &["unknown"])).is_err());
+}
+
+#[test]
+fn rich_weather_scene_contract() {
+    let base = [
+        "clear", "spring", "autumn", "winter", "snow", "mist", "night",
+    ];
+    let mut layers: Vec<_> = base.into_iter().chain(RICH_LAYERS).collect();
+    let masks = ["sky", "snow-sky", "snowfield"];
+    let make = |layers: &[&str], masks: &[&str], version: u32| {
+        let n = layers.len() + masks.len();
+        let header = serde_json::json!({"format":3,"id":"lighthouse-test","name":"test","version":version,"exposure":1.0,"layers":layers,"masks":masks,"lengths":vec![1;n]});
+        let mut bytes = vec![0u8; 4];
+        bytes.extend(header.to_string().bytes());
+        bytes.push(b'\n');
+        bytes.extend(0..n as u8);
+        let crc = crc32fast::hash(&bytes[4..]);
+        bytes[..4].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    };
+    let valid = make(&layers, &masks, 2);
+    let (m, p) = parse(&valid).unwrap();
+    assert_eq!(m.format, 3);
+    assert_eq!(p[0], &[0]);
+    assert_eq!(p[6], &[6]);
+    assert_eq!(p[RICH_START], &[7]);
+    assert_eq!(p[18], &[15]);
+    assert_eq!(p[SKY], &[18]);
+    assert_eq!(p[SNOW_SKY], &[19]);
+    assert_eq!(p[FIELD], &[20]);
+    assert!(p[ATLAS].is_empty());
+    assert!(parse(&make(&layers, &["sky", "sky", "snowfield"], 2)).is_err());
+    assert!(parse(&make(&layers, &["sky", "snowfield"], 2)).is_err());
+    assert!(parse(&make(&layers, &masks, 0)).is_err());
+    layers[8] = "unknown";
+    assert!(parse(&make(&layers, &masks, 2)).is_err());
+    let mut corrupt = valid;
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(parse(&corrupt).is_err());
 }
