@@ -6,6 +6,7 @@ mod moon;
 mod particles;
 mod ui;
 mod ui_draw;
+mod update;
 mod weather;
 use model::*;
 use weather::*;
@@ -295,6 +296,23 @@ unsafe fn tray(h: HWND, op: u32) -> bool {
     }
     ok
 }
+unsafe fn update_notice(h: HWND, tag: &str) {
+    let mut n = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as _,
+        hWnd: h,
+        uID: 1,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    let title = w("Atmosphere · 发现新版本");
+    let info = w(&format!("{tag} 已发布。打开设置或托盘菜单即可一键更新。"));
+    if title.len() <= n.szInfoTitle.len() && info.len() <= n.szInfo.len() {
+        n.szInfoTitle[..title.len()].copy_from_slice(&title);
+        n.szInfo[..info.len()].copy_from_slice(&info);
+        Shell_NotifyIconW(NIM_MODIFY, &n);
+    }
+}
 struct Screen {
     h: HWND,
     mon: Monitor,
@@ -440,7 +458,13 @@ fn two_screen_playback() {
     }
 }
 
-unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
+unsafe fn run(
+    h: HWND,
+    probe: bool,
+    diagnostic: bool,
+    check_updates: bool,
+    mut restarting: Option<(std::path::PathBuf, u32)>,
+) -> Result<(), String> {
     let mut cfg = if probe {
         Config {
             fps: 60,
@@ -676,6 +700,9 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
         // Only consecutive failed rebuilds exhaust the recovery budget.
         if !draw_failed && list.iter().all(|s| s.frames > 0) {
             retries = 0;
+            if let Some((dir, pid)) = restarting.take() {
+                update::startup_ready(dir, pid)?;
+            }
         }
         if !active {
             playing = None;
@@ -704,6 +731,18 @@ unsafe fn run(h: HWND, probe: bool, diagnostic: bool) -> Result<(), String> {
                 panel.last = now;
             }
             next = next.min(panel.last + Duration::from_millis(33));
+        }
+        if check_updates {
+            panel.updater.check_if_due(!cfg.disable_update_check);
+        }
+        if let Some(quit) = panel.updater.poll() {
+            if quit {
+                return Ok(());
+            }
+            changed = true;
+            if let Some(tag) = panel.updater.new_notice() {
+                update_notice(h, &tag);
+            }
         }
         let stamp = chrono::Utc::now().timestamp();
         if let Some(reply) = panel.net.poll() {
@@ -773,10 +812,27 @@ fn persist(cfg: &Config) {
     }
 }
 unsafe fn app() -> Result<(), String> {
-    let arg = std::env::args().nth(1).unwrap_or_default();
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let arg = args
+        .first()
+        .map(|a| a.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if arg == "--apply-update" {
+        return update::apply_update(&args[1..]);
+    }
+    let restarting = if arg == "--update-restarted" {
+        Some(update::restarted(&args[1..])?)
+    } else {
+        None
+    };
     if !matches!(
         arg.as_str(),
-        "" | "--version" | "--licenses" | "--probe" | "--diagnostic" | "--dev"
+        "" | "--version"
+            | "--licenses"
+            | "--probe"
+            | "--diagnostic"
+            | "--dev"
+            | "--update-restarted"
     ) {
         return Err("未知启动参数".into());
     }
@@ -877,6 +933,8 @@ unsafe fn app() -> Result<(), String> {
         h,
         arg == "--probe",
         arg == "--probe" || arg == "--diagnostic",
+        arg.is_empty() || arg == "--update-restarted",
+        restarting,
     );
     tray(h, NIM_DELETE);
     UnregisterPowerSettingNotification(power);
@@ -889,7 +947,7 @@ fn main() {
     unsafe {
         if let Err(e) = app() {
             eprintln!("{e}");
-            if !std::env::args().any(|a| a == "--probe") {
+            if !std::env::args_os().any(|a| a == "--probe" || a == "--update-restarted") {
                 alert(&e)
             }
             std::process::exit(1)

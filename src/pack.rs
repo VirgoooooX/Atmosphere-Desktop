@@ -100,7 +100,11 @@ pub fn decode(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
 #[test]
 fn integrity() {
     assert!(parse(&BUILTIN[..500]).is_err());
-    let (_, layers) = parse(BUILTIN).unwrap();
+    let (manifest, layers) = parse(BUILTIN).unwrap();
+    assert_eq!(
+        (manifest.format, manifest.id.as_str(), manifest.version),
+        (2, "mountain", 3)
+    );
     assert!(layers[FIELD].is_empty());
     assert!(!layers[SKY].is_empty());
     for (i, b) in layers.into_iter().enumerate() {

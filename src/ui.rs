@@ -68,6 +68,7 @@ struct Snapshot {
     scale: u32,
     battery_full: bool,
     autorun: bool,
+    disable_update_check: bool,
     favorites: Vec<Scene>,
 }
 
@@ -320,6 +321,7 @@ pub struct Panel {
     pub sim: Simulation,
     pub last: Instant,
     pub net: Network,
+    pub updater: crate::update::Updater,
     page: u8,
     pane: ScenePane,
     thumbs: Rc<[Thumbnail]>,
@@ -434,6 +436,7 @@ impl Panel {
             sim: Simulation::default(),
             last: Instant::now(),
             net: Network::new(),
+            updater: crate::update::Updater::new(),
             page: 0,
             pane: ScenePane::Presets,
             thumbs: Rc::default(),
@@ -645,6 +648,7 @@ impl Panel {
             scale: cfg.scale,
             battery_full: cfg.battery_full,
             autorun: autorun(false),
+            disable_update_check: cfg.disable_update_check,
             favorites: cfg.favorites.clone(),
         };
         self.invalidate();
@@ -2998,8 +3002,9 @@ impl Panel {
         let render = self.paint_card(cv, x, y + s(SECTION_OFFSET), w, 3.0 * rh + s(2.0), &s);
         y = render.bottom() + s(CARD_GAP);
         self.paint_section_title(cv, "常规", x, y, w);
-        let general = self.paint_card(cv, x, y + s(SECTION_OFFSET), w, 2.0 * rh + s(2.0), &s);
+        let general = self.paint_card(cv, x, y + s(SECTION_OFFSET), w, 4.0 * rh + s(2.0), &s);
         let right = x + w - s(CARD_PAD);
+        let update_status = self.updater.status.clone();
         let rows = [
             (Icon::Gauge, "帧率上限", "桌面播放时的最高帧率（FPS）"),
             (Icon::Expand, "渲染比例", "降低比例可减轻显卡负载"),
@@ -3013,6 +3018,12 @@ impl Panel {
                 Icon::Info,
                 "Atmosphere Desktop",
                 concat!("版本 ", env!("CARGO_PKG_VERSION")),
+            ),
+            (Icon::Info, "软件更新", update_status.as_str()),
+            (
+                Icon::Info,
+                "自动检查新版本",
+                "启动后及每天检查一次，仅检查正式版",
             ),
         ];
         for (i, &(icon, title, desc)) in rows.iter().enumerate() {
@@ -3094,6 +3105,11 @@ impl Panel {
                 HitId::Cmd(348),
             ),
             (general.y, self.snap.autorun, HitId::Cmd(349)),
+            (
+                general.y + 3.0 * rh,
+                !self.snap.disable_update_check,
+                HitId::Cmd(35),
+            ),
         ] {
             let rect = BoxF::new(right - s(44.0), ry + (rh - s(24.0)) * 0.5, s(44.0), s(24.0));
             cv.draw_toggle(rect, on, self.hover == Some(id));
@@ -3116,6 +3132,41 @@ impl Panel {
             HitId::Cmd(29),
             DT_RIGHT,
         );
+        let label = self.updater.button().to_string();
+        let enabled = !self.updater.busy();
+        let available = self.updater.has_update();
+        self.draw_button(
+            cv,
+            BoxF::new(
+                right - s(162.0),
+                general.y + 2.0 * rh + inset,
+                s(162.0),
+                s(CONTROL_H),
+            ),
+            &label,
+            HitId::Cmd(33),
+            if available {
+                BtnKind::Primary
+            } else {
+                BtnKind::Secondary
+            },
+            enabled,
+            &s,
+        );
+        if !self.updater.detail.is_empty() {
+            self.link(
+                cv,
+                BoxF::new(
+                    right - s(262.0),
+                    general.y + 2.0 * rh + inset,
+                    s(90.0),
+                    s(CONTROL_H),
+                ),
+                "详情",
+                HitId::Cmd(34),
+                DT_RIGHT,
+            );
+        }
         general.bottom()
     }
 
@@ -3265,6 +3316,14 @@ impl Panel {
                             "关闭开机启动"
                         } else {
                             "开机启动"
+                        },
+                    ),
+                    (
+                        33,
+                        if self.updater.has_update() {
+                            "立即更新 Atmosphere"
+                        } else {
+                            "检查软件更新"
                         },
                     ),
                     (5, "退出"),
@@ -3443,6 +3502,29 @@ impl Panel {
                 self.net = Network::new();
             }
             22 => self.import(&list[self.index])?,
+            33 => {
+                if self.updater.busy() {
+                    return Ok(false);
+                }
+                self.updater.action();
+                self.invalidate();
+                return Ok(false);
+            }
+            34 => {
+                MessageBoxW(
+                    h,
+                    w(&self.updater.detail).as_ptr(),
+                    w("软件更新").as_ptr(),
+                    MB_ICONINFORMATION,
+                );
+                return Ok(false);
+            }
+            35 => {
+                cfg.disable_update_check = !cfg.disable_update_check;
+                if !cfg.disable_update_check {
+                    self.updater.check();
+                }
+            }
             32 => {
                 self.candidate = None;
                 self.refresh(&list[self.index]);
