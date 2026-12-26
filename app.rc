@@ -1,4 +1,4 @@
-101 ICON "Atmosphere-D1/desktop/Atmosphere.ico"
+101 ICON "assets/Atmosphere.ico"
 #include "atmosphere_version.h"
 1 VERSIONINFO
  FILEVERSION ATMOSPHERE_VERSION_NUM

@@ -49,12 +49,35 @@ pub struct Scene {
     pub season: u8,
     pub kind: u8,
     pub hour: Option<f32>,
+    // An explicit 22:00 is different from a preset whose stored hour is 22:00.
+    pub absolute_hour: bool,
+    pub weather_override: bool,
     pub phase: Option<f32>,
     pub date: Option<NaiveDate>,
     pub day: u32,
     pub package: String,
 }
 impl Scene {
+    pub fn solar_pick(&self) -> u8 {
+        if self.pick > 0
+            && self.pick <= 20
+            && self.day == 0
+            && !self.absolute_hour
+            && self.hour == Self::preset(self.pick as usize - 1).hour
+        {
+            self.pick
+        } else {
+            0
+        }
+    }
+    pub fn modified(&self) -> bool {
+        if !(1..=20).contains(&self.pick) {
+            return false;
+        }
+        let mut source = Self::preset(self.pick as usize - 1);
+        source.package.clone_from(&self.package);
+        *self != source
+    }
     pub fn preset(i: usize) -> Self {
         let (k, h) = [
             (0, 6.),
@@ -168,7 +191,7 @@ pub fn validate_import(m: &crate::pack::Manifest) -> Result<(), String> {
     Ok(())
 }
 
-// A catalog always includes both built-ins, even when LOCALAPPDATA has no scenes.
+// A catalog always includes all built-ins, even when LOCALAPPDATA has no scenes.
 pub fn available() -> Result<Vec<(String, String)>, String> {
     let mut entries = Vec::new();
     for b in &crate::pack::BUILTINS {
@@ -275,14 +298,13 @@ impl Config {
         }
     }
 
-    // An older saved named preset used medium snowfall. Explicit weather picks
-    // reset pick=0, so leave all manually selected weather and custom timing intact.
-    fn refresh_named_presets(&mut self) {
+    // Old versions cleared pick on weather edits. Newer ones retain the source preset.
+    pub(crate) fn refresh_named_presets(&mut self) {
         for scene in std::iter::once(&mut self.common)
             .chain(self.screens.values_mut())
             .chain(&mut self.favorites)
         {
-            if scene.mode == 2 && scene.pick == 17 && scene.kind == 11 {
+            if scene.mode == 2 && scene.pick == 17 && scene.kind == 11 && !scene.weather_override {
                 scene.kind = Self::winter_snow_kind();
             }
         }
@@ -453,10 +475,14 @@ impl Simulation {
             forecast.map(|f| f.kind.min(13)).unwrap_or(4)
         };
         // solar.js: simulated days have fixed 06/18 edges. Presets are relative to sunrise/sunset.
-        let pick = scene.pick.min(20) as usize;
+        let pick = if scene.weather_override {
+            0
+        } else {
+            scene.pick.min(20) as usize
+        };
         let live = scene.kind == 0 && scene.mode == 0;
         let meteo = forecast.filter(|_| live);
-        let staged = pick > 0 && scene.day == 0 && scene.hour == Scene::preset(pick - 1).hour;
+        let staged = scene.solar_pick() != 0;
         let manual = scene.day > 0 || scene.hour.is_some() && !staged || random || flow;
         let [rise, set] = if manual {
             [360., 1080.]
@@ -470,7 +496,7 @@ impl Simulation {
                 })
         };
         let minutes = if staged {
-            match pick {
+            match scene.pick {
                 1 | 11 => rise,
                 19 => rise + 48.,
                 12 => set - 28.,
@@ -1066,7 +1092,7 @@ fn builtins_storage_upgrade_and_catalog() {
     let names = available().unwrap();
     assert_eq!(
         names.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
-        ["", "lighthouse-coast"]
+        ["", "lighthouse-coast", "alpine-meadow"]
     );
     assert!(removable().unwrap().is_empty());
     for b in &crate::pack::BUILTINS {
@@ -1074,38 +1100,91 @@ fn builtins_storage_upgrade_and_catalog() {
         let (m, _) = crate::pack::parse(b.bytes).unwrap();
         assert!(validate_import(&m).is_err());
     }
-    let b = crate::pack::builtin("lighthouse-coast").unwrap();
-    let file = format!("scene-{}.atmos", b.id);
-    save(&file, b.bytes).unwrap();
-    assert_eq!(available().unwrap().len(), 2);
+    for b in &crate::pack::BUILTINS {
+        let file = format!("scene-{}.atmos", b.id);
+        save(&file, b.bytes).unwrap();
+        assert_eq!(available().unwrap().len(), crate::pack::BUILTINS.len());
+        assert!(removable().unwrap().is_empty());
+        assert!(matches!(
+            package(b.id).unwrap(),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        // Real compatible update from identical authored layers, only manifest version differs.
+        let tail = b.bytes[4..].iter().position(|&x| x == 10).unwrap() + 4;
+        let mut m: serde_json::Value = serde_json::from_slice(&b.bytes[4..tail]).unwrap();
+        m["version"] = (b.version + 1).into();
+        let mut data = vec![0; 4];
+        data.extend(serde_json::to_vec(&m).unwrap());
+        data.push(10);
+        data.extend(&b.bytes[tail + 1..]);
+        let crc = crc32fast::hash(&data[4..]);
+        data[..4].copy_from_slice(&crc.to_le_bytes());
+        assert!(validate_import(&crate::pack::parse(&data).unwrap().0).is_ok());
+        save(&file, &data).unwrap();
+        assert_eq!(package(b.id).unwrap().as_ref(), data.as_slice());
+        assert_eq!(available().unwrap().len(), crate::pack::BUILTINS.len());
+        assert_eq!(removable().unwrap().len(), 1);
+        assert_eq!(removable().unwrap()[0].0, b.id);
+        assert!(validate_import(&crate::pack::parse(b.bytes).unwrap().0).is_err());
+        // A damaged copy never masks the built-in.
+        save(&file, b"corrupt").unwrap();
+        assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
+        assert_eq!(available().unwrap().len(), crate::pack::BUILTINS.len());
+        assert!(removable().unwrap().is_empty());
+        std::fs::remove_file(path(&file)).unwrap();
+        assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
+        assert!(removable().unwrap().is_empty());
+    }
+}
+#[test]
+#[ignore = "Actual old external meadow package + isolated LOCALAPPDATA"]
+fn old_meadow_override_becomes_embedded_without_settings_loss() {
+    let root = std::env::var_os("ATMOSPHERE_QA_BUILTINS_ROOT").expect("isolated root");
+    assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
+    assert!(std::path::PathBuf::from(root).ends_with("meadow-upgrade-sandbox"));
+    assert!(installed().unwrap().is_empty());
+    let old = std::fs::read(std::env::var_os("ATMOSPHERE_MEADOW_V1").unwrap()).unwrap();
+    let (m, _) = crate::pack::parse(&old).unwrap();
+    assert_eq!((m.id.as_str(), m.version), ("alpine-meadow", 1));
+    save("scene-alpine-meadow.atmos", &old).unwrap();
+    let mut old_cfg = Config {
+        fps: 30,
+        scale: 75,
+        disable_accent_sync: true,
+        disable_update_check: true,
+        ..Default::default()
+    };
+    old_cfg.common = Scene::preset(4);
+    old_cfg.common.package = "alpine-meadow".into();
+    old_cfg.favorites.push(old_cfg.common.clone());
+    let mut stored = serde_json::to_value(&old_cfg).unwrap();
+    stored["common"]
+        .as_object_mut()
+        .unwrap()
+        .remove("absolute_hour");
+    stored["common"]
+        .as_object_mut()
+        .unwrap()
+        .remove("weather_override");
+    let bytes = serde_json::to_vec(&stored).unwrap();
+    save("settings.json", &bytes).unwrap();
+    let loaded = Config::load();
+    assert!(loaded.common == old_cfg.common);
+    assert!(loaded.favorites == old_cfg.favorites);
+    assert_eq!((loaded.fps, loaded.scale), (30, 75));
+    assert_eq!(
+        package("alpine-meadow").unwrap().as_ref(),
+        crate::pack::ALPINE_MEADOW
+    );
+    assert_eq!(available().unwrap().len(), 3);
     assert!(removable().unwrap().is_empty());
-    assert!(matches!(
-        package(b.id).unwrap(),
-        std::borrow::Cow::Borrowed(_)
-    ));
-    // Real compatible update from identical authored layers, only manifest version differs.
-    let tail = b.bytes[4..].iter().position(|&x| x == 10).unwrap() + 4;
-    let mut m: serde_json::Value = serde_json::from_slice(&b.bytes[4..tail]).unwrap();
-    m["version"] = (b.version + 1).into();
-    let mut data = vec![0; 4];
-    data.extend(serde_json::to_vec(&m).unwrap());
-    data.push(10);
-    data.extend(&b.bytes[tail + 1..]);
-    let crc = crc32fast::hash(&data[4..]);
-    data[..4].copy_from_slice(&crc.to_le_bytes());
-    assert!(validate_import(&crate::pack::parse(&data).unwrap().0).is_ok());
-    save(&file, &data).unwrap();
-    assert_eq!(package(b.id).unwrap().as_ref(), data.as_slice());
-    assert_eq!(available().unwrap().len(), 2);
-    assert_eq!(removable().unwrap().len(), 1);
-    assert_eq!(removable().unwrap()[0].0, b.id);
-    assert!(validate_import(&crate::pack::parse(b.bytes).unwrap().0).is_err());
-    // A damaged copy never masks the built-in.
-    save(&file, b"corrupt").unwrap();
-    assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
-    assert_eq!(available().unwrap().len(), 2);
-    assert!(removable().unwrap().is_empty());
-    std::fs::remove_file(path(&file)).unwrap();
-    assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
-    assert!(removable().unwrap().is_empty());
+    assert!(validate_import(&m).is_err());
+    assert_eq!(std::fs::read(path("settings.json")).unwrap(), bytes);
+    assert_eq!(
+        std::fs::read(path("scene-alpine-meadow.atmos")).unwrap(),
+        old
+    );
+    println!(
+        "actual old meadow v1 + configuration: one embedded v3, no mutation, stable selected ID/favorites"
+    );
 }

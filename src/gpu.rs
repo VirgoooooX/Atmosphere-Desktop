@@ -61,6 +61,7 @@ pub struct Renderer {
     pub depth_enabled: bool,
     weather: crate::particles::Weather,
     target: Option<ID3D11RenderTargetView>,
+    overlay: Option<(ID3D11PixelShader, ID3D11ShaderResourceView)>,
     pub layers: Layers,
     pub viewport: [f32; 2],
     pub size: [f32; 2],
@@ -185,6 +186,7 @@ impl Renderer {
         ctx.VSSetConstantBuffers(0, Some(&[cb.clone(), buffer.clone(), depth_buffer.clone()]));
         Ok(Self {
             target,
+            overlay: None,
             layers: Layers::default(),
             viewport: [width as _, height as _],
             weather: Default::default(),
@@ -230,6 +232,7 @@ impl Renderer {
             ctx: self.ctx.clone(),
             chain,
             target,
+            overlay: None,
             layers: self.layers.clone(),
             constants: self.constants.clone(),
             vs: self.vs.clone(),
@@ -242,9 +245,72 @@ impl Renderer {
             #[cfg(test)]
             depth_enabled: self.depth_enabled,
             weather: Default::default(),
-            viewport: [1920., 1080.],
+            viewport: self.viewport,
             size: [width as _, height as _],
         })
+    }
+    pub fn clear_overlay(&mut self) {
+        self.overlay = None;
+    }
+    pub unsafe fn resize_preview(&mut self, width: u32, height: u32) -> Result<()> {
+        let size = [width as f32, height as f32];
+        if self.size == size && self.target.is_some() {
+            return Ok(());
+        }
+        self.ctx.OMSetRenderTargets(None, None);
+        self.target = None;
+        self.overlay = None;
+        self.chain.ResizeBuffers(
+            0,
+            width,
+            height,
+            DXGI_FORMAT_UNKNOWN,
+            DXGI_SWAP_CHAIN_FLAG(0),
+        )?;
+        let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+        self.device
+            .CreateRenderTargetView(&back, None, Some(&mut self.target))?;
+        self.size = size;
+        Ok(())
+    }
+    // Upload only when Win32 repaints controls, never read back a live GPU frame.
+    pub unsafe fn update_overlay(&mut self, pixels: &[u8], pitch: u32) -> Result<()> {
+        let [width, height] = self.size.map(|v| v as u32);
+        assert!(pitch >= width * 4 && pixels.len() >= ((height - 1) * pitch + width * 4) as usize);
+        if self.overlay.is_none() {
+            let mut shader = None;
+            self.device.CreatePixelShader(
+                include_bytes!(concat!(env!("OUT_DIR"), "/previewPS")),
+                None,
+                Some(&mut shader),
+            )?;
+            let mut tex = None;
+            self.device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut tex),
+            )?;
+            let mut view = None;
+            self.device
+                .CreateShaderResourceView(tex.as_ref().unwrap(), None, Some(&mut view))?;
+            self.overlay = Some((shader.unwrap(), view.unwrap()));
+        }
+        let resource = self.overlay.as_ref().unwrap().1.GetResource()?;
+        self.ctx
+            .UpdateSubresource(&resource, 0, None, pixels.as_ptr().cast(), pitch, 0);
+        Ok(())
     }
     unsafe fn texture(
         &self,
@@ -706,6 +772,15 @@ impl Renderer {
         if let Some((q, _, end)) = timing {
             self.ctx.End(end);
             self.ctx.End(q);
+        }
+        if let Some((shader, view)) = &self.overlay {
+            self.ctx.VSSetShader(&self.vs, None);
+            self.ctx.PSSetShader(shader, None);
+            self.ctx
+                .PSSetShaderResources(24, Some(&[Some(view.clone())]));
+            self.ctx.OMSetBlendState(&self.blend, None, u32::MAX);
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(24, Some(&[None]));
         }
         self.chain.Present(0, DXGI_PRESENT(0)).ok()?;
         Ok(accent)
@@ -1268,6 +1343,521 @@ fn rendered_ambient_sky_and_ripple() {
                 )
                 .unwrap();
             }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Actual embedded meadow + hidden D3D11; no live settings or weather requests"]
+fn alpine_meadow_render_all_modes_and_optics() {
+    use crate::{
+        depth::DepthMap,
+        model::{Config, Scene, Simulation},
+        weather::{City, Forecast},
+    };
+    use std::path::PathBuf;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    struct QaWindow(windows_sys::Win32::Foundation::HWND);
+    impl Drop for QaWindow {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+    let data = pack::ALPINE_MEADOW;
+    let (m, parts) = pack::parse(&data).unwrap();
+    assert_eq!((m.format, m.id.as_str()), (5, "alpine-meadow"));
+    let out = PathBuf::from(std::env::var_os("ATMOSPHERE_DEPTH_QA_DIR").unwrap());
+    assert!(out.is_dir());
+    let (mw, mh, sky0) = pack::decode(parts[pack::SKY], true).unwrap();
+    let (sw, sh, sky1) = pack::decode(parts[pack::SNOW_SKY], true).unwrap();
+    assert_eq!((mw, mh), (sw, sh));
+    // A real cache-shaped forecast exercises the live model path offline. It is
+    // a controlled QA fixture, NOT an actual Open-Meteo observation.
+    let city = City {
+        name: "R31 QA fixture".into(),
+        latitude: 43.,
+        longitude: 87.,
+        timezone: "Asia/Shanghai".into(),
+    };
+    let cfg = Config {
+        city: Some(city.clone()),
+        cache: Some(Forecast {
+            city,
+            at: chrono::Utc::now().timestamp(),
+            offset: 8 * 3600,
+            kind: 6,
+            depth: 0.25,
+            residue: 0.3,
+            rainbow: 0.,
+            temp: 11.,
+            air: Some([82., 18., 90., 8000.]),
+            daylight: Some([360., 1080.]),
+        }),
+        disable_accent_sync: true,
+        disable_update_check: true,
+        ..Default::default()
+    };
+    unsafe {
+        for (w, h) in [(960u32, 540u32), (3440u32, 1440u32)] {
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let _window = QaWindow(hwnd);
+            let mut r = Renderer::new(hwnd, w, h).unwrap();
+            r.layers = r.prepare_layers(&data, |_, _, _, _| {}).unwrap();
+            let maps: [std::sync::Arc<DepthMap>; 4] =
+                std::array::from_fn(|i| r.layers.depth_at(i).unwrap());
+            assert!(r.layers.multi_depth && (0..4).all(|i| r.layers.depth_view_at(i).is_some()));
+            for map in &maps {
+                assert!(
+                    !map.semantic.contains(&4),
+                    "alpine has no authored water surface"
+                );
+            }
+            let clear_scale = maps[0].particle_scale();
+            let viewport = [w as f32, h as f32];
+            let capture = |r: &Renderer, name: &str| {
+                let rgba = r.capture_rgba8().unwrap();
+                assert_eq!(rgba.len(), w as usize * h as usize * 4);
+                std::fs::write(out.join(format!("r31-{w}x{h}-{name}.rgba")), &rgba).unwrap();
+                rgba
+            };
+            let sky_neighborhood = |u: f32, v: f32, snow: f32| -> (u8, u8) {
+                let x = (u * mw as f32 - 0.5).floor() as i32;
+                let y = (v * mh as f32 - 0.5).floor() as i32;
+                let mut lo = 255u8;
+                let mut hi = 0u8;
+                // More conservative than actual bilinear samples: exclude edge pixels.
+                for j in -1..=2 {
+                    for i in -1..=2 {
+                        let xi = (x + i).clamp(0, mw as i32 - 1);
+                        let yi = (y + j).clamp(0, mh as i32 - 1);
+                        let k = (yi as usize * mw as usize + xi as usize) * 4;
+                        let s = if snow >= 1. {
+                            sky1[k]
+                        } else if snow > 0. {
+                            sky0[k].min(sky1[k])
+                        } else {
+                            sky0[k]
+                        };
+                        lo = lo.min(s);
+                        hi = hi.max(s);
+                    }
+                }
+                (lo, hi)
+            };
+            let bind = |r: &Renderer, amount: f32| {
+                let (a, b, mix) = pack::depth_anchor_mix(amount, true).unwrap();
+                let (p, s) = pack::depth_contact_pair(a, b, mix, true, true);
+                assert_eq!(r.weather.qa_depth_binding().1, p.map(|i| i as u8));
+                assert_eq!(
+                    r.weather.qa_depth_binding().0,
+                    p.map(|i| maps[i].identity())
+                );
+                assert_eq!(
+                    r.weather.qa_depth_binding().2,
+                    s.map(|i| maps[i].identity())
+                );
+                assert_eq!(r.weather.batch.len(), r.weather.depths.len());
+                assert!(r.depth_stats().2 <= 32);
+            };
+            // Actual world depth codes of sprite centres; approximate visibility is
+            // conservative nearest-centre sample, not rendered per-pixel area.
+            // Bins match scene-scale particle distribution: 0..6,6..30,30+ metres
+            // at scale 1, and report physical scene-space range separately.
+            let mut bins = [[0u64; 2]; 3];
+            let mut range = [f32::INFINITY, 0.];
+            let mut measure = |r: &Renderer, amount: f32| {
+                let (a, b, _) = pack::depth_anchor_mix(amount, true).unwrap();
+                for (s, d) in r.weather.batch.iter().zip(&r.weather.depths) {
+                    if s[6] <= 0.001 {
+                        continue;
+                    }
+                    assert_ne!(
+                        s[5], -5.,
+                        "waterless alpine must never render a fake water ring"
+                    );
+                    if *d <= 0. || !matches!(s[5] as i32, -1 | -2 | -3 | -7 | -8 | -9 | -10) {
+                        continue;
+                    }
+                    let q = (*d * 65535.).round().clamp(0., 65534.) as u16;
+                    let z = maps[0].decode(q).unwrap();
+                    range[0] = range[0].min(z);
+                    range[1] = range[1].max(z);
+                    let relative = z / clear_scale;
+                    let ix = if relative < 6. {
+                        0
+                    } else if relative < 30. {
+                        1
+                    } else {
+                        2
+                    };
+                    let [u, v] = DepthMap::screen_to_uv([s[0], s[1]], r.viewport);
+                    if s[0] < 0. || s[1] < 0. || s[0] >= r.viewport[0] || s[1] >= r.viewport[1] {
+                        continue;
+                    }
+                    bins[ix][0] += 1;
+                    let visible = |map: &DepthMap| {
+                        let x = (u * map.width as f32)
+                            .floor()
+                            .clamp(0., map.width as f32 - 1.)
+                            as usize;
+                        let y = (v * map.height as f32)
+                            .floor()
+                            .clamp(0., map.height as f32 - 1.)
+                            as usize;
+                        let q2 = map.codes[y * map.width as usize + x];
+                        q2 == 65535 || *d <= q2 as f32 / 65535. + 0.0003
+                    };
+                    if visible(&maps[a])
+                        || visible(&maps[b])
+                        || sky_neighborhood(u, v, amount).1 > 0
+                    {
+                        bins[ix][1] += 1;
+                    }
+                }
+            };
+            // Four actual Model Simulation modes, not hand-authored shader data.
+            // Use explicit rain in flow/random to reliably exercise same particles;
+            // additionally allow natural automatic random/flow for 12s, with no
+            // assertions of a particular forecast or deterministic random season.
+            for (mode, label, forced, steps) in [
+                (0, "realtime-fixture", 0, 240),
+                (1, "flow-rain", 7, 600),
+                (2, "fixed-rain", 7, 240),
+                (3, "random-rain", 7, 240),
+                (1, "flow-auto", 0, 180),
+                (3, "random-auto", 0, 180),
+            ] {
+                r.reset_weather_for_scene();
+                let mut sim = Simulation::default();
+                let mut scene = Scene {
+                    package: m.id.clone(),
+                    mode,
+                    kind: forced,
+                    hour: Some(12.),
+                    day: if mode == 1 {
+                        60
+                    } else if mode == 3 {
+                        3
+                    } else {
+                        0
+                    },
+                    ..Default::default()
+                };
+                if mode == 2 {
+                    scene.season = 1;
+                }
+                let mut active = 0usize;
+                let mut times = Vec::new();
+                let mut cpu = Vec::new();
+                let mut kinds = std::collections::BTreeSet::new();
+                for step in 0..steps {
+                    let start = std::time::Instant::now();
+                    sim.tick(&scene, &cfg, if step == 0 { 0. } else { 0.1 });
+                    let mut p = sim.params;
+                    p[2] = sim.elapsed as f32;
+                    p[22] = -1.;
+                    kinds.insert(p[12] as u8);
+                    if step % 12 == 0 {
+                        if let Some(ms) = r.draw_timed(p, false).unwrap().1 {
+                            times.push(ms);
+                        }
+                        cpu.push(start.elapsed().as_secs_f64() * 1000.);
+                        measure(&r, p[11]);
+                    } else {
+                        r.draw(p, false).unwrap();
+                    }
+                    bind(&r, p[11]);
+                    active = active.max(r.weather.depths.iter().filter(|&&x| x > 0.).count());
+                    assert!(!r.weather.batch.iter().any(|s| s[5] == -5. && s[6] > 0.001));
+                }
+                if label != "flow-auto" && label != "random-auto" {
+                    assert!(active > 0);
+                }
+                assert!(!times.is_empty());
+                times.sort_by(f64::total_cmp);
+                cpu.sort_by(f64::total_cmp);
+                println!(
+                    "R31_MODE {w}x{h} {label} kinds={kinds:?} peak_sprites={active} contacts={:?} gpu_p50={:.4} gpu_p95={:.4} timed_submit_wait_ms_p95={:.4}",
+                    r.depth_stats(),
+                    times[times.len() / 2],
+                    times[times.len() * 95 / 100],
+                    cpu[cpu.len() * 95 / 100]
+                );
+                capture(&r, label);
+            }
+            // Exact 0/25/50/75/100 rendered in both orderings with identical frame
+            // seed/time. Reversed snow interpolation must produce identical bytes.
+            let base = || {
+                let mut p = [0.; 32];
+                p[3] = 1.;
+                p[4] = 1.;
+                p[14] = 0.25;
+                p[25] = 1.;
+                p[22] = -1.;
+                p
+            };
+            let mut snow_hash = [0u32; 5];
+            for direction in [false, true] {
+                for n in 0..5 {
+                    let i = if direction { 4 - n } else { n };
+                    let mut p = base();
+                    p[4] = 0.;
+                    p[7] = 1.; // real winter bare substrate even at exactly zero snow
+                    p[11] = i as f32 / 4.;
+                    r.reset_weather_for_scene();
+                    r.draw(p, false).unwrap();
+                    bind(&r, p[11]);
+                    let rgba = r.capture_rgba8().unwrap();
+                    let hash = crc32fast::hash(&rgba);
+                    if !direction {
+                        snow_hash[i] = hash;
+                        std::fs::write(out.join(format!("r31-{w}x{h}-snow-{}.rgba", i * 25)), rgba)
+                            .unwrap();
+                    } else {
+                        assert_eq!(
+                            snow_hash[i], hash,
+                            "snow amount must be independent of order at fixed time"
+                        );
+                    }
+                }
+            }
+            assert!(snow_hash.windows(2).all(|x| x[0] != x[1]));
+            println!("R31_SNOW_REVERSIBLE {w}x{h} {snow_hash:?}");
+            // Actual active-snow continuous forward/reverse depth transitions.
+            r.reset_weather_for_scene();
+            for step in 0..=240 {
+                let amount = if step <= 120 {
+                    step as f32 / 120.
+                } else {
+                    (240 - step) as f32 / 120.
+                };
+                let mut p = base();
+                p[2] = step as f32 / 30.;
+                p[11] = amount;
+                p[12] = 10.;
+                p[13] = 2.;
+                r.draw(p, false).unwrap();
+                bind(&r, amount);
+                if step % 30 == 0 {
+                    measure(&r, amount);
+                }
+                assert!(r.weather.depths.iter().any(|&z| z > 0.));
+            }
+            println!("R31_SNOW_ACTIVE {w}x{h} contacts={:?}", r.depth_stats());
+            // A/B actual capture of moon and rainbow. Sample real full-resolution
+            // sky masks using the same centred cover/1.035 crop as the shader.
+            let optical_diff = |a: &[u8], b: &[u8], amount: f32| {
+                let mut clear = 0u64;
+                let mut opaque_changed = 0u64;
+                let mut sky_changed = 0u64;
+                let mut edge_changed = 0u64;
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = (y as usize * w as usize + x as usize) * 4;
+                        let [u, v] =
+                            DepthMap::screen_to_uv([x as f32 + 0.5, y as f32 + 0.5], viewport);
+                        let (lo, hi) = sky_neighborhood(u, v, amount);
+                        let diff = a[i..i + 3]
+                            .iter()
+                            .zip(&b[i..i + 3])
+                            .map(|(&a, &b)| a.abs_diff(b))
+                            .max()
+                            .unwrap();
+                        if hi == 0 {
+                            clear += 1;
+                            if diff > 1 {
+                                opaque_changed += 1;
+                            }
+                        } else if lo == 255 {
+                            if diff > 1 {
+                                sky_changed += 1;
+                            }
+                        } else if diff > 1 {
+                            edge_changed += 1;
+                        }
+                    }
+                }
+                assert!(
+                    clear > 0 && opaque_changed == 0,
+                    "celestial effect leaked onto fully opaque scene: {opaque_changed}"
+                );
+                (sky_changed, edge_changed, clear)
+            };
+            for amount in [0., 1.] {
+                let mut moon = base();
+                moon[8] = 1.;
+                moon[11] = amount;
+                moon[25] = 0.;
+                // Find a fully visible sky sample in actual cropped image; the
+                // test does not assume a hard-coded skyline height.
+                let pos = (8..92)
+                    .flat_map(|y| (10..90).map(move |x| [x as f32 / 100., y as f32 / 100.]))
+                    .find(|p| {
+                        let [u, v] =
+                            DepthMap::screen_to_uv([p[0] * w as f32, p[1] * h as f32], viewport);
+                        sky_neighborhood(u, v, amount).0 == 255
+                    })
+                    .expect("visible sky in accepted composition");
+                moon[18] = pos[0];
+                moon[19] = pos[1];
+                r.reset_weather_for_scene();
+                r.draw(moon, false).unwrap();
+                let a = r.capture_rgba8().unwrap();
+                moon[20] = 0.76;
+                r.reset_weather_for_scene();
+                r.draw(moon, false).unwrap();
+                let b = capture(
+                    &r,
+                    if amount == 0. {
+                        "moon-clear"
+                    } else {
+                        "moon-snow"
+                    },
+                );
+                let result = optical_diff(&a, &b, amount);
+                assert!(result.0 > 0, "moon not visible");
+                println!(
+                    "R31_MOON_MASK {w}x{h} amount={amount} sky/edge_changed={}/{} opaque_unchanged={}",
+                    result.0, result.1, result.2
+                );
+            }
+            let mut p = base();
+            r.reset_weather_for_scene();
+            r.draw(p, false).unwrap();
+            let a = r.capture_rgba8().unwrap();
+            p[23] = 0.92;
+            r.reset_weather_for_scene();
+            r.draw(p, false).unwrap();
+            let b = capture(&r, "rainbow");
+            let result = optical_diff(&a, &b, 0.);
+            println!(
+                "R31_RAINBOW_MASK {w}x{h} sky/edge_changed={}/{} opaque_unchanged={} (zero visible arc is possible behind high mountains)",
+                result.0, result.1, result.2
+            );
+            // Genuine sky/unbound, air depth and meteor scheduling.
+            for (night, label) in [(false, "day-air"), (true, "night-firefly-meteor")] {
+                r.reset_weather_for_scene();
+                let mut p = base();
+                if night {
+                    p[8] = 1.;
+                    p[25] = 0.;
+                    p[30] = 1.;
+                    p[18] = 0.65;
+                    p[19] = 0.2;
+                    p[20] = 0.76;
+                } else {
+                    p[28] = 0.18;
+                }
+                let mut air = 0usize;
+                let mut stars = 0usize;
+                let mut meteor = 0usize;
+                for n in 0..if night { 650 } else { 60 } {
+                    p[2] = n as f32 / 20.;
+                    r.draw(p, false).unwrap();
+                    let mut count = 0;
+                    for (s, d) in r.weather.batch.iter().zip(&r.weather.depths) {
+                        if s[6] <= 0.001 {
+                            continue;
+                        }
+                        match s[5] as i32 {
+                            -7 | -8 => {
+                                assert!(*d > 0.);
+                                count += 1;
+                            }
+                            -6 => {
+                                assert_eq!(*d, -1.);
+                                stars += 1;
+                            }
+                            -11 => {
+                                assert_eq!(*d, -1.);
+                                meteor += 1;
+                            }
+                            -12 => {
+                                assert_eq!(*d, -1.);
+                            }
+                            -5 => panic!("fake water ring"),
+                            _ => {}
+                        }
+                    }
+                    air = air.max(count);
+                    if n % 20 == 0 {
+                        measure(&r, 0.);
+                    }
+                    if night && meteor > 0 && meteor <= 2 {
+                        capture(&r, "meteor-frame");
+                    }
+                }
+                if night {
+                    assert!(
+                        stars > 0 && meteor > 0,
+                        "celestial pool/meteor not generated"
+                    );
+                } else {
+                    assert!(air > 0, "day dust omitted");
+                }
+                // An alpine grass scene should have real fly habitat; if not, this
+                // intentionally fails instead of silently substituting screen flies.
+                assert!(air > 0, "no eligible 3D ambient habitat");
+                assert_eq!(
+                    r.depth_stats(),
+                    (0, 0, 0),
+                    "ambient/celestial effects should not create rain or leaf contacts"
+                );
+                println!(
+                    "R31_AMBIENT_SKY {w}x{h} {label} peak_ambient={air} star_instances={stars} meteor_instances={meteor}"
+                );
+                capture(&r, label);
+            }
+            // Hidden-window D3D frame retention using the same per-monitor
+            // gate as the production loop. Do not manipulate the user's desktop.
+            // Staging readback captures the retained image, not a new draw/present.
+            let screen = windows_sys::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: w as i32,
+                bottom: h as i32,
+            };
+            let running = crate::playback_reason(screen, None, false, false, 0);
+            let blocked = crate::playback_reason(screen, Some(screen), false, false, 0);
+            assert_ne!(running, blocked);
+            let retained = r.capture_rgba8().unwrap();
+            let before = r.weather.depths.clone();
+            let mut submit_count = 0;
+            for _ in 0..4 {
+                if blocked == running {
+                    r.draw(base(), false).unwrap();
+                    submit_count += 1;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(125));
+            }
+            assert_eq!(submit_count, 0);
+            assert_eq!(before, r.weather.depths);
+            assert_eq!(retained, r.capture_rgba8().unwrap());
+            println!(
+                "R31_FROZEN {w}x{h}: 500ms, 0 draw/present submissions, retained actual frame matches"
+            );
+            drop(measure);
+            println!(
+                "R31_DISTRIBUTION {w}x{h} scene_scale={clear_scale:.4} near_mid_far_sampled_screen_centres_total_possible={bins:?} physical_z_range_m={range:?} (nearest centre visibility proxy, not GPU pixel count)"
+            );
+            assert!(bins.iter().map(|b| b[0]).sum::<u64>() > 0);
+            assert!(range[0].is_finite() && range[1] >= range[0]);
         }
     }
 }

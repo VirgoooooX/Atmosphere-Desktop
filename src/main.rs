@@ -97,6 +97,12 @@ impl Drop for UserDataGuard {
 unsafe extern "system" fn proc(h: HWND, msg: u32, a: usize, b: isize) -> isize {
     unsafe {
         match msg {
+            WM_TIMER if a == ui::MOTION_TIMER => {
+                if let Some(p) = panel_ptr(h) {
+                    p.motion_tick()
+                }
+                return 0;
+            }
             WM_TIMER if a == RESTORE_TIMER => {
                 KillTimer(h, RESTORE_TIMER);
                 if IsWindowVisible(h) != 0 && IsIconic(h) != 0 {
@@ -292,7 +298,7 @@ unsafe fn tray(h: HWND, op: u32) -> bool {
         },
         ..Default::default()
     };
-    let tip = w("Atmosphere · 山林");
+    let tip = w("Atmosphere · 山谷林海");
     n.szTip[..tip.len()].copy_from_slice(&tip);
     let ok = Shell_NotifyIconW(op, &n) != 0;
     if !icon.is_null() {
@@ -392,7 +398,7 @@ unsafe fn screens(cfg: &mut Config) -> Result<Vec<Screen>, String> {
         let scene = match s.prepare(id) {
             Ok(scene) => scene,
             Err(e) if !id.is_empty() => {
-                eprintln!("{} 场景加载失败，恢复内置山林：{e}", s.mon.id);
+                eprintln!("{} 场景加载失败，恢复内置山谷林海：{e}", s.mon.id);
                 fallback.push(s.mon.id.clone());
                 s.prepare("")?
             }
@@ -535,6 +541,7 @@ unsafe fn run(
                     tray(h, NIM_ADD);
                     rebuild = true;
                 } else {
+                    let previewing = panel.candidate.is_some();
                     let id = list[panel.index].mon.id.clone();
                     let before = cfg.scene(&id).clone();
                     let was_disabled = cfg.disable_accent_sync;
@@ -554,7 +561,10 @@ unsafe fn run(
                     if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && panel.first_frame_ready() {
                         UpdateWindow(h);
                     }
-                    if matches!(msg.wParam, 7 | 203) {
+                    if !previewing
+                        && matches!(msg.wParam, 7 | 203)
+                        && (msg.wParam == 7 || before.mode != 3)
+                    {
                         if cfg.independent {
                             list[panel.index].sim = Simulation::default();
                         } else {
@@ -577,7 +587,11 @@ unsafe fn run(
                     update = Instant::now();
                 }
                 DIRTY.store(1, Relaxed);
-            } else if msg.message == WM_KEYDOWN && msg.wParam == 0x0D && panel.on_enter_in_edit() {
+            } else if msg.message == WM_KEYDOWN
+                && ((msg.hwnd == h || msg.wParam == 9 && IsChild(h, msg.hwnd) != 0)
+                    && panel.on_key_down(msg.wParam as u32)
+                    || msg.wParam == 0x0D && panel.on_enter_in_edit())
+            {
                 continue;
             } else if IsWindowVisible(h) == 0 || IsDialogMessageW(h, &msg) == 0 {
                 TranslateMessage(&msg);
@@ -589,6 +603,7 @@ unsafe fn run(
                 .iter()
                 .any(|s| IsWindow(s.h) == 0 || GetParent(s.h).is_null())
         {
+            let selected = list[panel.index].mon.id.clone();
             panel.index = 0;
             playing = None;
             let previous = list
@@ -611,7 +626,8 @@ unsafe fn run(
                     screen.sim = sim.clone()
                 }
             }
-            panel.refresh(&list[0]);
+            panel.index = list.iter().position(|v| v.mon.id == selected).unwrap_or(0);
+            panel.refresh(&list[panel.index]);
         }
         let now = Instant::now();
         let seconds = start.elapsed().as_secs_f32();
@@ -762,13 +778,23 @@ unsafe fn run(
             alert(&e);
         }
         if preview_active && let Some(preview) = &mut panel.preview {
-            let sc = cfg.scene(&list[panel.index].mon.id);
+            let sc = panel
+                .candidate
+                .as_ref()
+                .map_or_else(|| cfg.scene(&list[panel.index].mon.id), |d| &d.scene);
             weather_needed |= sc.kind == 0 && sc.mode == 0;
             if now >= panel.last + Duration::from_millis(33) || !panel.sim.initialized {
                 panel.sim.tick(sc, &cfg, frame_step(now, Some(panel.last)));
                 let mut p = panel.sim.params;
                 p[2] = panel.sim.elapsed as _;
-                p[22] = -1.;
+                // Negative values keep the diagnostic counter off. The overlay fades in over 200 ms.
+                let remaining = panel
+                    .transition
+                    .map_or(0., |t| (1. - t.elapsed().as_secs_f32() * 5.).max(0.));
+                if remaining == 0. {
+                    panel.transition = None;
+                }
+                p[22] = -1. - remaining * remaining;
                 let child = GetDlgItem(h, 80);
                 if preview.draw(p, false).is_err() {
                     panel.preview = None;
@@ -811,11 +837,8 @@ unsafe fn run(
                     if v.is_empty() {
                         panel.net.status = "没有匹配的城市".into()
                     } else if IsWindowVisible(h) != 0 {
-                        let i = ui::options(
-                            h,
-                            1,
-                            &v.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
-                        );
+                        let i = panel
+                            .city_options(&v.iter().map(|c| c.name.as_str()).collect::<Vec<_>>());
                         if i != 0 {
                             cfg.city = Some(v[i - 1].clone());
                             cfg.cache = None;
@@ -887,9 +910,10 @@ unsafe fn app() -> Result<(), String> {
     }
     if arg == "--licenses" {
         println!(
-            "{}\n{}",
+            "{}\n{}\n{}",
             include_str!("../docs/third-party.txt"),
-            include_str!("../docs/scenes/lighthouse-coast-licenses.txt")
+            include_str!("../docs/scenes/lighthouse-coast-licenses.txt"),
+            include_str!("../docs/scenes/alpine-meadow-licenses.txt")
         );
         return Ok(());
     }

@@ -7,31 +7,32 @@ use windows_sys::Win32::{Graphics::Dwm::*, System::Registry::*, UI::Controls::Di
 pub const WIN_W: f32 = 1096.0;
 pub const WIN_H: f32 = 674.0;
 // Shared settings layout, in logical pixels. Scale once at the drawing / HWND boundary.
-const NAV_H: f32 = 72.0;
-const HEADER_H: f32 = NAV_H + 84.0;
-const PAD: f32 = 40.0;
+const NAV_H: f32 = 64.;
+const HEADER_H: f32 = NAV_H + 16.;
+const PAD: f32 = 30.;
 const BOTTOM_PAD: f32 = 16.0;
 const CARD_PAD: f32 = 18.0;
-const CARD_GAP: f32 = 18.0;
-const CARD_RADIUS: f32 = 18.0;
+const CARD_GAP: f32 = 12.;
+const CARD_RADIUS: f32 = 16.;
 const SECTION_H: f32 = 28.0;
 const SECTION_OFFSET: f32 = SECTION_H + 12.0;
 const CONTROL_H: f32 = 38.0;
-const ACTION_H: f32 = 44.0;
+const HERO_W: f32 = WIN_W - 2. * PAD;
+const QUICK_H: f32 = 160.;
 const COMPACT_H: f32 = 32.0;
 const CONTROL_RADIUS: f32 = 10.0;
 const COMPACT_RADIUS: f32 = 7.0;
 const CONTROL_GAP: f32 = 10.0;
 const EDIT_H: f32 = 20.0;
 const EDIT_INSET: f32 = (CONTROL_H - EDIT_H) * 0.5;
-const SEARCH_Y: f32 = 50.0;
+const SEARCH_Y: f32 = 197.;
 const DATE_Y: f32 = 96.0;
 
-// Both preview tabs leave room for all four preset rows at the default window size.
-const PREVIEW_W: f32 = 432.0;
-const PREVIEW_H: f32 = PREVIEW_W * 9.0 / 16.0;
-const PREVIEW_CARD_H: f32 = PREVIEW_H + 2.0 * CARD_PAD;
-const PREVIEW_GAP: f32 = 28.0;
+const PREVIEW_W: f32 = 514.;
+const PREVIEW_H: f32 = 226.;
+const QUICK_COUNT: usize = 3;
+pub const MOTION_TIMER: usize = 2;
+const LIBRARY_BASE: usize = 10_000;
 
 const EM_SETCUEBANNER: u32 = 0x1501;
 const TME_LEAVE: u32 = 0x0002;
@@ -45,7 +46,9 @@ const DWMWA_BORDER_COLOR: u32 = 34;
 
 #[derive(Clone)]
 struct ScreenInfo {
-    id: String,
+    name: String,
+    layer: usize,
+    image: Rc<[Thumbnail]>,
     reason: String,
     w: i32,
     h: i32,
@@ -53,8 +56,10 @@ struct ScreenInfo {
 
 #[derive(Clone, Default)]
 struct Snapshot {
+    live_package: String,
+    forecast: Option<Forecast>,
+    battery: bool,
     screens: Vec<ScreenInfo>,
-    index: usize,
     paused: bool,
     always: bool,
     independent: bool,
@@ -75,7 +80,10 @@ struct Snapshot {
 
 #[derive(Clone, Copy, PartialEq)]
 enum HitId {
+    Expand,
     Nav(u8),
+    QuickPage(bool),
+    Open(u8),
     Cmd(usize),
     CmdAt(usize),
     Minimize,
@@ -94,9 +102,10 @@ struct HitItem {
     cursor_hand: bool,
 }
 
-const NAV_ITEMS: [&str; 5] = [
-    "概览与壁纸",
-    "场景模拟",
+const NAV_ITEMS: [&str; 6] = [
+    "我的壁纸",
+    "壁纸库",
+    "环境模拟",
     "天气与位置",
     "显示器与播放",
     "性能与常规",
@@ -314,12 +323,71 @@ fn thumbnail_layer(sc: &Scene) -> usize {
     }
 }
 
+pub struct Draft {
+    pub scene: Scene,
+    screen: String,
+    name: String,
+    import: Option<Vec<u8>>,
+}
+struct Wallpaper {
+    id: String,
+    name: String,
+    cover: Option<Thumbnail>,
+    removable: bool,
+}
+
+fn time_title(scene: &Scene) -> String {
+    if scene.day > 0 {
+        return cycle_label(scene.mode, scene.day);
+    }
+    if scene.mode == 3 {
+        return "随机".into();
+    }
+    if scene.mode == 1 {
+        return "随季节流转".into();
+    }
+    match scene.solar_pick() {
+        0 => scene
+            .hour
+            .map(|h| format!("{:02}:00", h as u32))
+            .unwrap_or_else(|| "自动".into()),
+        1 | 11 => "日出".into(),
+        19 => "日出后 48 分".into(),
+        12 => "日落前 28 分".into(),
+        5 | 10 | 15 | 20 => "日落后 2 小时".into(),
+        _ => "正午".into(),
+    }
+}
+fn scene_title(sc: &Scene) -> String {
+    let name = if sc.pick > 0 {
+        PICKS[sc.pick.min(20) as usize - 1]
+    } else {
+        MODES[sc.mode.min(3) as usize]
+    };
+    format!("{name}{}", if sc.modified() { " · 已调整" } else { "" })
+}
+fn nav_slot(page: u8) -> (f32, f32) {
+    let width = |name: &str| name.chars().count() as f32 * 15.;
+    let x = 294.
+        + NAV_ITEMS[..page as usize]
+            .iter()
+            .map(|v| width(v) + 39.)
+            .sum::<f32>();
+    (x, width(NAV_ITEMS[page as usize]))
+}
 pub struct Panel {
     pub h: HWND,
     pub index: usize,
     pub preview: Option<gpu::Renderer>,
-    pub candidate: Option<Vec<u8>>,
+    pub candidate: Option<Draft>,
+    library: Vec<Wallpaper>,
+    covers: Option<std::sync::mpsc::Receiver<(usize, Thumbnail)>>,
+    expanded: bool,
+    keyboard: Option<HitId>,
+    motion: Option<(Instant, HitId)>,
+    notice: Option<(Instant, String)>,
     pub sim: Simulation,
+    pub transition: Option<Instant>,
     pub last: Instant,
     pub net: Network,
     pub updater: crate::update::Updater,
@@ -336,7 +404,9 @@ pub struct Panel {
     hover: Option<HitId>,
     pressed: Option<HitId>,
     tracking: bool,
-    scroll: [f32; 5],
+    scroll: [f32; NAV_ITEMS.len()],
+    quick_page: usize,
+    ratio: f32,
     max_scroll: f32,
     scrollbar_track: BoxF,
     scrollbar_thumb: BoxF,
@@ -350,7 +420,7 @@ pub struct Panel {
 
 impl Panel {
     // The borderless client is the whole window, including its draggable navigation bar.
-    unsafe fn size_window(h: HWND, dpi: i32, suggested: Option<&RECT>) -> i32 {
+    unsafe fn size_window(h: HWND, dpi: i32, height: f32, suggested: Option<&RECT>) -> i32 {
         let mut info = MONITORINFO {
             cbSize: size_of::<MONITORINFO>() as _,
             ..Default::default()
@@ -368,10 +438,10 @@ impl Panel {
             let ah = area.bottom - area.top;
             scale = dpi
                 .min(aw * 96 / WIN_W as i32)
-                .min(ah * 96 / WIN_H as i32)
+                .min(ah * 96 / height.ceil() as i32)
                 .max(1);
             let dx = aw - (WIN_W * scale as f32 / 96.0).round() as i32;
-            let dy = ah - (WIN_H * scale as f32 / 96.0).round() as i32;
+            let dy = ah - (height * scale as f32 / 96.0).round() as i32;
             x = suggested.map_or(area.left + dx / 2, |r| {
                 r.left.clamp(area.left, area.left + dx)
             });
@@ -380,13 +450,13 @@ impl Panel {
             flags |= SWP_NOMOVE;
         }
         let px = |v: f32| (v * scale as f32 / 96.0).round() as i32;
-        SetWindowPos(h, null_mut(), x, y, px(WIN_W), px(WIN_H), flags);
+        SetWindowPos(h, null_mut(), x, y, px(WIN_W), px(height), flags);
         scale
     }
 
     pub unsafe fn new(h: HWND) -> Self {
         apply_dwm_style(h);
-        let dpi = Self::size_window(h, GetDpiForWindow(h).max(96) as i32, None);
+        let dpi = Self::size_window(h, GetDpiForWindow(h).max(96) as i32, WIN_H, None);
         let fonts = Fonts::new(dpi);
         let edit_bg = CreateSolidBrush(colorref(BG_CARD));
         let px = |n: f32| (n * dpi as f32 / 96.0).round() as i32;
@@ -395,7 +465,7 @@ impl Panel {
             0,
             w("AtmosphereLayer").as_ptr(),
             w("").as_ptr(),
-            WS_CHILD | WS_CLIPSIBLINGS,
+            WS_CHILD | WS_DISABLED | WS_CLIPSIBLINGS,
             0,
             0,
             px(PREVIEW_W),
@@ -434,7 +504,14 @@ impl Panel {
             index: 0,
             preview: None,
             candidate: None,
+            library: Vec::new(),
+            covers: None,
+            expanded: false,
+            keyboard: None,
+            motion: None,
+            notice: None,
             sim: Simulation::default(),
+            transition: None,
             last: Instant::now(),
             net: Network::new(),
             updater: crate::update::Updater::new(),
@@ -449,7 +526,7 @@ impl Panel {
             snap: Snapshot {
                 fps: 60,
                 scale: 100,
-                package_name: "山林".into(),
+                package_name: "山谷林海".into(),
                 weather_tag: "离线模拟".into(),
                 autorun: autorun(false),
                 ..Default::default()
@@ -458,7 +535,9 @@ impl Panel {
             hover: None,
             pressed: None,
             tracking: false,
-            scroll: [0.0; 5],
+            scroll: [0.0; NAV_ITEMS.len()],
+            quick_page: 0,
+            ratio: HERO_W / (WIN_H - HEADER_H - QUICK_H),
             max_scroll: 0.0,
             scrollbar_track: BoxF::default(),
             scrollbar_thumb: BoxF::default(),
@@ -482,7 +561,9 @@ impl Panel {
     }
 
     pub fn preview_active(&self) -> bool {
-        unsafe { IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 && self.page <= 1 }
+        unsafe {
+            IsWindowVisible(self.h) != 0 && IsIconic(self.h) == 0 && matches!(self.page, 0 | 2)
+        }
     }
 
     fn px(&self, logical: f32) -> f32 {
@@ -497,26 +578,75 @@ impl Panel {
         (r.right.max(1), r.bottom.max(1))
     }
 
+    fn hero_height(&self) -> f32 {
+        (HERO_W / self.ratio).clamp(270., HERO_W * 0.75)
+    }
+
+    fn window_height(&self) -> f32 {
+        HEADER_H + self.hero_height() + QUICK_H
+    }
+
+    fn preview_card_height(&self) -> f32 {
+        (PREVIEW_W / self.ratio).clamp(PREVIEW_H, PREVIEW_W * 0.75) + 30.
+    }
+
+    fn preview_rect(&self) -> BoxF {
+        let (x, y, w, h) = if self.expanded {
+            (PAD, HEADER_H, HERO_W, self.window_height() - HEADER_H - 68.)
+        } else if self.page == 0 {
+            (PAD, HEADER_H, HERO_W, self.hero_height())
+        } else {
+            (
+                PAD + 15.,
+                HEADER_H + 15.,
+                PREVIEW_W,
+                self.preview_card_height() - 30.,
+            )
+        };
+        let pw = w.min(h * self.ratio);
+        let ph = pw / self.ratio;
+        let px = |n| self.px(n).round();
+        BoxF::new(
+            px(x + (w - pw) * 0.5),
+            px(y + (h - ph) * 0.5),
+            px(pw),
+            px(ph),
+        )
+    }
+
+    fn preview_radius(&self) -> f32 {
+        self.px(if self.page == 0 { 16. } else { 12. }).round()
+    }
+
     fn scroll_viewport(&self) -> (f32, f32) {
-        let (_, ch) = self.client_size();
-        let top = self.px(match self.page {
-            0 | 1 => HEADER_H + PREVIEW_CARD_H,
-            _ => HEADER_H,
-        });
-        (top, ch as f32)
+        let top = self.px(HEADER_H
+            + match self.page {
+                0 => self.hero_height(),
+                2 => self.preview_card_height(),
+                _ => 0.,
+            });
+        (top, self.client_size().1 as f32)
     }
 
     unsafe fn sync_child_windows(&mut self) {
-        let pw = self.px(PREVIEW_W).round() as i32;
-        let ph = self.px(PREVIEW_H).round() as i32;
+        let r = self.preview_rect();
+        let (pw, ph) = (r.w as i32, r.h as i32);
         let preview_h = GetDlgItem(self.h, 80);
         if !preview_h.is_null() {
-            let rr = self.px(12.0).round() as i32;
-            let rgn = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, rr * 2, rr * 2);
-            SetWindowRgn(preview_h, rgn, 1);
-            if self.page <= 1 {
-                let x = self.px(PAD + CARD_PAD).round() as i32;
-                let y = self.px(HEADER_H + CARD_PAD).round() as i32;
+            if matches!(self.page, 0 | 2) {
+                if let Some(preview) = self.preview.as_mut()
+                    && preview.resize_preview(pw as _, ph as _).is_err()
+                {
+                    self.preview = None;
+                    self.preview_pending = true;
+                }
+                let rr = self.preview_radius() as i32;
+                SetWindowRgn(
+                    preview_h,
+                    CreateRoundRectRgn(0, 0, pw + 1, ph + 1, rr * 2, rr * 2),
+                    1,
+                );
+                let (x, y) = (r.x as i32, r.y as i32);
                 SetWindowPos(
                     preview_h,
                     null_mut(),
@@ -539,14 +669,14 @@ impl Panel {
             }
         }
 
-        // City search EDIT (page 2)
+        // City search EDIT (weather)
         let city_edit = GetDlgItem(self.h, 83);
         if !city_edit.is_null() {
-            if self.page == 2 {
-                let sc = self.scroll[2];
+            if self.page == 3 {
+                let sc = self.scroll[self.page as usize];
                 let x = self.px(PAD + CARD_PAD + 26.0).round() as i32;
                 let y = (self.px(HEADER_H + SEARCH_Y + EDIT_INSET) - sc).round() as i32;
-                let w = self.client_size().0 - self.px(2.0 * PAD + 320.0).round() as i32;
+                let w = self.client_size().0 - self.px(2.0 * PAD + 225.0).round() as i32;
                 let h = self.px(EDIT_H).round() as i32;
                 SetWindowPos(
                     city_edit,
@@ -563,12 +693,12 @@ impl Panel {
             }
         }
 
-        // Date EDIT (page 1, inside scrollable area)
+        // Date EDIT (environment, inside scrollable area)
         let date_edit = GetDlgItem(self.h, 85);
         if !date_edit.is_null() {
-            if self.page == 1 && self.pane == ScenePane::Details {
+            if self.page == 2 && !self.expanded && self.pane == ScenePane::Details {
                 let (vtop, vbot) = self.scroll_viewport();
-                let sc = self.scroll[1];
+                let sc = self.scroll[self.page as usize];
                 let x = self.px(PAD + CARD_PAD + 8.0).round() as i32;
                 let y_raw = vtop + self.px(CARD_GAP + SECTION_OFFSET + DATE_Y + EDIT_INSET) - sc;
                 let h = self.px(EDIT_H).round() as i32;
@@ -598,14 +728,24 @@ impl Panel {
     }
 
     pub unsafe fn status(&mut self, cfg: &Config, list: &[Screen], paused: bool) {
+        if let Some(rx) = &self.covers {
+            for (j, cover) in rx.try_iter() {
+                if let Some(item) = self.library.get_mut(j) {
+                    item.cover = Some(cover)
+                }
+            }
+        }
         let idx = self.index.min(list.len().saturating_sub(1));
         self.index = idx;
         let id = &list[idx].mon.id;
-        let sc = cfg.scene(id).clone();
+        let sc = self
+            .candidate
+            .as_ref()
+            .map_or_else(|| cfg.scene(id).clone(), |d| d.scene.clone());
 
-        let weather_tag = if sc.kind != 0 && sc.mode != 3 {
+        let weather_tag = if sc.mode == 2 || sc.kind != 0 && sc.mode != 3 {
             "固定天气"
-        } else if sc.mode == 3 {
+        } else if sc.mode == 3 || sc.mode == 1 {
             "随机天气"
         } else if cfg.city.is_some() {
             match cfg.forecast() {
@@ -621,21 +761,34 @@ impl Panel {
         let package_name = self
             .candidate
             .as_ref()
-            .and_then(|d| pack::parse(d).ok())
-            .map(|p| format!("预览 · {}", p.0.name))
+            .map(|d| d.name.clone())
             .unwrap_or_else(|| list[idx].gpu.layers.name.clone());
 
+        let mut power = SYSTEM_POWER_STATUS::default();
+        let battery = GetSystemPowerStatus(&mut power) != 0 && power.ACLineStatus == 0;
+        if !pack::same_scene(&self.snap.live_package, &cfg.scene(id).package)
+            && let Some(j) = self
+                .library
+                .iter()
+                .position(|item| pack::same_scene(&item.id, &cfg.scene(id).package))
+        {
+            self.quick_page = j / QUICK_COUNT;
+        }
         self.snap = Snapshot {
+            battery,
+            forecast: cfg.forecast().cloned(),
+            live_package: cfg.scene(id).package.clone(),
             screens: list
                 .iter()
                 .map(|s| ScreenInfo {
-                    id: s.mon.id.clone(),
+                    name: s.gpu.layers.name.clone(),
+                    image: s.thumbs.clone(),
+                    layer: thumbnail_layer(cfg.scene(&s.mon.id)),
                     reason: s.reason.clone(),
                     w: s.mon.rect.right - s.mon.rect.left,
                     h: s.mon.rect.bottom - s.mon.rect.top,
                 })
                 .collect(),
-            index: idx,
             paused,
             always: cfg.always,
             independent: cfg.independent,
@@ -657,7 +810,28 @@ impl Panel {
     }
 
     pub unsafe fn refresh(&mut self, screen: &Screen) {
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|d| d.screen != screen.mon.id)
+        {
+            self.candidate = None;
+            self.notify("目标显示器已更改，已取消预览");
+        }
         self.preview = None;
+        let rect = screen.mon.rect;
+        let ratio = (rect.right - rect.left).max(1) as f32 / (rect.bottom - rect.top).max(1) as f32;
+        if self.ratio != ratio {
+            self.ratio = ratio;
+            let mut bounds = RECT::default();
+            let suggested =
+                if IsWindowVisible(self.h) != 0 && GetWindowRect(self.h, &mut bounds) != 0 {
+                    &bounds as *const RECT
+                } else {
+                    null()
+                };
+            self.handle_dpi_changed(GetDpiForWindow(self.h) as i32, suggested);
+        }
         if self.candidate.is_none() {
             self.thumbs = screen.thumbs.clone();
         }
@@ -678,15 +852,105 @@ impl Panel {
             .gpu
             .preview(target, rect.right.max(1) as _, rect.bottom.max(1) as _)
             .map_err(|e| e.to_string())?;
-        if let Some(bytes) = &self.candidate {
-            (preview.layers, self.thumbs) = prepare_scene(&preview, bytes)?;
+        if let Some(draft) = &self.candidate {
+            (preview.layers, self.thumbs) = if let Some(data) = &draft.import {
+                prepare_scene(&preview, data)?
+            } else {
+                screen.prepare(&draft.scene.package)?
+            };
         }
         self.preview = Some(preview);
         self.last = Instant::now();
+        self.invalidate();
         Ok(())
     }
 
-    pub unsafe fn import(&mut self, screen: &Screen) -> Result<(), String> {
+    fn reload_library(&mut self) -> Result<(), String> {
+        let entries = available()?;
+        if self
+            .library
+            .iter()
+            .map(|v| &v.id)
+            .eq(entries.iter().map(|v| &v.0))
+        {
+            return Ok(());
+        }
+        let ids: Vec<_> = entries.iter().map(|v| v.0.clone()).collect();
+        let (send, recv) = std::sync::mpsc::channel();
+        self.covers = Some(recv);
+        std::thread::spawn(move || {
+            for (j, id) in ids.into_iter().enumerate() {
+                let Ok(bytes) = package(&id) else { continue };
+                let Ok((_, layers)) = pack::parse(&bytes) else {
+                    continue;
+                };
+                let layer = match id.as_str() {
+                    "" => 2,
+                    "lighthouse-coast" => 1,
+                    _ => 0,
+                };
+                if let Ok((w, h, rgba)) = pack::decode(layers[layer], false)
+                    && send.send((j, Thumbnail::sample(w, h, &rgba))).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.library = entries
+            .into_iter()
+            .map(|(id, label)| {
+                let name = label
+                    .split(" · ")
+                    .next()
+                    .unwrap_or(&label)
+                    .replace("&&", "&");
+                let removable = pack::builtin(&id).is_none() || label.contains("本地更新");
+                Wallpaper {
+                    id,
+                    name,
+                    cover: None,
+                    removable,
+                }
+            })
+            .collect();
+        Ok(())
+    }
+
+    unsafe fn stage(
+        &mut self,
+        screen: &Screen,
+        scene: Scene,
+        import: Option<Vec<u8>>,
+    ) -> Result<(), String> {
+        if self.preview.is_none() {
+            self.preview_pending = true;
+            self.prepare_preview(screen)?
+        }
+        let preview = self.preview.as_mut().ok_or("预览不可用")?;
+        (preview.layers, self.thumbs) = if let Some(data) = &import {
+            prepare_scene(preview, data)?
+        } else {
+            screen.prepare(&scene.package)?
+        };
+        preview.reset_weather_for_scene();
+        set_text(
+            self.h,
+            85,
+            &scene.date.map(|d| d.to_string()).unwrap_or_default(),
+        );
+        self.transition = Some(Instant::now());
+        self.candidate = Some(Draft {
+            scene,
+            import,
+            screen: screen.mon.id.clone(),
+            name: preview.layers.name.clone(),
+        });
+        self.sim = Simulation::default();
+        self.invalidate();
+        Ok(())
+    }
+
+    unsafe fn import(&mut self, screen: &Screen, mut sc: Scene) -> Result<(), String> {
         let mut file = [0; 32768];
         let filter = w("Atmosphere\0*.atmos\0");
         let mut of = OPENFILENAMEW {
@@ -702,21 +966,17 @@ impl Panel {
             return Ok(());
         }
         let data = read_package(String::from_utf16_lossy(&file).trim_end_matches('\0'))?;
-        validate_import(&pack::parse(&data)?.0)?;
-        if self.preview.is_none() {
-            self.preview_pending = true;
-            self.prepare_preview(screen)?;
-        }
-        let preview = self.preview.as_mut().ok_or("预览不可用")?;
-        (preview.layers, self.thumbs) = prepare_scene(preview, &data)?;
-        preview.reset_weather_for_scene();
-        self.candidate = Some(data);
+        let manifest = pack::parse(&data)?.0;
+        validate_import(&manifest)?;
+        sc.package = pack::selection_id(&manifest.id).to_owned();
+        self.stage(screen, sc, Some(data))?;
+        self.set_page(0);
         Ok(())
     }
 
     pub unsafe fn handle_dpi_changed(&mut self, new_dpi: i32, rect: *const RECT) {
         let old_dpi = self.dpi;
-        self.dpi = Self::size_window(self.h, new_dpi.max(96), rect.as_ref());
+        self.dpi = Self::size_window(self.h, new_dpi.max(96), self.window_height(), rect.as_ref());
         for offset in &mut self.scroll {
             *offset *= self.dpi as f32 / old_dpi as f32;
         }
@@ -732,9 +992,57 @@ impl Panel {
         self.invalidate();
     }
 
+    fn animate(&mut self, id: HitId) {
+        self.motion = Some((Instant::now(), id));
+        unsafe {
+            SetTimer(self.h, MOTION_TIMER, 16, None);
+        }
+    }
+    fn progress(&self, id: HitId) -> f32 {
+        if let Some((t, k)) = self.motion
+            && k == id
+        {
+            return 1. - (1. - (t.elapsed().as_secs_f32() / 0.18).min(1.)).powi(3);
+        }
+        1.
+    }
+    fn notify(&mut self, msg: &str) {
+        self.notice = Some((Instant::now(), msg.into()));
+        unsafe {
+            SetTimer(self.h, MOTION_TIMER, 80, None);
+            self.invalidate();
+        }
+    }
+    pub unsafe fn motion_tick(&mut self) {
+        if self
+            .motion
+            .is_some_and(|(t, _)| t.elapsed().as_millis() >= 180)
+        {
+            self.motion = None
+        }
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(t, _)| t.elapsed().as_millis() > 1600)
+        {
+            self.notice = None
+        }
+        match (&self.motion, &self.notice) {
+            (None, None) => {
+                KillTimer(self.h, MOTION_TIMER);
+            }
+            (None, Some(_)) => {
+                SetTimer(self.h, MOTION_TIMER, 200, None);
+            }
+            _ => {}
+        }
+        self.invalidate()
+    }
     fn set_page(&mut self, p: u8) {
-        let p = p.min(4);
-        if self.page != p {
+        let p = p.min(NAV_ITEMS.len() as u8 - 1);
+        if self.page != p || self.expanded {
+            self.expanded = false;
+            self.animate(HitId::Nav(self.page));
             self.page = p;
             self.hover = None;
             self.pressed = None;
@@ -813,6 +1121,7 @@ impl Panel {
     }
 
     pub unsafe fn on_mouse_down(&mut self, x: f32, y: f32) {
+        self.keyboard = None;
         SetFocus(self.h);
         let hit = self.hit_test(x, y);
         if hit == Some(HitId::ScrollThumb) {
@@ -854,43 +1163,55 @@ impl Panel {
         if let Some(id) = pressed
             && Some(id) == hit
         {
-            match id {
-                HitId::Minimize => {
-                    PostMessageW(self.h, ACTION, 9, 0);
-                }
-                HitId::Close => {
-                    PostMessageW(self.h, WM_CLOSE, 0, 0);
-                }
-                HitId::Pane(pane) => {
-                    self.pane = pane;
-                    self.scroll[1] = 0.0;
-                    self.hover = None;
-                    self.sync_child_windows();
-                }
-                HitId::Nav(p) => self.set_page(p),
-                HitId::Cmd(cmd) => {
-                    self.dropdown_anchor = None;
-                    PostMessageW(self.h, ACTION, cmd, 0);
-                }
-                HitId::CmdAt(cmd) => {
-                    if let Some(item) = self.hits.iter().find(|h| h.id == id) {
-                        let mut pt = POINT {
-                            x: item.rect.x.round() as i32,
-                            y: (item.rect.bottom() + self.px(3.0)).round() as i32,
-                        };
-                        ClientToScreen(self.h, &mut pt);
-                        self.dropdown_anchor = Some((cmd, pt));
-                    }
-                    PostMessageW(self.h, ACTION, cmd, 0);
-                }
-                HitId::ClearDate => {
-                    set_text(self.h, 85, "");
-                    PostMessageW(self.h, ACTION, 26, 0);
-                }
-                HitId::ScrollThumb | HitId::ScrollTrack => {}
-            }
+            self.activate(id);
         }
         self.invalidate();
+    }
+    unsafe fn activate(&mut self, id: HitId) {
+        match id {
+            HitId::Expand => {
+                self.expanded = !self.expanded;
+                self.sync_child_windows();
+            }
+            HitId::Minimize => {
+                PostMessageW(self.h, ACTION, 9, 0);
+            }
+            HitId::Close => {
+                PostMessageW(self.h, WM_CLOSE, 0, 0);
+            }
+            HitId::Pane(pane) => {
+                self.pane = pane;
+                self.scroll[2] = 0.0;
+                self.hover = None;
+                self.sync_child_windows();
+            }
+            HitId::QuickPage(next) => {
+                let pages = self.library.len().div_ceil(QUICK_COUNT).max(1);
+                self.quick_page = (self.quick_page + if next { 1 } else { pages - 1 }) % pages;
+            }
+            HitId::Nav(p) | HitId::Open(p) => self.set_page(p),
+            HitId::Cmd(cmd) => {
+                self.dropdown_anchor = None;
+                PostMessageW(self.h, ACTION, cmd, 0);
+            }
+            HitId::CmdAt(cmd) => {
+                if let Some(item) = self.hits.iter().find(|h| h.id == id) {
+                    let mut pt = POINT {
+                        x: item.rect.x.round() as i32,
+                        y: (item.rect.bottom() + self.px(3.0)).round() as i32,
+                    };
+                    ClientToScreen(self.h, &mut pt);
+                    self.dropdown_anchor = Some((cmd, pt));
+                }
+                PostMessageW(self.h, ACTION, cmd, 0);
+            }
+            HitId::ClearDate => {
+                set_text(self.h, 85, "");
+                PostMessageW(self.h, ACTION, 26, 0);
+            }
+            HitId::ScrollThumb | HitId::ScrollTrack => {}
+        }
+        self.invalidate()
     }
 
     pub unsafe fn on_wheel(&mut self, delta: i16) {
@@ -908,6 +1229,58 @@ impl Panel {
     }
 
     pub unsafe fn on_key_down(&mut self, vk: u32) -> bool {
+        if vk == 27 && self.expanded {
+            self.activate(HitId::Expand);
+            return true;
+        }
+        if vk == 27 && self.candidate.is_some() {
+            PostMessageW(self.h, ACTION, 32, 0);
+            return true;
+        }
+        if matches!(vk, 13 | 32)
+            && let Some(id) = self.keyboard
+            && self.hits.iter().any(|h| h.enabled && h.id == id)
+        {
+            self.activate(id);
+            return true;
+        }
+        if vk == 9 || matches!(vk, 37 | 39) && self.keyboard.is_some() {
+            let keys: Vec<_> = self
+                .hits
+                .iter()
+                .filter(|h| h.enabled && h.rect.h > 0.)
+                .map(|h| h.id)
+                .collect();
+            let len = keys.len();
+            if len == 0 {
+                return false;
+            }
+            let backwards = vk == 37 || vk == 9 && GetKeyState(16) < 0;
+            let idx = keys.iter().position(|id| Some(*id) == self.keyboard);
+            let next = if backwards {
+                (idx.unwrap_or(0) + len - 1) % len
+            } else {
+                idx.map_or(0, |j| (j + 1) % len)
+            };
+            let edit = match self.page {
+                3 => GetDlgItem(self.h, 83),
+                2 if self.pane == ScenePane::Details => GetDlgItem(self.h, 85),
+                _ => null_mut(),
+            };
+            if !edit.is_null()
+                && IsWindowVisible(edit) != 0
+                && GetFocus() != edit
+                && (next == 0 && !backwards || next == len - 1 && backwards)
+            {
+                self.keyboard = None;
+                SetFocus(edit);
+            } else {
+                SetFocus(self.h);
+                self.keyboard = Some(keys[next])
+            }
+            self.invalidate();
+            return true;
+        }
         if self.max_scroll <= 0.0 {
             return false;
         }
@@ -979,6 +1352,20 @@ impl Panel {
         }
     }
 
+    pub unsafe fn city_options(&self, labels: &[&str]) -> usize {
+        let mut rc = RECT::default();
+        GetWindowRect(GetDlgItem(self.h, 83), &mut rc);
+        options_at(
+            self.h,
+            1,
+            labels,
+            POINT {
+                x: rc.left,
+                y: rc.bottom + self.px(12.) as i32,
+            },
+        )
+    }
+
     pub unsafe fn paint(&mut self, hdc: HDC) {
         if let Some(cv) = self.first_frame.take().or_else(|| self.render(hdc)) {
             cv.blit(hdc);
@@ -997,27 +1384,100 @@ impl Panel {
         self.paint_header(&mut cv, cw as f32, s);
         let content_x = s(PAD);
         let content_w = cw as f32 - 2.0 * content_x;
-        if self.page <= 1 {
-            let card = self.paint_card(&mut cv, content_x, hdr_h, content_w, s(PREVIEW_CARD_H), s);
-            if self.preview.is_none()
-                && let Some(image) = self.thumbs.get(thumbnail_layer(&self.snap.scene))
-            {
-                cv.poster(
-                    image,
-                    card.x + s(CARD_PAD),
-                    card.y + s(CARD_PAD),
-                    s(PREVIEW_W),
-                    s(PREVIEW_H),
-                    s(12.0),
+        let stage = self.preview_rect();
+        if matches!(self.page, 0 | 2) {
+            if self.expanded {
+                if let Some(preview) = &mut self.preview {
+                    preview.clear_overlay()
+                }
+                let scope = self.scope();
+                let resolution = self.resolution();
+                cv.text_single(
+                    &format!(
+                        "{}   ·   {}   ·   {}",
+                        self.snap.package_name, scope, resolution
+                    ),
+                    content_x,
+                    s(self.window_height() - 62.),
+                    s(820.),
+                    s(42.),
+                    self.fonts.heading,
+                    TEXT_PRIMARY,
+                    DT_LEFT,
+                );
+                self.draw_button(
+                    &mut cv,
+                    BoxF::new(
+                        content_x + content_w - s(132.),
+                        s(self.window_height() - 60.),
+                        s(132.),
+                        s(38.),
+                    ),
+                    "退出预览  Esc",
+                    HitId::Expand,
+                    BtnKind::Secondary,
+                    true,
+                    s,
+                );
+                if self.preview.is_none()
+                    && let Some(img) = self.thumbs.get(thumbnail_layer(&self.snap.scene))
+                {
+                    cv.poster(
+                        img,
+                        stage.x,
+                        stage.y,
+                        stage.w,
+                        stage.h,
+                        self.preview_radius(),
+                    );
+                }
+                self.max_scroll = 0.;
+                cv.draw_labels(&mut self.fonts);
+                return Some(cv);
+            }
+            if self.page == 2 {
+                self.paint_card(
+                    &mut cv,
+                    content_x,
+                    hdr_h,
+                    content_w,
+                    s(self.preview_card_height()),
+                    s,
+                );
+                self.paint_scene_pinned(
+                    &mut cv,
+                    content_x + s(15. + PREVIEW_W + 24.),
+                    hdr_h + s((self.preview_card_height() - PREVIEW_H - 30.) * 0.5),
+                    content_w - s(15. + PREVIEW_W + 50.),
+                    s,
                 );
             }
-            let rx = card.x + s(CARD_PAD + PREVIEW_W + PREVIEW_GAP);
-            let rw = card.right() - rx - s(PREVIEW_GAP);
-            if self.page == 0 {
-                self.paint_overview_preview(&mut cv, rx, hdr_h, rw, s);
+            if self.preview.is_none()
+                && let Some(img) = self.thumbs.get(thumbnail_layer(&self.snap.scene))
+            {
+                cv.poster(
+                    img,
+                    stage.x,
+                    stage.y,
+                    stage.w,
+                    stage.h,
+                    self.preview_radius(),
+                );
+                cv.round_rect(
+                    stage.x,
+                    stage.y,
+                    stage.w,
+                    stage.h,
+                    self.preview_radius(),
+                    Some(0x051627),
+                    0.42,
+                    None,
+                    0.,
+                );
             } else {
-                self.paint_scene_pinned(&mut cv, rx, hdr_h, rw, s);
+                cv.fill_rect(stage.x, stage.y, stage.w, stage.h, 0, 1.);
             }
+            self.paint_stage(&mut cv, stage, s);
         }
 
         let fixed_hits = self.hits.len();
@@ -1029,18 +1489,22 @@ impl Panel {
         // Scrollable region clip
         cv.set_clip(0, vtop.floor() as i32, cw, vbot.ceil() as i32);
         let y_start = vtop - scroll_y;
-        let mut y = y_start + if self.page <= 1 { s(CARD_GAP) } else { 0.0 };
+        let mut y = y_start + if self.page == 2 { s(CARD_GAP) } else { 0. };
 
         match self.page {
-            0 => y = self.paint_page_overview(&mut cv, content_x, y, content_w, s),
-            1 => y = self.paint_page_scene(&mut cv, content_x, y, content_w, s),
-            2 => y = self.paint_page_weather(&mut cv, content_x, y, content_w, s),
-            3 => y = self.paint_page_display(&mut cv, content_x, y, content_w, s),
+            0 | 1 => y = self.paint_wallpapers(&mut cv, content_x, y, content_w, s),
+            2 => y = self.paint_page_scene(&mut cv, content_x, y, content_w, s),
+            3 => y = self.paint_page_weather(&mut cv, content_x, y, content_w, s),
+            4 => y = self.paint_page_display(&mut cv, content_x, y, content_w, s),
             _ => y = self.paint_page_perf(&mut cv, content_x, y, content_w, s),
         }
 
         let total_content = (y - y_start) + s(BOTTOM_PAD);
-        self.max_scroll = (total_content - view_h).max(0.0);
+        self.max_scroll = if self.page == 0 {
+            0.
+        } else {
+            (total_content - view_h).max(0.0)
+        };
         if self.scroll[p_idx] > self.max_scroll {
             self.scroll[p_idx] = self.max_scroll;
             self.sync_child_windows();
@@ -1055,7 +1519,73 @@ impl Panel {
         }
 
         cv.reset_clip();
+        if let Some(key) = self.keyboard
+            && let Some(hit) = self.hits.iter().find(|v| v.enabled && v.id == key)
+        {
+            let r = hit.rect;
+            cv.round_rect(
+                r.x + 1.,
+                r.y + 1.,
+                r.w - 2.,
+                r.h - 2.,
+                s(9.),
+                None,
+                1.,
+                Some(0x7898FF),
+                s(2.),
+            );
+        }
+        if let Some((_, msg)) = &self.notice {
+            let width = s(320.);
+            let x = (cw as f32 - width) * 0.5;
+            cv.round_rect(
+                x,
+                s(95.),
+                width,
+                s(36.),
+                s(10.),
+                Some(0x1B2E4D),
+                1.,
+                None,
+                0.,
+            );
+            cv.text_single(
+                msg,
+                x,
+                s(95.),
+                width,
+                s(36.),
+                self.fonts.body_semi,
+                0xffffff,
+                DT_CENTER,
+            );
+        }
         cv.draw_labels(&mut self.fonts);
+        if matches!(self.page, 0 | 2)
+            && let Some(preview) = self.preview.as_mut()
+        {
+            let x = stage.x as i32;
+            let y = stage.y as i32;
+            if stage.right() <= cw as f32
+                && stage.bottom() <= ch as f32
+                && preview.size == [stage.w, stage.h]
+                && let Err(err) = preview.update_overlay(cv.pixels_at(x, y), cw as u32 * 4)
+            {
+                eprintln!("预览控件合成失败: {err}");
+                self.preview = None;
+                ShowWindow(GetDlgItem(self.h, 80), SW_HIDE);
+                self.invalidate();
+            }
+            // Black keys the GPU overlay. Only the parent behind the rounded HWND
+            // should show the surrounding background after the upload.
+            let radius = self.preview_radius();
+            let bg = if self.page == 0 { BG_CANVAS } else { BG_CARD };
+            for x in [stage.x, stage.right() - radius] {
+                for y in [stage.y, stage.bottom() - radius] {
+                    cv.fill_rect(x, y, radius, radius, bg, 1.);
+                }
+            }
+        }
 
         // Floating overlay scrollbar (does NOT reserve layout width!)
         if self.max_scroll > 0.0 {
@@ -1107,10 +1637,10 @@ impl Panel {
         let nav_h = s(NAV_H);
         cv.fill_rect(0.0, 0.0, cw, nav_h, BG_CARD, 1.0);
         cv.fill_rect(0.0, nav_h - 1.0, cw, 1.0, BORDER, 1.0);
-        cv.draw_logo(self.logo, s(52.0), nav_h * 0.5, s(36.0));
+        cv.draw_logo(self.logo, s(46.), nav_h * 0.5, s(32.));
         cv.text_single(
             "Atmosphere",
-            s(79.0),
+            s(69.),
             -s(1.0),
             s(160.0),
             nav_h,
@@ -1119,7 +1649,7 @@ impl Panel {
             DT_LEFT,
         );
 
-        let mut x = s(291.0);
+        let mut x = s(294.);
         for (i, item) in NAV_ITEMS.iter().enumerate() {
             let id = HitId::Nav(i as u8);
             let active = self.page as usize == i;
@@ -1139,13 +1669,24 @@ impl Panel {
                 );
             }
             if active {
+                let (mut nx, mut nw) = (x, width);
+                if let Some((_, key @ HitId::Nav(prev))) = self.motion {
+                    let (old, ow) = nav_slot(prev);
+                    let p = self.progress(key);
+                    nx = s(old) + (x - s(old)) * p;
+                    nw = s(ow) + (width - s(ow)) * p;
+                }
                 cv.round_rect(
-                    x,
-                    nav_h - s(3.0),
-                    width,
+                    nx,
+                    nav_h - s(3.),
+                    nw,
                     s(3.0),
                     s(1.5),
-                    Some(ACCENT),
+                    Some(
+                        self.thumbs
+                            .get(thumbnail_layer(&self.snap.scene))
+                            .map_or(ACCENT, Thumbnail::accent),
+                    ),
                     1.0,
                     None,
                     0.0,
@@ -1171,7 +1712,7 @@ impl Panel {
                 enabled: true,
                 cursor_hand: true,
             });
-            x += width + s(41.0);
+            x += width + s(39.);
         }
 
         cv.fill_rect(cw - s(114.0), s(26.0), 1.0, s(20.0), BORDER, 1.0);
@@ -1223,88 +1764,6 @@ impl Panel {
                 cursor_hand: false,
             });
         }
-
-        let title = if self.page == 0 {
-            "我的壁纸"
-        } else {
-            NAV_ITEMS[self.page as usize]
-        };
-        let h = s(HEADER_H) - nav_h;
-        let cy = nav_h + h * 0.5;
-        cv.text_single(
-            title,
-            s(PAD),
-            nav_h,
-            s(300.0),
-            h,
-            self.fonts.title,
-            TEXT_PRIMARY,
-            DT_LEFT,
-        );
-        let rect = BoxF::new(
-            cw - s(PAD + 142.0),
-            cy - s(CONTROL_H * 0.5),
-            s(142.0),
-            s(CONTROL_H),
-        );
-        let id = HitId::CmdAt(10);
-        cv.round_rect(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            s(CONTROL_RADIUS),
-            Some(if self.hover == Some(id) {
-                BG_HOVER
-            } else {
-                BG_CARD
-            }),
-            1.0,
-            Some(BORDER),
-            1.0,
-        );
-        cv.draw_icon(Icon::Monitor, rect.x + s(24.0), cy, s(18.0), TEXT_PRIMARY);
-        cv.text_single(
-            &format!("显示器 {}", self.snap.index + 1),
-            rect.x + s(43.0),
-            rect.y,
-            s(73.0),
-            rect.h,
-            self.fonts.body,
-            TEXT_PRIMARY,
-            DT_LEFT,
-        );
-        cv.draw_icon(
-            Icon::ChevronDown,
-            rect.right() - s(23.0),
-            cy,
-            s(14.0),
-            TEXT_SECONDARY,
-        );
-        self.hits.push(HitItem {
-            rect,
-            id,
-            enabled: true,
-            cursor_hand: true,
-        });
-
-        if let Some(sc) = self.snap.screens.get(self.snap.index) {
-            let (fg, _, dot) = reason_colors(&sc.reason);
-            let width = s(sc.reason.chars().count() as f32 * 13.0 + 4.0);
-            let start = rect.x - s(23.0) - width;
-            cv.circle(start - s(10.0), cy, s(7.5), dot, 0.09);
-            cv.circle(start - s(10.0), cy, s(3.5), dot, 1.0);
-            cv.text_single(
-                &sc.reason,
-                start,
-                rect.y,
-                width,
-                rect.h,
-                self.fonts.small,
-                fg,
-                DT_RIGHT,
-            );
-        }
     }
 
     fn paint_section_title(&self, cv: &mut Canvas, title: &str, x: f32, y: f32, w: f32) {
@@ -1315,20 +1774,6 @@ impl Panel {
             w,
             self.px(SECTION_H),
             self.fonts.section,
-            TEXT_PRIMARY,
-            DT_LEFT,
-        );
-    }
-
-    fn paint_card_title(&self, cv: &mut Canvas, card: BoxF, title: &str) {
-        let pad = self.px(CARD_PAD);
-        cv.text_single(
-            title,
-            card.x + pad,
-            card.y + self.px(16.0),
-            card.w - 2.0 * pad,
-            self.px(22.0),
-            self.fonts.heading,
             TEXT_PRIMARY,
             DT_LEFT,
         );
@@ -1484,6 +1929,16 @@ impl Panel {
                     ACCENT,
                 ),
             }
+        };
+        let rect = if pressed {
+            BoxF::new(
+                rect.x + s(1.),
+                rect.y + s(1.),
+                rect.w - s(2.),
+                rect.h - s(2.),
+            )
+        } else {
+            rect
         };
         cv.round_rect(
             rect.x,
@@ -1728,11 +2183,17 @@ impl Panel {
     fn link(&mut self, cv: &mut Canvas, rect: BoxF, label: &str, id: HitId, align: u32) {
         let fg = if self.hover == Some(id) {
             ACCENT_HOVER
+        } else if id == HitId::Open(4) {
+            TEXT_MUTED
         } else {
             ACCENT
         };
         let back = id == HitId::Pane(ScenePane::Presets);
-        let width = self.px(label.chars().count() as f32 * 14.0 + 3.0);
+        let width = self.px(label
+            .chars()
+            .map(|c| if c.is_ascii() { 7.5 } else { 14. })
+            .sum::<f32>()
+            + 4.);
         let gap = self.px(19.0);
         let start = if align == DT_RIGHT {
             rect.right() - width - gap
@@ -1776,659 +2237,747 @@ impl Panel {
         });
     }
 
-    fn paint_overview_preview(
+    fn scope(&self) -> String {
+        if self.snap.screens.len() > 1 && !self.snap.independent {
+            "全部屏幕".into()
+        } else {
+            format!("显示器 {}", self.index + 1)
+        }
+    }
+    fn resolution(&self) -> String {
+        self.snap
+            .screens
+            .get(self.index)
+            .map(|sc| format!("{} × {}", sc.w, sc.h))
+            .unwrap_or_default()
+    }
+    fn weather_title(&self) -> String {
+        let sc = &self.snap.scene;
+        if sc.kind > 0 {
+            return NAMES[sc.kind.min(14) as usize - 1].into();
+        }
+        if sc.mode == 1 || sc.mode == 3 {
+            return "随机天气".into();
+        }
+        if sc.mode == 2 {
+            return NAMES[0].into();
+        }
+        self.snap.forecast.as_ref().map_or_else(
+            || self.snap.weather_tag.clone(),
+            |f| NAMES[f.kind.min(13) as usize].into(),
+        )
+    }
+    fn hit(&mut self, rect: BoxF, id: HitId) {
+        self.hits.push(HitItem {
+            rect,
+            id,
+            enabled: true,
+            cursor_hand: true,
+        })
+    }
+    fn glass(
         &mut self,
         cv: &mut Canvas,
-        rx: f32,
-        y: f32,
-        rw: f32,
-        s: impl Fn(f32) -> f32,
+        mut r: BoxF,
+        id: HitId,
+        icon: Option<Icon>,
+        text: &str,
+        light: bool,
     ) {
-        let scene = &self.snap.scene;
-        let preset = (1..=20).contains(&scene.pick) && !self.snap.has_candidate;
-        let (name, category) = if preset {
-            let index = scene.pick as usize - 1;
-            let season = ["春季", "夏季", "秋季", "冬季"][index / 5];
-            (
-                PICKS[index],
-                format!("{}  ·  {season}精选", self.snap.package_name),
-            )
-        } else {
-            (
-                self.snap.package_name.as_str(),
-                if self.snap.has_candidate {
-                    "待应用预览"
-                } else if pack::builtin(&scene.package).is_some() {
-                    "内置场景包"
-                } else {
-                    "已导入场景包"
-                }
-                .to_string(),
-            )
+        let p = self.px(1.);
+        self.hit(r, id);
+        let hover = self.hover == Some(id);
+        if self.pressed == Some(id) {
+            r = BoxF::new(r.x + p, r.y + p, r.w - 2. * p, r.h - 2. * p)
+        }
+        let fill = match (light, hover) {
+            (true, true) => 0xe7eeff,
+            (true, false) => 0xffffff,
+            (false, true) => 0x162845,
+            _ => 0x304664,
         };
-        cv.draw_icon(Icon::Leaf, rx + s(9.0), y + s(35.0), s(18.0), 0xC97629);
-        cv.text_single(
-            &category,
-            rx + s(27.0),
-            y + s(24.0),
-            rw - s(28.0),
-            s(22.0),
-            self.fonts.body,
-            TEXT_MUTED,
-            DT_LEFT,
-        );
-        cv.text_single(
-            name,
-            rx,
-            y + s(49.0),
-            rw - s(102.0),
-            s(46.0),
-            self.fonts.scene,
-            TEXT_PRIMARY,
-            DT_LEFT,
-        );
-
-        let (weather_label, weather) = if scene.kind > 0 && scene.mode != 3 {
-            ("指定天气", NAMES[scene.kind.min(14) as usize - 1])
-        } else if let Some(city) = &self.snap.city
-            && scene.mode != 3
-        {
-            (self.snap.weather_tag.as_str(), city.name.as_str())
+        let fg = if light { TEXT_PRIMARY } else { 0xffffff };
+        cv.round_rect(r.x, r.y, r.w, r.h, 10. * p, Some(fill), 1., None, 0.);
+        let vo = if icon.is_some() && !text.is_empty() {
+            22. * p
         } else {
-            ("天气来源", self.snap.weather_tag.as_str())
+            0.
         };
-        let output = format!("{} FPS · {}%", self.snap.fps, self.snap.scale);
-        for (offset, width, icon, label, value) in [
-            (
-                0.0,
-                128.0,
-                Icon::Scene,
-                "运行模式",
-                MODES[scene.mode.min(3) as usize],
-            ),
-            (
-                174.0,
-                120.0,
-                if weather == "晴朗" {
-                    Icon::Sun
+        if let Some(icon) = icon {
+            cv.draw_icon(
+                icon,
+                if text.is_empty() {
+                    r.x + r.w * 0.5
                 } else {
-                    Icon::Weather
+                    r.x + 19. * p
                 },
-                weather_label,
-                weather,
-            ),
-            (330.0, 160.0, Icon::Gauge, "帧率与渲染", output.as_str()),
-        ] {
-            let sx = rx + s(offset);
-            if offset > 0.0 {
-                cv.fill_rect(sx - s(26.0), y + s(125.0), 1.0, s(51.0), BORDER, 1.0);
-            }
-            cv.draw_icon(icon, sx + s(8.0), y + s(135.0), s(16.0), TEXT_MUTED);
-            cv.text_single(
-                label,
-                sx + s(22.0),
-                y + s(125.0),
-                s(width - 22.0),
-                s(20.0),
-                self.fonts.small,
-                TEXT_MUTED,
-                DT_LEFT,
-            );
-            cv.text_single(
-                value,
-                sx,
-                y + s(152.0),
-                s(width),
-                s(24.0),
-                self.fonts.value,
-                TEXT_PRIMARY,
-                DT_LEFT,
+                r.y + r.h * 0.5,
+                18. * p,
+                fg,
             );
         }
-        self.link(
-            cv,
-            BoxF::new(rx + rw - s(94.0), y + s(52.0), s(94.0), s(40.0)),
-            "切换场景",
-            HitId::Nav(1),
-            DT_RIGHT,
+        if !text.is_empty() {
+            cv.text_single(
+                text,
+                r.x + vo,
+                r.y,
+                r.w - vo,
+                r.h,
+                self.fonts.body_semi,
+                fg,
+                DT_CENTER,
+            )
+        }
+    }
+    fn paint_stage(&mut self, cv: &mut Canvas, r: BoxF, s: impl Fn(f32) -> f32 + Copy) {
+        let home = self.page == 0;
+        let sc = self.snap.scene.clone();
+        let draft = self.snap.has_candidate;
+        let left = r.x + s(if home { 24. } else { 16. });
+        let right = r.right() - s(if home { 24. } else { 16. });
+        let top = r.y + s(if home { 20. } else { 14. });
+        let bottom = r.bottom() - s(if home { 24. } else { 16. });
+        let size = s(if home { 40. } else { 34. });
+        let reason = self
+            .snap
+            .screens
+            .get(self.index)
+            .map_or("播放中", |sc| sc.reason.as_str());
+        let label = if r.w < s(300.) {
+            if draft {
+                "仅预览".into()
+            } else {
+                self.scope()
+            }
+        } else if draft {
+            format!("仅预览 · {}", self.scope())
+        } else if home {
+            reason.to_string()
+        } else {
+            self.scope()
+        };
+        let dot = if draft {
+            0xffcb80
+        } else if !home || reason == "播放中" {
+            0x72edc1
+        } else {
+            reason_colors(reason).2
+        };
+        let badge = s(35.
+            + label
+                .chars()
+                .map(|c| if c.is_ascii() { 6.5 } else { 13. })
+                .sum::<f32>());
+        cv.round_rect(
+            left,
+            top,
+            badge,
+            s(31.),
+            s(15.5),
+            Some(0x314d70),
+            1.,
+            None,
+            0.,
         );
-        let actions = [
-            (
-                if self.snap.paused {
-                    "继续播放"
+        cv.circle(left + s(15.), top + s(15.5), s(3.5), dot, 1.);
+        cv.text_single(
+            &label,
+            left + s(26.),
+            top,
+            badge - s(30.),
+            s(31.),
+            self.fonts.small,
+            0xffffff,
+            DT_LEFT,
+        );
+        self.glass(
+            cv,
+            BoxF::new(right - size, top, size, size),
+            HitId::Expand,
+            Some(Icon::Expand),
+            "",
+            false,
+        );
+        let saved = self.snap.favorites.contains(&sc);
+        if !draft {
+            self.glass(
+                cv,
+                BoxF::new(right - size * 2. - s(9.), top, size, size),
+                HitId::Cmd(if saved { 401 } else { 400 }),
+                Some(if saved { Icon::Check } else { Icon::Heart }),
+                "",
+                saved,
+            );
+        }
+        let sub = if home {
+            format!(
+                "{}    |    {}    |    {}",
+                scene_title(&sc),
+                self.weather_title(),
+                time_title(&sc)
+            )
+        } else {
+            scene_title(&sc)
+        };
+        let stacked = r.w < s(if home { 610. } else { 380. });
+        let text_bottom = if stacked && (draft || home) {
+            bottom - size - s(10.)
+        } else {
+            bottom
+        };
+        let maxw = if stacked {
+            right - left
+        } else if home {
+            r.w - s(430.)
+        } else {
+            r.w - s(if draft { 270. } else { 40. })
+        };
+        cv.text_single(
+            &self.snap.package_name,
+            left,
+            text_bottom - s(if home { 75. } else { 52. }),
+            maxw,
+            s(if home { 44. } else { 28. }),
+            if home {
+                self.fonts.scene
+            } else {
+                self.fonts.mode
+            },
+            0xffffff,
+            DT_LEFT,
+        );
+        cv.text_single(
+            &sub,
+            left,
+            text_bottom - s(22.),
+            maxw,
+            s(22.),
+            if home {
+                self.fonts.body_semi
+            } else {
+                self.fonts.small
+            },
+            0xffffff,
+            DT_LEFT,
+        );
+        if draft {
+            let apply_w = s(129.).min(right - left - s(77.));
+            self.glass(
+                cv,
+                BoxF::new(right - apply_w, bottom - size, apply_w, size),
+                HitId::Cmd(23),
+                Some(Icon::Check),
+                if !self.snap.independent && self.snap.screens.len() > 1 {
+                    "应用到全部"
                 } else {
-                    "暂停壁纸"
+                    "应用壁纸"
                 },
-                if self.snap.paused {
+                true,
+            );
+            self.glass(
+                cv,
+                BoxF::new(right - apply_w - s(77.), bottom - size, s(68.), size),
+                HitId::Cmd(32),
+                None,
+                "取消",
+                false,
+            );
+            if home {
+                self.glass(
+                    cv,
+                    BoxF::new(right - s(324.), bottom - size, s(108.), size),
+                    HitId::Open(2),
+                    None,
+                    "调整环境",
+                    false,
+                )
+            }
+        } else if home {
+            self.glass(
+                cv,
+                BoxF::new(right - s(126.), bottom - size, s(126.), size),
+                HitId::Open(2),
+                Some(Icon::Scene),
+                "调整环境",
+                true,
+            );
+            self.glass(
+                cv,
+                BoxF::new(right - s(176.), bottom - size, size, size),
+                HitId::Cmd(36),
+                Some(Icon::Shuffle),
+                "",
+                false,
+            );
+            let multi = self.snap.screens.len() > 1;
+            let pause = if !multi {
+                ""
+            } else if self.snap.paused {
+                "继续全部"
+            } else {
+                "暂停全部"
+            };
+            let width = if multi { s(107.) } else { size };
+            self.glass(
+                cv,
+                BoxF::new(right - s(186.) - width, bottom - size, width, size),
+                HitId::Cmd(3),
+                Some(if self.snap.paused {
                     Icon::Play
                 } else {
                     Icon::Pause
-                },
-                3,
-            ),
-            ("随机场景", Icon::Shuffle, 7),
-            ("恢复实时", Icon::Refresh, 6),
-        ];
-        let gap = s(12.0);
-        let bw = (rw - 2.0 * gap) / 3.0;
-        for (i, (label, icon, cmd)) in actions.into_iter().enumerate() {
-            let r = BoxF::new(
-                rx + i as f32 * (bw + gap),
-                y + s(PREVIEW_CARD_H - CARD_PAD - ACTION_H),
-                bw,
-                s(ACTION_H),
-            );
-            self.draw_button_icon(
-                cv,
-                r,
-                label,
-                Some(icon),
-                HitId::Cmd(cmd),
-                if i == 0 {
-                    BtnKind::Primary
-                } else {
-                    BtnKind::Secondary
-                },
-                true,
-                &s,
+                }),
+                pause,
+                false,
             );
         }
     }
-
-    fn paint_page_overview(
+    fn paint_wallpapers(
         &mut self,
         cv: &mut Canvas,
         x: f32,
         y: f32,
         w: f32,
-        s: impl Fn(f32) -> f32,
+        s: impl Fn(f32) -> f32 + Copy,
     ) -> f32 {
-        self.paint_section_title(cv, "壁纸管理", x, y, w);
-        let width = (w - s(CARD_GAP)) * 0.5;
-        let left = self.paint_card(cv, x, y + s(SECTION_OFFSET), width, s(106.0), &s);
-        let right = self.paint_card(cv, x + w - width, left.y, width, left.h, &s);
-        let cy = left.y + left.h * 0.5;
-        let sc = &self.snap.scene;
-        let candidate = self.snap.has_candidate;
-        let custom = pack::builtin(&sc.package).is_none();
-        if self.thumbs.len() == 7 {
-            cv.thumbnail(
-                &self.thumbs[1],
-                left.x + s(55.0),
-                cy - s(4.0),
-                s(70.0),
-                s(47.0),
-                -11.0,
-                BG_CARD,
-            );
-            cv.thumbnail(
-                &self.thumbs[0],
-                left.x + s(63.0),
-                cy + s(1.0),
-                s(70.0),
-                s(47.0),
-                4.0,
-                BG_CARD,
-            );
-            let layer = thumbnail_layer(sc);
-            cv.fill_rect(
-                right.x + s(58.0),
-                cy + s(18.0),
-                s(4.0),
-                s(8.0),
-                0x495975,
-                1.0,
-            );
-            cv.line(
-                right.x + s(49.0),
-                cy + s(26.0),
-                right.x + s(71.0),
-                cy + s(26.0),
-                s(3.0),
-                0x495975,
-                1.0,
-            );
-            cv.thumbnail(
-                &self.thumbs[layer],
-                right.x + s(60.0),
-                cy,
-                s(73.0),
-                s(43.0),
-                0.0,
-                0x35415A,
-            );
-        }
-        let tag = if candidate {
-            "预览中，尚未应用"
-        } else if custom {
-            "已导入场景包"
-        } else {
-            "内置场景包"
-        };
-        let layout = if self.snap.independent {
-            "独立配置"
-        } else {
-            "复制模式"
-        };
-        let detail = self
-            .snap
-            .screens
-            .get(self.snap.index)
-            .map(|sc| format!("{} × {}   ·   {layout}", sc.w, sc.h))
-            .unwrap_or_default();
-        for (r, title, description) in [
-            (left, self.snap.package_name.clone(), tag),
-            (
-                right,
-                format!("显示器 {}", self.snap.index + 1),
-                detail.as_str(),
-            ),
-        ] {
-            cv.text_single(
-                &title,
-                r.x + s(119.0),
-                cy - s(25.0),
-                s(198.0),
-                s(24.0),
-                self.fonts.heading,
-                TEXT_PRIMARY,
-                DT_LEFT,
-            );
-            cv.text_single(
-                description,
-                r.x + s(119.0),
-                cy + s(5.0),
-                s(218.0),
-                s(20.0),
-                self.fonts.small,
-                TEXT_MUTED,
-                DT_LEFT,
-            );
-        }
-        self.draw_button_icon(
+        let home = self.page == 0;
+        let n = self.library.len();
+        let pages = n.div_ceil(QUICK_COUNT);
+        self.quick_page = self.quick_page.min(pages.saturating_sub(1));
+        self.paint_section_title(
             cv,
-            BoxF::new(
-                left.right() - s(149.0),
-                cy - s(CONTROL_H * 0.5),
-                s(127.0),
-                s(CONTROL_H),
-            ),
-            "导入场景包",
-            Some(Icon::Upload),
-            HitId::Cmd(22),
-            BtnKind::Secondary,
-            true,
-            &s,
+            if home { "快速切换" } else { "壁纸库" },
+            x,
+            y + s(13.),
+            s(90.),
+        );
+        self.paint_badge(
+            cv,
+            x + s(88.),
+            y + s(16.),
+            &format!("{n} 张"),
+            TEXT_SECONDARY,
+            0xe9eef8,
+            None,
+            s,
+        );
+        let scope = format!("{}  ·  {}", self.scope(), self.resolution());
+        let sw = s(scope
+            .chars()
+            .map(|c| if c.is_ascii() { 7.5 } else { 14. })
+            .sum::<f32>()
+            + 50.);
+        cv.draw_icon(
+            Icon::Monitor,
+            x + w - sw + s(9.),
+            y + s(27.),
+            s(16.),
+            TEXT_MUTED,
         );
         self.link(
             cv,
-            BoxF::new(right.right() - s(151.0), cy - s(20.0), s(129.0), s(40.0)),
-            "显示器与播放",
-            HitId::Nav(3),
+            BoxF::new(x + w - sw, y + s(8.), sw, s(38.)),
+            &scope,
+            HitId::Open(4),
             DT_RIGHT,
         );
-        let by = left.bottom() + s(10.0);
-        let mut bx = left.x;
-        for (label, cmd, show) in [
-            ("切换场景包", 30, true),
-            ("移除场景包", 31, true),
-            ("取消预览", 32, candidate),
-            (
-                if self.snap.independent {
-                    "应用到当前屏"
-                } else {
-                    "应用到全部屏"
-                },
-                23,
-                candidate,
-            ),
-        ] {
-            if show {
-                self.draw_button(
-                    cv,
-                    BoxF::new(bx, by, s(142.0), s(CONTROL_H)),
-                    label,
-                    if cmd == 30 || cmd == 31 {
-                        HitId::CmdAt(cmd)
+        if home {
+            self.link(
+                cv,
+                BoxF::new(x + s(160.), y + s(8.), s(100.), s(38.)),
+                "全部壁纸",
+                HitId::Open(1),
+                DT_LEFT,
+            );
+        } else if !self.snap.has_candidate && self.library.iter().any(|v| v.removable) {
+            self.link(
+                cv,
+                BoxF::new(x + s(160.), y + s(8.), s(130.), s(38.)),
+                "移除本地壁纸",
+                HitId::CmdAt(31),
+                DT_LEFT,
+            );
+        }
+        let mut inset = 0.;
+        if home && pages > 1 {
+            inset = s(38.);
+            for (next, cx) in [(false, x + s(15.)), (true, x + w - s(15.))] {
+                let id = HitId::QuickPage(next);
+                let cy = y + s(99.);
+                let dx = s(if next { 3. } else { -3. });
+                cv.circle(
+                    cx,
+                    cy,
+                    s(15.),
+                    if self.hover == Some(id) {
+                        BG_ACCENT_SOFT
                     } else {
-                        HitId::Cmd(cmd)
+                        BG_CARD
                     },
-                    if cmd == 23 {
-                        BtnKind::Primary
-                    } else {
-                        BtnKind::Secondary
-                    },
-                    true,
-                    &s,
+                    1.,
                 );
-                bx += s(152.0);
+                for dy in [-6., 6.] {
+                    cv.line(cx - dx, cy + s(dy), cx + dx, cy, s(1.8), ACCENT, 1.);
+                }
+                self.hit(BoxF::new(cx - s(18.), cy - s(22.), s(36.), s(44.)), id);
             }
         }
-        by + s(CONTROL_H)
+        let tile_w = (w - inset * 2. - s(28.)) / 3.;
+        let start = if home {
+            self.quick_page * QUICK_COUNT
+        } else {
+            0
+        };
+        let end = if home {
+            (start + QUICK_COUNT).min(n)
+        } else {
+            n + 1
+        };
+        for j in start..end {
+            let slot = j - start;
+            let r = BoxF::new(
+                x + inset + (slot % 3) as f32 * (tile_w + s(14.)),
+                y + s(54. + (slot / 3) as f32 * 102.),
+                tile_w,
+                s(90.),
+            );
+            let id = if j == n {
+                HitId::Cmd(22)
+            } else {
+                HitId::Cmd(LIBRARY_BASE + j)
+            };
+            let hover = self.hover == Some(id);
+            let active = j < n && pack::same_scene(&self.library[j].id, &self.snap.live_package);
+            let test = j < n
+                && self.snap.has_candidate
+                && pack::same_scene(&self.library[j].id, &self.snap.scene.package);
+            let border = if test {
+                0xE6AC5C
+            } else if active {
+                ACCENT
+            } else if hover {
+                BORDER_ACCENT
+            } else {
+                BORDER
+            };
+            cv.round_rect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                s(14.),
+                Some(if self.pressed == Some(id) {
+                    BG_PRESS
+                } else if hover {
+                    0xF0F4FF
+                } else {
+                    BG_CARD
+                }),
+                1.,
+                Some(border),
+                s(if active || test { 1.5 } else { 1. }),
+            );
+            if j == n {
+                let cx = r.x + s(96.);
+                let cy = r.y + s(45.);
+                cv.circle(cx, cy, s(21.), BG_ACCENT_SOFT, 1.);
+                cv.draw_icon(Icon::Upload, cx, cy, s(20.), ACCENT);
+                cv.text_single(
+                    "导入壁纸",
+                    cx + s(36.),
+                    r.y + s(21.),
+                    s(150.),
+                    s(23.),
+                    self.fonts.heading,
+                    TEXT_PRIMARY,
+                    DT_LEFT,
+                );
+                cv.text_single(
+                    "支持 .atmos 文件",
+                    cx + s(36.),
+                    r.y + s(46.),
+                    s(154.),
+                    s(21.),
+                    self.fonts.small,
+                    TEXT_MUTED,
+                    DT_LEFT,
+                );
+            } else {
+                let entry = &self.library[j];
+                if let Some(image) = entry.cover.as_ref().or_else(|| {
+                    if active && !self.snap.has_candidate || test {
+                        self.thumbs.first()
+                    } else {
+                        None
+                    }
+                }) {
+                    cv.poster(image, r.x + s(10.), r.y + s(10.), s(132.), s(70.), s(9.));
+                } else {
+                    cv.draw_icon(Icon::Scene, r.x + s(76.), r.y + s(45.), s(27.), ACCENT);
+                }
+                let tx = r.x + s(156.);
+                cv.text_single(
+                    &entry.name,
+                    tx,
+                    r.y + s(21.),
+                    r.w - s(204.),
+                    s(23.),
+                    self.fonts.heading,
+                    TEXT_PRIMARY,
+                    DT_LEFT,
+                );
+                cv.text_single(
+                    if test {
+                        "正在预览"
+                    } else if active {
+                        "使用中"
+                    } else if pack::builtin(&entry.id).is_some() {
+                        "内置壁纸"
+                    } else {
+                        "本地壁纸"
+                    },
+                    tx,
+                    r.y + s(47.),
+                    s(132.),
+                    s(21.),
+                    self.fonts.small,
+                    TEXT_MUTED,
+                    DT_LEFT,
+                );
+                if active {
+                    cv.circle(r.right() - s(28.), r.y + s(45.), s(10.), ACCENT, 1.);
+                    cv.draw_icon(
+                        Icon::Check,
+                        r.right() - s(28.),
+                        r.y + s(45.),
+                        s(14.),
+                        0xffffff,
+                    );
+                }
+            }
+            self.hit(r, id)
+        }
+        y + s(144. + 102. * ((end - start).saturating_sub(1) / 3) as f32)
     }
-
     fn paint_scene_pinned(
         &mut self,
         cv: &mut Canvas,
-        rx: f32,
+        x: f32,
         y: f32,
-        rw: f32,
-        s: impl Fn(f32) -> f32,
+        w: f32,
+        s: impl Fn(f32) -> f32 + Copy,
     ) {
-        let right = rx + rw;
-        let sc = &self.snap.scene;
-        let random = sc.mode == 3;
-        cv.text_single(
-            "运行模式",
-            rx,
-            y + s(22.0),
-            rw,
-            s(30.0),
-            self.fonts.mode,
-            TEXT_PRIMARY,
-            DT_LEFT,
-        );
-        let id = HitId::Cmd(if random { 7 } else { 6 });
-        let label = if random {
-            "换一组随机"
-        } else {
-            "恢复实时"
-        };
-        let bw = if random { s(95.0) } else { s(80.0) };
-        let fg = if self.hover == Some(id) {
-            ACCENT_HOVER
-        } else {
-            ACCENT
-        };
-        cv.draw_icon(
-            if random { Icon::Shuffle } else { Icon::Refresh },
-            right - bw + s(8.0),
-            y + s(37.0),
-            s(17.0),
-            fg,
-        );
-        cv.text_single(
-            label,
-            right - bw,
-            y + s(20.0),
-            bw,
-            s(34.0),
-            self.fonts.body,
-            fg,
-            DT_RIGHT,
-        );
-        self.hits.push(HitItem {
-            rect: BoxF::new(right - bw, y + s(20.0), bw, s(34.0)),
-            id,
-            enabled: true,
-            cursor_hand: true,
+        let sc = self.snap.scene.clone();
+        self.paint_section_title(cv, "运行模式", x, y + s(28.), s(150.));
+        if sc.modified() {
+            self.link(
+                cv,
+                BoxF::new(x + w - s(132.), y + s(22.), s(132.), s(36.)),
+                "恢复预设",
+                HitId::Cmd(210 + sc.pick as usize - 1),
+                DT_RIGHT,
+            )
+        } else if sc.mode == 3 {
+            self.link(
+                cv,
+                BoxF::new(x + w - s(132.), y + s(22.), s(132.), s(36.)),
+                "重新随机",
+                HitId::Cmd(7),
+                DT_RIGHT,
+            )
+        } else if sc.mode == 0
+            && sc
+                != (Scene {
+                    package: sc.package.clone(),
+                    ..Scene::default()
+                })
+        {
+            self.link(
+                cv,
+                BoxF::new(x + w - s(132.), y + s(22.), s(132.), s(36.)),
+                "恢复实时",
+                HitId::Cmd(6),
+                DT_RIGHT,
+            )
+        }
+        let modes = std::array::from_fn::<_, 4, _>(|j| {
+            (HitId::Cmd(200 + j), MODES[j], sc.mode as usize == j)
         });
-
-        let mw = (rw - s(CONTROL_GAP)) * 0.5;
-        for (i, mode) in MODES.iter().enumerate() {
-            let rect = BoxF::new(
-                rx + (i % 2) as f32 * (mw + s(CONTROL_GAP)),
-                y + s(67.0 + (i / 2) as f32 * (CONTROL_H + CONTROL_GAP)),
-                mw,
-                s(CONTROL_H),
-            );
-            let id = HitId::Cmd(200 + i);
-            let on = i == sc.mode as usize;
-            self.paint_choice(cv, rect, Some(id), on);
-            cv.text_single(
-                mode,
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                if on {
-                    self.fonts.body_semi
-                } else {
-                    self.fonts.body
-                },
-                if on { ACCENT } else { TEXT_SECONDARY },
-                DT_CENTER,
-            );
-            self.hits.push(HitItem {
-                rect,
-                id,
-                enabled: true,
-                cursor_hand: true,
-            });
-        }
-        let hour = sc
-            .hour
-            .map(|v| format!("{v:02.0}:00"))
-            .unwrap_or_else(|| "自动".into());
-        let weather = if sc.kind == 0 {
-            "自动"
-        } else {
-            NAMES[sc.kind.min(14) as usize - 1]
+        self.draw_segmented(cv, BoxF::new(x, y + s(71.), w, s(40.)), &modes, s);
+        let note = match sc.mode {
+            1 => "自动流转四季，时间与季节同步推进",
+            2 => "固定季节与时刻，可继续微调环境",
+            3 => "随机组合季节、天气与时间",
+            _ if sc.kind > 0 || sc.hour.is_some() || sc.season > 0 => {
+                "实时同步中，手动指定的参数优先生效"
+            }
+            _ => "跟随本地时间与天气来源",
         };
-        let mut sx = rx;
-        for (key, value, cmd) in [
-            ("季节", season_label(sc.season), 15),
-            ("天气", weather, 14),
-            ("时刻", hour.as_str(), 16),
-        ] {
-            let id = HitId::CmdAt(cmd);
-            let tw = s(if value.is_ascii() {
-                43.0
-            } else {
-                value.chars().count() as f32 * 14.0
-            });
-            let rect = BoxF::new(sx, y + s(164.0), s(60.0) + tw, s(34.0));
-            let fg = if self.hover == Some(id) {
-                ACCENT
-            } else {
-                TEXT_PRIMARY
-            };
-            cv.text_single(
-                key,
-                sx,
-                rect.y,
-                s(32.0),
-                rect.h,
-                self.fonts.small,
-                TEXT_MUTED,
-                DT_LEFT,
-            );
-            cv.text_single(
-                value,
-                sx + s(35.0),
-                rect.y,
-                tw + s(4.0),
-                rect.h,
-                self.fonts.body,
-                fg,
-                DT_LEFT,
-            );
-            cv.draw_icon(
-                Icon::ChevronDown,
-                rect.right() - s(10.0),
-                rect.y + rect.h * 0.5,
-                s(14.0),
-                TEXT_MUTED,
-            );
-            self.hits.push(HitItem {
-                rect,
-                id,
-                enabled: true,
-                cursor_hand: true,
-            });
-            sx = rect.right() + s(22.0);
-        }
-        let saved = self.snap.favorites.contains(sc);
-        let details = self.pane == ScenePane::Details;
-        self.link(
-            cv,
-            BoxF::new(
-                rx,
-                y + s(PREVIEW_CARD_H - CARD_PAD - CONTROL_H),
-                s(142.0),
-                s(CONTROL_H),
-            ),
-            if details {
-                "返回四季精选"
-            } else {
-                "环境与时间微调"
-            },
-            HitId::Pane(if details {
-                ScenePane::Presets
-            } else {
-                ScenePane::Details
-            }),
+        cv.text_single(
+            note,
+            x,
+            y + s(119.),
+            w,
+            s(24.),
+            self.fonts.small,
+            TEXT_MUTED,
             DT_LEFT,
         );
-        self.draw_button_icon(
-            cv,
-            BoxF::new(
-                right - s(147.0),
-                y + s(PREVIEW_CARD_H - CARD_PAD - CONTROL_H),
-                s(147.0),
-                s(CONTROL_H),
-            ),
-            if saved {
-                "取消收藏"
-            } else {
-                "收藏当前场景"
-            },
-            Some(Icon::Heart),
-            HitId::Cmd(if saved { 401 } else { 400 }),
-            BtnKind::Secondary,
-            true,
-            &s,
-        );
+        let gap = s(12.);
+        let width = (w - 2. * gap) / 3.;
+        let field = |col: f32| BoxF::new(x + col * (width + gap), y + s(166.), width, s(57.));
+        let season = match sc.mode {
+            1 => "流转",
+            3 => "随机",
+            _ => season_label(sc.season),
+        };
+        self.draw_dropdown(cv, field(0.), "季节", season, 15, s);
+        self.draw_dropdown(cv, field(1.), "天气", &self.weather_title(), 14, s);
+        self.draw_dropdown(cv, field(2.), "时刻", &time_title(&sc), 16, s);
     }
-
     fn paint_page_scene(
         &mut self,
         cv: &mut Canvas,
         x: f32,
-        mut y: f32,
-        w: f32,
-        s: impl Fn(f32) -> f32,
-    ) -> f32 {
-        let title = match self.pane {
-            ScenePane::Presets => "四季精选",
-            ScenePane::Details => "环境与时间微调",
-            ScenePane::Favorites => "我的收藏",
-        };
-        self.paint_section_title(cv, title, x, y, w);
-        let favorites = self.pane == ScenePane::Favorites;
-        if !favorites {
-            cv.draw_icon(
-                Icon::Heart,
-                x + w - s(94.0),
-                y + s(SECTION_H * 0.5),
-                s(17.0),
-                ACCENT,
-            );
-        }
-        self.link(
-            cv,
-            BoxF::new(x + w - s(116.0), y, s(116.0), s(SECTION_H)),
-            if favorites {
-                "返回四季精选"
-            } else {
-                "我的收藏"
-            },
-            HitId::Pane(if favorites {
-                ScenePane::Presets
-            } else {
-                ScenePane::Favorites
-            }),
-            DT_RIGHT,
-        );
-        y += s(SECTION_OFFSET);
-        match self.pane {
-            ScenePane::Presets => self.paint_presets(cv, x, y, w, s),
-            ScenePane::Details => self.paint_details(cv, x, y, w, s),
-            ScenePane::Favorites => self.paint_favorites(cv, x, y, w, s),
-        }
-    }
-
-    fn paint_presets(
-        &mut self,
-        cv: &mut Canvas,
-        x: f32,
         y: f32,
         w: f32,
-        s: impl Fn(f32) -> f32,
+        s: impl Fn(f32) -> f32 + Copy,
     ) -> f32 {
-        let row_gap = 4.0;
-        let inset = 12.0;
-        let height = 2.0 * inset + 4.0 * COMPACT_H + 3.0 * row_gap;
-        let c1 = self.paint_card(cv, x, y, w, s(height), &s);
-        let seasons = [
-            ("春", 0x2F855A, 0xE6F4EA),
-            ("夏", 0x1D6E96, 0xE5F2F8),
-            ("秋", 0xB45309, 0xFEF3C7),
-            ("冬", 0x475569, 0xE8EEF4),
-        ];
-        let mut ry = c1.y + s(inset);
-        let chip_gap = s(12.0);
-        let avail_w = c1.w - s(2.0 * CARD_PAD + 50.0);
-        let chip_w = (avail_w - chip_gap * 4.0) / 5.0;
-        for (si, (sname, sfg, sbg)) in seasons.iter().enumerate() {
-            cv.round_rect(
-                c1.x + s(CARD_PAD),
-                ry + s(1.0),
-                s(30.0),
-                s(30.0),
-                s(COMPACT_RADIUS),
-                Some(*sbg),
-                1.0,
-                None,
-                0.0,
-            );
+        for (j, (pane, title)) in [
+            (ScenePane::Presets, "四季精选"),
+            (ScenePane::Favorites, "我的收藏"),
+            (ScenePane::Details, "精细调整"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let id = HitId::Pane(pane);
+            let active = pane == self.pane;
+            let r = BoxF::new(x + s(j as f32 * 101.), y, s(86.), s(39.));
             cv.text_single(
-                sname,
-                c1.x + s(CARD_PAD),
-                ry + s(1.0),
-                s(30.0),
-                s(30.0),
-                self.fonts.body,
-                *sfg,
-                DT_CENTER,
+                title,
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                self.fonts.nav_active,
+                if active || self.hover == Some(id) {
+                    ACCENT
+                } else {
+                    TEXT_MUTED
+                },
+                DT_LEFT,
             );
-            for ci in 0..5 {
-                let idx = si * 5 + ci;
-                let cr = BoxF::new(
-                    c1.x + s(CARD_PAD + 50.0) + ci as f32 * (chip_w + chip_gap),
-                    ry,
-                    chip_w,
-                    s(COMPACT_H),
-                );
-                let active = self.snap.scene.pick as usize == idx + 1;
-                let id = HitId::Cmd(210 + idx);
-                self.paint_choice(cv, cr, Some(id), active);
-                cv.text_single(
-                    PICKS[idx],
-                    cr.x + s(4.0),
-                    cr.y,
-                    cr.w - s(8.0),
-                    cr.h,
-                    if active {
-                        self.fonts.body_semi
-                    } else {
-                        self.fonts.body
-                    },
-                    if active { ACCENT } else { TEXT_SECONDARY },
-                    DT_CENTER,
-                );
-                self.hits.push(HitItem {
-                    rect: cr,
-                    id,
-                    enabled: true,
-                    cursor_hand: true,
-                });
+            if active {
+                cv.round_rect(
+                    r.x + s(12.),
+                    r.bottom() - s(2.),
+                    s(36.),
+                    s(3.),
+                    s(1.5),
+                    Some(ACCENT),
+                    1.,
+                    None,
+                    0.,
+                )
             }
-            ry += s(COMPACT_H + row_gap);
+            self.hit(r, id)
         }
-        c1.bottom()
+        if self.pane == ScenePane::Favorites && !self.snap.has_candidate {
+            let saved = self.snap.favorites.contains(&self.snap.scene);
+            self.link(
+                cv,
+                BoxF::new(x + w - s(152.), y, s(152.), s(38.)),
+                if saved {
+                    "移出收藏"
+                } else {
+                    "收藏当前环境"
+                },
+                HitId::Cmd(if saved { 401 } else { 400 }),
+                DT_RIGHT,
+            );
+        } else if self.pane == ScenePane::Presets {
+            self.link(
+                cv,
+                BoxF::new(x + w - s(146.), y, s(146.), s(38.)),
+                "随机一个",
+                HitId::Cmd(36),
+                DT_RIGHT,
+            );
+        }
+        let y = y + s(SECTION_OFFSET);
+        match self.pane {
+            ScenePane::Details => self.paint_details(cv, x, y, w, s),
+            ScenePane::Favorites => self.paint_favorites(cv, x, y, w, s),
+            ScenePane::Presets => {
+                let card = self.paint_card(cv, x, y, w, s(244.), s);
+                let width = (w - s(172.)) / 5.;
+                for (j, (label, color, ic)) in [
+                    ("春季", 0x258567, Icon::Leaf),
+                    ("夏季", 0x267fbc, Icon::Sun),
+                    ("秋季", 0xB87329, Icon::Leaf),
+                    ("冬季", 0x607CAE, Icon::Weather),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let yy = card.y + s(15. + j as f32 * 58.);
+                    if j > 0 {
+                        cv.fill_rect(x + s(18.), yy - s(9.), w - s(36.), 1., BORDER, 0.85)
+                    }
+                    cv.draw_icon(ic, x + s(34.), yy + s(20.), s(18.), color);
+                    cv.text_single(
+                        label,
+                        x + s(52.),
+                        yy,
+                        s(52.),
+                        s(40.),
+                        self.fonts.body_semi,
+                        color,
+                        DT_LEFT,
+                    );
+                    for k in 0..5 {
+                        let idx = j * 5 + k;
+                        let rect =
+                            BoxF::new(x + s(106.) + k as f32 * (width + s(12.)), yy, width, s(40.));
+                        let id = HitId::Cmd(210 + idx);
+                        let active =
+                            self.snap.scene.pick as usize == idx + 1 && !self.snap.scene.modified();
+                        self.paint_choice(cv, rect, Some(id), active);
+                        let ico = match idx {
+                            4 | 9 | 14 | 19 => Icon::Moon,
+                            2 | 6 | 7 | 8 | 12 | 16 | 17 => Icon::Weather,
+                            3 | 11 | 13 => Icon::Leaf,
+                            _ => Icon::Sun,
+                        };
+                        cv.draw_icon(
+                            ico,
+                            rect.x + s(43.),
+                            yy + s(20.),
+                            s(17.),
+                            if active { ACCENT } else { TEXT_MUTED },
+                        );
+                        cv.text_single(
+                            PICKS[idx],
+                            rect.x + s(25.),
+                            yy,
+                            rect.w - s(25.),
+                            rect.h,
+                            if active {
+                                self.fonts.body_semi
+                            } else {
+                                self.fonts.body
+                            },
+                            if active { ACCENT } else { TEXT_SECONDARY },
+                            DT_CENTER,
+                        );
+                        self.hit(rect, id);
+                    }
+                }
+                card.bottom()
+            }
+        }
     }
-
     fn paint_details(
         &mut self,
         cv: &mut Canvas,
@@ -2531,7 +3080,7 @@ impl Panel {
         let c3 = self.paint_card(cv, x, y, w, c3_h, &s);
         if fav_count == 0 {
             cv.text_single(
-                "暂无收藏。点击上方「收藏当前场景」即可保存。",
+                "暂无收藏。点击预览中的爱心即可保存。",
                 c3.x + s(CARD_PAD),
                 c3.y + (c3.h - s(24.0)) * 0.5,
                 c3.w - s(2.0 * CARD_PAD),
@@ -2554,14 +3103,22 @@ impl Panel {
                     s(CONTROL_H),
                 );
                 let active = *fav == self.snap.scene;
+                let wall = self
+                    .library
+                    .iter()
+                    .find(|v| pack::same_scene(&v.id, &fav.package))
+                    .map_or(fav.package.as_str(), |v| v.name.as_str());
+                let kind = if fav.kind == 0 {
+                    "自动"
+                } else {
+                    NAMES[fav.kind.min(14) as usize - 1]
+                };
                 let title = format!(
-                    "{} · {}",
-                    MODES[fav.mode.min(3) as usize],
-                    if fav.pick > 0 {
-                        PICKS[fav.pick.min(20) as usize - 1]
-                    } else {
-                        season_label(fav.season)
-                    }
+                    "{} · {} · {} · {}",
+                    wall,
+                    scene_title(fav),
+                    kind,
+                    time_title(fav)
                 );
                 self.draw_button(
                     cv,
@@ -2581,602 +3138,729 @@ impl Panel {
         c3.bottom()
     }
 
+    fn paint_row(
+        &mut self,
+        cv: &mut Canvas,
+        r: BoxF,
+        icon: Icon,
+        title: &str,
+        sub: &str,
+        control: Option<(usize, bool)>,
+    ) {
+        let u = self.px(1.);
+        let mid = r.y + r.h * 0.5;
+        let x = r.x + 20. * u;
+        let hover = control.is_some_and(|(cmd, _)| self.hover == Some(HitId::Cmd(cmd)));
+        cv.round_rect(
+            x,
+            mid - 19. * u,
+            38. * u,
+            38. * u,
+            11. * u,
+            Some(if hover {
+                BG_ACCENT_SOFT_HOVER
+            } else {
+                0xEFF3FF
+            }),
+            1.,
+            None,
+            0.,
+        );
+        cv.draw_icon(icon, x + 19. * u, mid, 19. * u, ACCENT);
+        cv.text_single(
+            title,
+            x + 53. * u,
+            mid - 24. * u,
+            r.w - 150. * u,
+            24. * u,
+            self.fonts.heading,
+            if hover { ACCENT } else { TEXT_PRIMARY },
+            DT_LEFT,
+        );
+        cv.text_single(
+            sub,
+            x + 53. * u,
+            mid + 3. * u,
+            r.w - 150. * u,
+            21. * u,
+            self.fonts.small,
+            TEXT_MUTED,
+            DT_LEFT,
+        );
+        if let Some((cmd, on)) = control {
+            let id = HitId::Cmd(cmd);
+            let p = self.progress(id);
+            cv.draw_toggle(
+                BoxF::new(r.right() - 64. * u, mid - 12. * u, 44. * u, 24. * u),
+                on,
+                hover,
+                if on { p } else { 1. - p },
+            );
+            self.hit(r, id)
+        }
+    }
     fn paint_page_weather(
         &mut self,
         cv: &mut Canvas,
         x: f32,
-        mut y: f32,
+        y: f32,
         w: f32,
-        s: impl Fn(f32) -> f32,
+        s: impl Fn(f32) -> f32 + Copy,
     ) -> f32 {
-        // Card 1: City Search
-        let c1_h = s(134.0);
-        let c1 = self.paint_card(cv, x, y, w, c1_h, &s);
-        self.paint_card_title(cv, c1, "搜索并设置城市");
-        let bar_y = c1.y + s(SEARCH_Y);
-        let focused = unsafe { GetFocus() == GetDlgItem(self.h, 83) };
-        cv.round_rect(
-            c1.x + s(CARD_PAD),
-            bar_y,
-            c1.w - s(286.0),
-            s(CONTROL_H),
-            s(CONTROL_RADIUS),
-            Some(BG_CARD),
-            1.0,
-            Some(if focused { ACCENT } else { BORDER_STRONG }),
-            if focused { 1.5 } else { 1.0 },
-        );
-        cv.draw_icon(
-            Icon::Search,
-            c1.x + s(32.0),
-            bar_y + s(CONTROL_H * 0.5),
-            s(14.0),
-            TEXT_MUTED,
-        );
-        self.draw_button(
-            cv,
-            BoxF::new(c1.right() - s(258.0), bar_y, s(112.0), s(CONTROL_H)),
-            "搜索城市",
-            HitId::Cmd(20),
-            BtnKind::Primary,
-            true,
-            &s,
-        );
-        self.draw_button(
-            cv,
-            BoxF::new(c1.right() - s(136.0), bar_y, s(118.0), s(CONTROL_H)),
-            "离线模拟",
-            HitId::Cmd(21),
-            BtnKind::Secondary,
-            true,
-            &s,
-        );
-        let hint = if self.snap.net_status.is_empty() {
-            "支持中英文城市名。选定城市后，按当地时间和位置计算日出日落。"
-        } else {
-            &self.snap.net_status
-        };
-        cv.text_single(
-            hint,
-            c1.x + s(CARD_PAD),
-            c1.y + s(98.0),
-            c1.w - s(2.0 * CARD_PAD),
-            s(20.0),
-            self.fonts.small,
-            if self.snap.net_status.is_empty() {
-                TEXT_MUTED
-            } else {
-                AMBER_FG
-            },
-            DT_LEFT,
-        );
-        y += c1_h + s(CARD_GAP);
-
-        // Card 2: Current weather source
-        let c2_h = s(154.0);
-        let c2 = self.paint_card(cv, x, y, w, c2_h, &s);
-        self.paint_card_title(cv, c2, "当前气象来源");
-        let (tfg, tbg) = match self.snap.weather_tag.as_str() {
-            "实时预报" => (GREEN_FG, GREEN_BG),
-            "本地缓存" => (AMBER_FG, AMBER_BG),
-            "固定天气" => (ACCENT, BG_ACCENT_SOFT),
-            _ => (SLATE_FG, SLATE_BG),
-        };
+        self.paint_section_title(cv, "当地天气", x, y + s(6.), w);
         self.paint_badge(
             cv,
-            c2.x + s(138.0),
-            c2.y + s(16.0),
-            &self.snap.weather_tag,
-            tfg,
-            tbg,
+            x + w - s(172.),
+            y + s(9.),
+            "所有显示器共用城市",
+            ACCENT,
+            BG_ACCENT_SOFT,
             None,
-            &s,
+            s,
         );
-        if self.snap.city.is_some() {
-            self.draw_button_icon(
-                cv,
-                BoxF::new(
-                    c2.right() - s(150.0),
-                    c2.y + s(11.0),
-                    s(132.0),
-                    s(COMPACT_H),
-                ),
-                "立即刷新天气",
-                Some(Icon::Refresh),
-                HitId::Cmd(28),
-                BtnKind::AccentSoft,
-                true,
-                &s,
-            );
+        let card = BoxF::new(x, y + s(50.), w, s(204.));
+        let left = x + s(CARD_PAD);
+        let right = x + w - s(CARD_PAD);
+        cv.round_rect(
+            x,
+            card.y,
+            w,
+            card.h,
+            s(CARD_RADIUS),
+            Some(0xE2EEFF),
+            1.,
+            Some(0xD3E4FA),
+            1.,
+        );
+        let cx = x + w - s(298.);
+        let cy = card.y + s(69.);
+        let wet = self.snap.forecast.as_ref().is_some_and(|f| f.kind >= 3);
+        if !wet {
+            cv.circle(cx + s(38.), cy - s(11.), s(38.), 0xFFC468, 1.)
         }
-
-        if let Some(ref city) = self.snap.city {
-            cv.text_single(
-                &city.name,
-                c2.x + s(CARD_PAD),
-                c2.y + s(54.0),
-                c2.w - s(2.0 * CARD_PAD),
-                s(24.0),
-                self.fonts.mode,
-                TEXT_PRIMARY,
-                DT_LEFT,
-            );
-            cv.text_single(
-                &format!(
-                    "经纬度：{:.3}°, {:.3}°    时区：{}",
-                    city.latitude, city.longitude, city.timezone
-                ),
-                c2.x + s(CARD_PAD),
-                c2.y + s(84.0),
-                c2.w - s(2.0 * CARD_PAD),
-                s(20.0),
-                self.fonts.body,
-                TEXT_SECONDARY,
-                DT_LEFT,
-            );
-        } else {
-            cv.text_single(
-                "未选择城市",
-                c2.x + s(CARD_PAD),
-                c2.y + s(54.0),
-                c2.w - s(2.0 * CARD_PAD),
-                s(24.0),
-                self.fonts.mode,
-                TEXT_PRIMARY,
-                DT_LEFT,
-            );
-            cv.text_single(
-                "可离线使用。应用不会自动定位或通过 IP 推断位置。",
-                c2.x + s(CARD_PAD),
-                c2.y + s(84.0),
-                c2.w - s(2.0 * CARD_PAD),
-                s(20.0),
-                self.fonts.small,
-                TEXT_SECONDARY,
-                DT_LEFT,
-            );
+        if self.snap.forecast.as_ref().is_none_or(|f| f.kind != 0) {
+            for (dx, dy, rad) in [(-44., 15., 26.), (-7., 0., 41.), (33., 16., 25.)] {
+                cv.circle(cx + s(dx), cy + s(dy), s(rad), 0xFFFFFF, 0.98);
+            }
+            cv.fill_rect(cx - s(44.), cy + s(9.), s(77.), s(32.), 0xffffff, 1.);
+            if wet {
+                for j in 0..3 {
+                    let xx = cx + s(-28. + j as f32 * 24.);
+                    cv.line(
+                        xx,
+                        cy + s(49.),
+                        xx - s(5.),
+                        cy + s(60.),
+                        s(3.),
+                        0x7BA0ED,
+                        1.,
+                    )
+                }
+            }
         }
+        let city = self.snap.city.as_ref();
+        let place = city.map_or("尚未选择城市", |c| c.name.as_str());
         cv.text_single(
-            "真实天气每 30 分钟更新一次。积雪和水珠根据近 72 小时的降雪记录估算。",
-            c2.x + s(CARD_PAD),
-            c2.y + s(116.0),
-            c2.w - s(2.0 * CARD_PAD),
-            s(20.0),
-            self.fonts.small,
-            TEXT_MUTED,
+            place,
+            left + s(6.),
+            card.y + s(13.),
+            s(550.),
+            s(34.),
+            self.fonts.mode,
+            TEXT_PRIMARY,
             DT_LEFT,
         );
-        y += c2_h + s(CARD_GAP);
-
-        // Card 3: Privacy & attribution
-        let c3_h = s(96.0);
-        let c3 = self.paint_card(cv, x, y, w, c3_h, &s);
-        self.paint_card_title(cv, c3, "隐私与数据来源");
+        let desc = if let Some(f) = &self.snap.forecast {
+            let age = chrono::Utc::now().timestamp().saturating_sub(f.at).max(0) / 60;
+            format!(
+                "{:.0}°  {}     ·    {} 分钟前更新",
+                f.temp,
+                NAMES[f.kind.min(13) as usize],
+                age
+            )
+        } else if city.is_some() {
+            "暂无有效预报".into()
+        } else {
+            "离线模拟".into()
+        };
         cv.text_single(
-            "仅在你主动搜索城市或启用真实天气时向 Open-Meteo 发送请求。切换「离线模拟」会立即清除已选城市与天气缓存。",
-            c3.x + s(CARD_PAD),
-            c3.y + s(44.0),
-            c3.w - s(2.0 * CARD_PAD),
-            s(20.0),
+            &desc,
+            left + s(6.),
+            card.y + s(51.),
+            s(580.),
+            s(34.),
+            self.fonts.section,
+            TEXT_PRIMARY,
+            DT_LEFT,
+        );
+        let note = if !self.snap.net_status.is_empty() {
+            self.snap.net_status.clone()
+        } else if let Some(c) = city {
+            format!(
+                "{:.3}°，{:.3}°    ·    {}",
+                c.latitude, c.longitude, c.timezone
+            )
+        } else {
+            "搜索城市以获取当地天气和日出日落时间".into()
+        };
+        cv.text_single(
+            &note,
+            left + s(6.),
+            card.y + s(91.),
+            s(580.),
+            s(26.),
             self.fonts.small,
             TEXT_SECONDARY,
             DT_LEFT,
         );
+        let busy = self.net.pending.is_some();
+        let has_city = city.is_some();
+        if has_city {
+            self.draw_button_icon(
+                cv,
+                BoxF::new(right - s(133.), card.y + s(19.), s(133.), s(36.)),
+                "刷新预报",
+                Some(Icon::Refresh),
+                HitId::Cmd(28),
+                BtnKind::Secondary,
+                !busy,
+                s,
+            )
+        }
+        let input = y + s(SEARCH_Y);
+        let focused = unsafe { GetFocus() == GetDlgItem(self.h, 83) };
+        cv.round_rect(
+            left,
+            input,
+            w - s(181.),
+            s(CONTROL_H),
+            s(10.),
+            Some(BG_CARD),
+            1.,
+            Some(if focused { ACCENT } else { BORDER }),
+            1.,
+        );
+        cv.draw_icon(
+            Icon::Search,
+            left + s(14.),
+            input + s(19.),
+            s(13.),
+            TEXT_MUTED,
+        );
+        self.draw_button(
+            cv,
+            BoxF::new(right - s(132.), input, s(132.), s(38.)),
+            "搜索城市",
+            HitId::Cmd(20),
+            BtnKind::Primary,
+            !busy,
+            s,
+        );
+        let section = card.bottom() + s(23.);
+        self.paint_section_title(cv, "壁纸天气", x, section, w);
+        let scope = format!(
+            "{}{}",
+            if self.snap.has_candidate {
+                "仅预览 · "
+            } else {
+                ""
+            },
+            self.scope()
+        );
+        self.link(
+            cv,
+            BoxF::new(right - s(234.), section, s(234.), s(28.)),
+            &scope,
+            HitId::Open(4),
+            DT_RIGHT,
+        );
+        let r = self.paint_card(
+            cv,
+            x,
+            section + s(42.),
+            w,
+            s(if has_city { 158. } else { 80. }),
+            s,
+        );
+        let follow = self.snap.scene.kind == 0 && self.snap.scene.mode == 0;
+        let current = format!("当前画面   ·   {}", self.weather_title());
+        let source = format!(
+            "{}    ·    {}",
+            self.snap.weather_tag,
+            scene_title(&self.snap.scene)
+        );
+        self.paint_row(
+            cv,
+            BoxF::new(x, r.y, w, s(79.)),
+            Icon::Weather,
+            &current,
+            &source,
+            None,
+        );
+        self.link(
+            cv,
+            BoxF::new(right - s(142.), r.y + s(20.), s(142.), s(39.)),
+            "调整环境",
+            HitId::Open(2),
+            DT_RIGHT,
+        );
+        if has_city {
+            cv.fill_rect(left, r.y + s(79.), right - left, 1., BORDER, 1.);
+            let hint = if matches!(self.snap.scene.mode, 1 | 3) {
+                "开启后退出流转或随机模式，使用所选城市天气"
+            } else if follow {
+                "关闭后固定当前天气，保留季节和时刻"
+            } else {
+                "保留指定的季节和时刻，刷新预报不会自动开启跟随"
+            };
+            self.paint_row(
+                cv,
+                BoxF::new(x, r.y + s(79.), w, s(79.)),
+                Icon::Refresh,
+                "跟随城市天气",
+                hint,
+                Some((38, follow)),
+            );
+            self.link(
+                cv,
+                BoxF::new(x + w - s(200.), r.bottom() + s(22.), s(200.), s(38.)),
+                "清除城市并离线",
+                HitId::Cmd(21),
+                DT_RIGHT,
+            );
+        }
         cv.text_single(
-            "气象数据来源：© Open-Meteo.com",
-            c3.x + s(CARD_PAD),
-            c3.y + s(66.0),
-            c3.w - s(2.0 * CARD_PAD),
-            s(18.0),
+            "城市搜索与真实天气由 Open-Meteo 提供。使用真实天气时每 30 分钟更新一次。",
+            x,
+            r.bottom() + s(20.),
+            s(750.),
+            s(22.),
             self.fonts.small,
             TEXT_MUTED,
             DT_LEFT,
         );
-        y += c3_h;
-        y
+        cv.text_single(
+            "积雪和水珠根据近 72 小时降水估算。清除城市时同时删除本地预报缓存。",
+            x,
+            r.bottom() + s(44.),
+            s(750.),
+            s(22.),
+            self.fonts.small,
+            TEXT_MUTED,
+            DT_LEFT,
+        );
+        r.bottom() + s(68.)
     }
-
     fn paint_page_display(
         &mut self,
         cv: &mut Canvas,
         x: f32,
-        mut y: f32,
+        y: f32,
         w: f32,
-        s: impl Fn(f32) -> f32,
+        s: impl Fn(f32) -> f32 + Copy,
     ) -> f32 {
-        // Card 1: Connected monitors
-        let count = self.snap.screens.len().max(1);
-        let row_h = s(56.0);
-        let c1_h = s(50.0) + count as f32 * row_h + s(12.0);
-        let c1 = self.paint_card(cv, x, y, w, c1_h, &s);
-        self.paint_card_title(cv, c1, "已连接显示器");
-        let mut my = c1.y + s(46.0);
-        for (i, sc) in self.snap.screens.iter().enumerate() {
-            let active = i == self.snap.index;
-            let row = BoxF::new(
-                c1.x + s(CARD_PAD),
-                my,
-                c1.w - s(2.0 * CARD_PAD),
-                row_h - s(8.0),
-            );
-            let id = HitId::Cmd(100 + i);
-            self.paint_choice(cv, row, Some(id), active);
-            cv.draw_icon(
-                Icon::Monitor,
-                row.x + s(24.0),
-                row.y + row.h * 0.5,
-                s(18.0),
-                if active { ACCENT } else { TEXT_SECONDARY },
-            );
+        let n = self.snap.screens.len();
+        self.paint_section_title(cv, "已连接的显示器", x, y + s(6.), w);
+        if n > 1 {
             cv.text_single(
-                &format!("显示器 {}  ·  {}", i + 1, sc.id.trim_start_matches(r"\\.\")),
-                row.x + s(44.0),
-                row.y + s(6.0),
-                s(310.0),
-                s(19.0),
-                self.fonts.body_semi,
+                "选择屏幕以调整壁纸和环境",
+                x,
+                y + s(6.),
+                w,
+                s(28.),
+                self.fonts.small,
+                TEXT_MUTED,
+                DT_RIGHT,
+            );
+        }
+        let width = if n > 1 { (w - s(16.)) * 0.5 } else { w };
+        for (j, screen) in self.snap.screens.clone().iter().enumerate() {
+            let left = x + (j % 2) as f32 * (width + s(16.));
+            let top = y + s(50. + (j / 2) as f32 * 152.);
+            let id = if j == self.index {
+                HitId::Open(0)
+            } else {
+                HitId::Cmd(100 + j)
+            };
+            let active = j == self.index && n > 1;
+            let card = BoxF::new(left, top, width, s(136.));
+            cv.round_rect(
+                left,
+                top,
+                width,
+                card.h,
+                s(16.),
+                Some(if self.hover == Some(id) {
+                    BG_HOVER
+                } else {
+                    BG_CARD
+                }),
+                1.,
+                Some(if active { ACCENT } else { BORDER }),
+                1.,
+            );
+            let cx = left + s(if n > 1 { 95. } else { 126. });
+            let cy = top + s(61.);
+            let aspect = screen.w.max(1) as f32 / screen.h.max(1) as f32;
+            let mw = (s(88.) * aspect).min(s(if n > 1 { 145. } else { 196. }));
+            let mh = mw / aspect;
+            cv.fill_rect(cx - s(6.), cy + mh * 0.5, s(12.), s(10.), TEXT_MUTED, 1.);
+            cv.round_rect(
+                cx - s(28.),
+                cy + mh * 0.5 + s(9.),
+                s(56.),
+                s(4.),
+                s(2.),
+                Some(TEXT_MUTED),
+                1.,
+                None,
+                0.,
+            );
+            cv.round_rect(
+                cx - mw * 0.5,
+                cy - mh * 0.5,
+                mw,
+                mh,
+                s(7.),
+                Some(TEXT_PRIMARY),
+                1.,
+                None,
+                0.,
+            );
+            if let Some(img) = screen.image.get(screen.layer) {
+                cv.poster(
+                    img,
+                    cx - mw * 0.5 + s(4.),
+                    cy - mh * 0.5 + s(4.),
+                    mw - s(8.),
+                    mh - s(8.),
+                    s(4.),
+                )
+            }
+            let tx = left + s(if n > 1 { 185. } else { 252. });
+            cv.text_single(
+                &format!("显示器 {}", j + 1),
+                tx,
+                top + s(24.),
+                s(104.),
+                s(26.),
+                self.fonts.section,
                 TEXT_PRIMARY,
                 DT_LEFT,
             );
+            if active {
+                self.paint_badge(
+                    cv,
+                    tx + s(98.),
+                    top + s(25.),
+                    "当前屏幕",
+                    ACCENT,
+                    BG_ACCENT_SOFT,
+                    None,
+                    s,
+                );
+            }
             cv.text_single(
-                &format!("分辨率 {} × {}", sc.w, sc.h),
-                row.x + s(44.0),
-                row.y + s(25.0),
-                s(250.0),
-                s(16.0),
+                &format!("{} × {}   ·   {}", screen.w, screen.h, screen.name),
+                tx,
+                top + s(52.),
+                card.right() - tx - s(18.),
+                s(24.),
                 self.fonts.small,
                 TEXT_MUTED,
                 DT_LEFT,
             );
-            let (fg, bg, dot) = reason_colors(&sc.reason);
-            let bw = self.badge_width(&sc.reason, true, &s);
-            self.paint_badge(
+            let (fg, bg, dot) = reason_colors(&screen.reason);
+            self.paint_badge(cv, tx, top + s(86.), &screen.reason, fg, bg, Some(dot), s);
+            self.hit(card, id);
+        }
+        let y = y + s(50. + 152. * n.div_ceil(2) as f32);
+        let multi = self.paint_card(cv, x, y, w, s(80.), s);
+        let info = if n < 2 {
+            "连接第二块屏幕后可选择复制或独立配置"
+        } else if self.snap.independent {
+            "每块屏幕可分别设置壁纸、季节、天气和时刻"
+        } else {
+            "所有屏幕共用壁纸和环境，被遮挡时分别暂停"
+        };
+        self.paint_row(cv, multi, Icon::Scene, "多屏配置", info, None);
+        if n > 1 {
+            self.draw_segmented(
                 cv,
-                row.right() - bw - s(10.0),
-                row.y + (row.h - s(22.0)) * 0.5,
-                &sc.reason,
-                fg,
-                bg,
-                Some(dot),
-                &s,
+                BoxF::new(x + w - s(295.), y + s(21.), s(275.), s(38.)),
+                &[
+                    (HitId::Cmd(39), "复制模式", !self.snap.independent),
+                    (HitId::Cmd(40), "独立配置", self.snap.independent),
+                ],
+                s,
             );
-            if active {
-                cv.draw_icon(
-                    Icon::Check,
-                    row.right() - bw - s(26.0),
-                    row.y + row.h * 0.5,
-                    s(14.0),
-                    ACCENT,
-                );
-            }
-            self.hits.push(HitItem {
-                rect: row,
-                id,
-                enabled: true,
-                cursor_hand: true,
-            });
-            my += row_h;
-        }
-        y += c1_h + s(CARD_GAP);
-
-        // Card 2: Multi-monitor config mode
-        let c2_h = s(82.0);
-        let c2 = self.paint_card(cv, x, y, w, c2_h, &s);
-        self.paint_card_title(cv, c2, "多屏配置模式");
-        cv.text_single(
-            if self.snap.independent {
-                "每台显示器可独立设置场景包、天气、时间和模拟进度。"
-            } else {
-                "各屏同步场景与时间，遮挡时分别暂停。"
-            },
-            c2.x + s(CARD_PAD),
-            c2.y + s(40.0),
-            s(410.0),
-            s(20.0),
-            self.fonts.small,
-            TEXT_SECONDARY,
-            DT_LEFT,
-        );
-        let seg_items = [
-            (HitId::Cmd(11), "复制模式", !self.snap.independent),
-            (HitId::Cmd(11), "独立配置", self.snap.independent),
-        ];
-        self.draw_segmented(
-            cv,
-            BoxF::new(
-                c2.right() - s(298.0),
-                c2.y + (c2.h - s(CONTROL_H)) * 0.5,
-                s(280.0),
-                s(CONTROL_H),
-            ),
-            &seg_items,
-            &s,
-        );
-        y += c2_h + s(CARD_GAP);
-
-        // Card 3: Playback policy (2 radio cards)
-        let c3_h = s(134.0);
-        let c3 = self.paint_card(cv, x, y, w, c3_h, &s);
-        self.paint_card_title(cv, c3, "遮挡与播放策略");
-        let pw = (c3.w - s(2.0 * CARD_PAD) - s(12.0)) * 0.5;
-        let policies = [
-            (
-                !self.snap.always,
-                "仅桌面前台播放（推荐）",
-                "前台应用窗口遮挡该屏时定格，点击桌面恢复播放。",
-            ),
-            (
-                self.snap.always,
-                "始终播放",
-                "窗口遮挡时继续播放。手动暂停、锁屏、息屏和休眠时仍会暂停。",
-            ),
-        ];
-        for (i, (selected, title, desc)) in policies.iter().enumerate() {
-            let pr = BoxF::new(
-                c3.x + s(CARD_PAD) + i as f32 * (pw + s(12.0)),
-                c3.y + s(46.0),
-                pw,
-                s(72.0),
-            );
-            let id = HitId::Cmd(4);
-            self.paint_choice(cv, pr, (!*selected).then_some(id), *selected);
-            // Radio dot
-            let cx = pr.x + s(18.0);
-            let cy = pr.y + s(22.0);
-            cv.ring(
-                cx,
-                cy,
-                s(6.5),
-                s(1.5),
-                if *selected { ACCENT } else { BORDER_STRONG },
-                1.0,
-            );
-            if *selected {
-                cv.circle(cx, cy, s(3.4), ACCENT, 1.0);
-            }
+        } else {
             cv.text_single(
-                title,
-                pr.x + s(32.0),
-                pr.y + s(12.0),
-                pr.w - s(44.0),
-                s(20.0),
-                self.fonts.body_semi,
-                if *selected { ACCENT } else { TEXT_PRIMARY },
-                DT_LEFT,
-            );
-            cv.text(
-                desc,
-                BoxF::new(pr.x + s(32.0), pr.y + s(35.0), pr.w - s(44.0), s(32.0)),
+                "当前仅一块屏幕",
+                x,
+                y,
+                w - s(20.),
+                s(80.),
                 self.fonts.small,
-                TEXT_SECONDARY,
-                DT_LEFT | DT_WORDBREAK,
-            );
-            self.hits.push(HitItem {
-                rect: pr,
-                id,
-                enabled: !*selected,
-                cursor_hand: !*selected,
-            });
+                TEXT_MUTED,
+                DT_RIGHT,
+            )
         }
-        y += c3_h + s(CARD_GAP);
-
-        // Card 4: Manual Pause toggle row
-        let c4_h = s(76.0);
-        let c4 = self.paint_card(cv, x, y, w, c4_h, &s);
-        self.paint_card_title(cv, c4, "手动暂停播放");
+        let y = multi.bottom() + s(25.);
+        self.paint_section_title(cv, "播放策略", x, y, w);
         cv.text_single(
-            "所有屏幕保留当前画面。继续播放后，仍被遮挡的屏幕将按上方策略处理。",
-            c4.x + s(CARD_PAD),
-            c4.y + s(40.0),
-            c4.w - s(100.0),
-            s(20.0),
+            "对所有显示器生效",
+            x,
+            y,
+            w,
+            s(28.),
             self.fonts.small,
             TEXT_MUTED,
-            DT_LEFT,
+            DT_RIGHT,
         );
-        let tr = BoxF::new(
-            c4.right() - s(CARD_PAD + 44.0),
-            c4.y + (c4.h - s(24.0)) * 0.5,
-            s(44.0),
-            s(24.0),
+        let width = (w - s(16.)) * 0.5;
+        for (j, (title, sub)) in [
+            (
+                "遮挡时暂停    推荐",
+                "仅暂停被前台窗口遮挡的屏幕，返回桌面后恢复播放。",
+            ),
+            ("遮挡时继续", "窗口覆盖桌面时继续播放，适合透明窗口。"),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r = BoxF::new(x + j as f32 * (width + s(16.)), y + s(42.), width, s(90.));
+            let active = self.snap.always == (j == 1);
+            let id = HitId::Cmd(41 + j);
+            let fg = if active { ACCENT } else { TEXT_PRIMARY };
+            cv.round_rect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                s(16.),
+                Some(if active {
+                    0xEEF2FF
+                } else if self.hover == Some(id) {
+                    BG_HOVER
+                } else {
+                    BG_CARD
+                }),
+                1.,
+                Some(if active { BORDER_ACCENT } else { BORDER }),
+                1.,
+            );
+            cv.ring(
+                r.x + s(26.),
+                r.y + s(30.),
+                s(8.),
+                s(if active { 4.5 } else { 1.5 }),
+                if active { ACCENT } else { BORDER_STRONG },
+                1.,
+            );
+            cv.text_single(
+                title,
+                r.x + s(46.),
+                r.y + s(17.),
+                r.w - s(60.),
+                s(25.),
+                self.fonts.body_semi,
+                fg,
+                DT_LEFT,
+            );
+            cv.text_single(
+                sub,
+                r.x + s(46.),
+                r.y + s(47.),
+                r.w - s(60.),
+                s(23.),
+                self.fonts.small,
+                TEXT_SECONDARY,
+                DT_LEFT,
+            );
+            self.hit(r, id)
+        }
+        let pause = self.paint_card(cv, x, y + s(148.), w, s(80.), s);
+        self.paint_row(
+            cv,
+            pause,
+            Icon::Pause,
+            "暂停全部屏幕",
+            "保留当前画面。锁屏、息屏或休眠时也会自动暂停。",
+            Some((3, self.snap.paused)),
         );
-        let tid = HitId::Cmd(3);
-        cv.draw_toggle(tr, self.snap.paused, self.hover == Some(tid));
-        self.hits.push(HitItem {
-            rect: tr,
-            id: tid,
-            enabled: true,
-            cursor_hand: true,
-        });
-        y += c4_h;
-        y
+        pause.bottom()
     }
-
     fn paint_page_perf(
         &mut self,
         cv: &mut Canvas,
         x: f32,
-        mut y: f32,
+        y: f32,
         w: f32,
-        s: impl Fn(f32) -> f32,
+        s: impl Fn(f32) -> f32 + Copy,
     ) -> f32 {
-        self.paint_section_title(cv, "渲染与功耗", x, y, w);
-        let rh = s(77.0);
-        let render = self.paint_card(cv, x, y + s(SECTION_OFFSET), w, 3.0 * rh + s(2.0), &s);
-        y = render.bottom() + s(CARD_GAP);
-        self.paint_section_title(cv, "常规", x, y, w);
-        let general = self.paint_card(cv, x, y + s(SECTION_OFFSET), w, 5.0 * rh + s(2.0), &s);
-        let right = x + w - s(CARD_PAD);
-        let update_status = self.updater.status.clone();
-        let rows = [
-            (Icon::Gauge, "帧率上限", "桌面播放时的最高帧率（FPS）"),
-            (Icon::Expand, "渲染比例", "降低比例可减轻显卡负载"),
-            (
-                Icon::Battery,
-                "电池供电时限制至 30 FPS",
-                "接通电源后恢复原帧率上限",
-            ),
-            (
-                Icon::Scene,
-                "联动 Windows 主题色",
-                "跟随主屏场景取色，关闭或退出时恢复原色",
-            ),
-            (Icon::Power, "开机自动启动", "登录 Windows 后在托盘运行"),
-            (
-                Icon::Info,
-                "Atmosphere Desktop",
-                concat!("版本 ", env!("CARGO_PKG_VERSION")),
-            ),
-            (Icon::Info, "软件更新", update_status.as_str()),
-            (
-                Icon::Info,
-                "自动检查新版本",
-                "启动后及每天检查一次，仅检查正式版",
-            ),
-        ];
-        for (i, &(icon, title, desc)) in rows.iter().enumerate() {
-            let ry = if i < 3 {
-                render.y + i as f32 * rh
+        self.paint_section_title(cv, "渲染与功耗", x, y + s(6.), w);
+        let power = if self.snap.battery {
+            "电池供电"
+        } else {
+            "全局设置"
+        };
+        cv.text_single(
+            power,
+            x,
+            y + s(6.),
+            w,
+            s(28.),
+            self.fonts.small,
+            TEXT_MUTED,
+            DT_RIGHT,
+        );
+        let y = y + s(50.);
+        let rh = s(76.);
+        let card = self.paint_card(cv, x, y, w, rh * 3., s);
+        let right = x + w - s(20.);
+        let fps = self.snap.fps;
+        let cap = if self.snap.battery && !self.snap.battery_full {
+            fps.min(30)
+        } else {
+            fps
+        };
+        let status = format!(
+            "当前上限 {cap} FPS{}",
+            if cap < fps {
+                " · 电池限制生效"
             } else {
-                general.y + (i - 3) as f32 * rh
-            };
-            if i != 0 && i != 3 {
-                cv.fill_rect(x + s(CARD_PAD), ry, w - s(2.0 * CARD_PAD), 1.0, BORDER, 1.0);
+                ""
             }
-            cv.round_rect(
-                x + s(CARD_PAD),
-                ry + (rh - s(42.0)) * 0.5,
-                s(42.0),
-                s(42.0),
-                s(12.0),
-                Some(BG_SUBTLE),
-                1.0,
-                None,
-                0.0,
-            );
-            cv.draw_icon(icon, x + s(CARD_PAD + 21.0), ry + rh * 0.5, s(22.0), ACCENT);
-            cv.text_single(
-                title,
-                x + s(CARD_PAD + 58.0),
-                ry + s(14.0),
-                w - s(410.0),
-                s(24.0),
-                self.fonts.heading,
-                TEXT_PRIMARY,
-                DT_LEFT,
-            );
-            cv.text_single(
-                desc,
-                x + s(CARD_PAD + 58.0),
-                ry + s(43.0),
-                w - s(410.0),
-                s(20.0),
-                self.fonts.small,
-                TEXT_MUTED,
-                DT_LEFT,
-            );
+        );
+        self.paint_row(
+            cv,
+            BoxF::new(x, y, w, rh),
+            Icon::Gauge,
+            "帧率上限",
+            &status,
+            None,
+        );
+        self.paint_row(
+            cv,
+            BoxF::new(x, y + rh, w, rh),
+            Icon::Expand,
+            "渲染比例",
+            "降低比例可减轻显卡负载",
+            None,
+        );
+        self.paint_row(
+            cv,
+            BoxF::new(x, y + 2. * rh, w, rh),
+            Icon::Battery,
+            "电池供电时限制至 30 FPS",
+            "接通电源后恢复所选上限",
+            Some((348, !self.snap.battery_full)),
+        );
+        for j in 1..=2 {
+            cv.fill_rect(x + s(20.), y + j as f32 * rh, w - s(40.), 1., BORDER, 1.)
         }
-        let fps = [
-            (HitId::Cmd(340), "15", self.snap.fps == 15),
-            (HitId::Cmd(341), "30", self.snap.fps == 30),
-            (HitId::Cmd(342), "60", self.snap.fps == 60),
-            (HitId::Cmd(343), "90", self.snap.fps == 90),
-            (HitId::Cmd(344), "120", self.snap.fps == 120),
-        ];
-        let scale = [
-            (HitId::Cmd(345), "50%", self.snap.scale == 50),
-            (HitId::Cmd(346), "75%", self.snap.scale == 75),
-            (HitId::Cmd(347), "100%", self.snap.scale == 100),
-        ];
-        let inset = (rh - s(CONTROL_H)) * 0.5;
+        let rates = std::array::from_fn::<_, 5, _>(|j| {
+            (
+                HitId::Cmd(340 + j),
+                ["15", "30", "60", "90", "120"][j],
+                fps == [15, 30, 60, 90, 120][j],
+            )
+        });
+        let scales = std::array::from_fn::<_, 3, _>(|j| {
+            (
+                HitId::Cmd(345 + j),
+                ["50%", "75%", "100%"][j],
+                self.snap.scale == [50, 75, 100][j],
+            )
+        });
         self.draw_segmented(
             cv,
-            BoxF::new(right - s(269.0), render.y + inset, s(269.0), s(CONTROL_H)),
-            &fps,
-            &s,
+            BoxF::new(right - s(269.), y + s(19.), s(269.), s(38.)),
+            &rates,
+            s,
         );
         self.draw_segmented(
             cv,
-            BoxF::new(
-                right - s(202.0),
-                render.y + rh + inset,
-                s(202.0),
-                s(CONTROL_H),
-            ),
-            &scale,
-            &s,
+            BoxF::new(right - s(200.), y + rh + s(19.), s(200.), s(38.)),
+            &scales,
+            s,
         );
-        for (ry, on, id) in [
-            (
-                render.y + 2.0 * rh,
-                !self.snap.battery_full,
-                HitId::Cmd(348),
-            ),
-            (general.y, self.snap.sync_accent, HitId::Cmd(350)),
-            (general.y + rh, self.snap.autorun, HitId::Cmd(349)),
-            (
-                general.y + 4.0 * rh,
-                !self.snap.disable_update_check,
-                HitId::Cmd(35),
-            ),
-        ] {
-            let rect = BoxF::new(right - s(44.0), ry + (rh - s(24.0)) * 0.5, s(44.0), s(24.0));
-            cv.draw_toggle(rect, on, self.hover == Some(id));
-            self.hits.push(HitItem {
-                rect,
-                id,
-                enabled: true,
-                cursor_hand: true,
-            });
-        }
+        let y = card.bottom() + s(26.);
+        let ww = (w - s(18.)) * 0.5;
+        let xx = x + ww + s(18.);
+        self.paint_section_title(cv, "系统偏好", x, y, ww);
+        self.paint_section_title(cv, "关于与更新", xx, y, ww);
         self.link(
             cv,
-            BoxF::new(
-                right - s(116.0),
-                general.y + 2.0 * rh + inset,
-                s(116.0),
-                s(CONTROL_H),
-            ),
+            BoxF::new(right - s(130.), y, s(130.), s(28.)),
             "许可与署名",
             HitId::Cmd(29),
             DT_RIGHT,
         );
+        let top = y + s(42.);
+        let row = s(94.);
+        for l in [x, xx] {
+            self.paint_card(cv, l, top, ww, row * 2., s);
+            cv.fill_rect(l + s(20.), top + row, ww - s(40.), 1., BORDER, 1.);
+        }
+        self.paint_row(
+            cv,
+            BoxF::new(x, top, ww, row),
+            Icon::Scene,
+            "联动 Windows 主题色",
+            "跟随主屏取色，关闭或退出时恢复原色",
+            Some((350, self.snap.sync_accent)),
+        );
+        self.paint_row(
+            cv,
+            BoxF::new(x, top + row, ww, row),
+            Icon::Power,
+            "开机自动启动",
+            "登录 Windows 后在托盘运行",
+            Some((349, self.snap.autorun)),
+        );
+        let title = format!("Atmosphere Desktop   {}", env!("CARGO_PKG_VERSION"));
+        self.paint_row(
+            cv,
+            BoxF::new(xx, top, ww - s(60.), row),
+            Icon::Info,
+            &title,
+            &self.updater.status.clone(),
+            None,
+        );
         let label = self.updater.button().to_string();
-        let enabled = !self.updater.busy();
-        let available = self.updater.has_update();
         self.draw_button(
             cv,
-            BoxF::new(
-                right - s(162.0),
-                general.y + 3.0 * rh + inset,
-                s(162.0),
-                s(CONTROL_H),
-            ),
+            BoxF::new(right - s(106.), top + s(28.), s(106.), s(38.)),
             &label,
             HitId::Cmd(33),
-            if available {
+            if self.updater.has_update() {
                 BtnKind::Primary
             } else {
                 BtnKind::Secondary
             },
-            enabled,
-            &s,
+            !self.updater.busy(),
+            s,
+        );
+        self.paint_row(
+            cv,
+            BoxF::new(xx, top + row, ww, row),
+            Icon::Refresh,
+            "自动检查更新",
+            "启动后及每天检查一次正式版",
+            Some((35, !self.snap.disable_update_check)),
         );
         if !self.updater.detail.is_empty() {
             self.link(
                 cv,
-                BoxF::new(
-                    right - s(262.0),
-                    general.y + 3.0 * rh + inset,
-                    s(90.0),
-                    s(CONTROL_H),
-                ),
-                "详情",
+                BoxF::new(right - s(170.), top + 2. * row + s(8.), s(170.), s(36.)),
+                "查看更新详情",
                 HitId::Cmd(34),
                 DT_RIGHT,
-            );
+            )
         }
-        general.bottom()
+        top + row * 2. + s(44.)
     }
 
     unsafe fn change_scene(
@@ -3193,6 +3877,20 @@ impl Panel {
             11 => {
                 let sc = cfg.scene(id);
                 if cfg.independent {
+                    if MessageBoxW(
+                        self.h,
+                        w(&format!(
+                            "所有屏幕将使用显示器 {} 的壁纸和环境。切换到复制模式？",
+                            self.index + 1
+                        ))
+                        .as_ptr(),
+                        w("复制壁纸与环境").as_ptr(),
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                    ) != IDYES
+                    {
+                        return Ok(());
+                    }
+
                     next.common = sc.clone();
                 } else {
                     for s in list.iter() {
@@ -3204,16 +3902,21 @@ impl Panel {
                 next.independent = !cfg.independent;
             }
             23 => {
-                let data = self.candidate.as_deref().ok_or("请先预览")?;
-                let m = pack::parse(data)?.0;
-                validate_import(&m)?;
-                let key = pack::builtin(&m.id).map_or_else(|| m.id.clone(), |b| b.id.to_owned());
-                next.edit(id).package = pack::selection_id(&key).to_owned();
-                install = Some((key, data));
+                let draft = self.candidate.as_ref().ok_or("请先预览")?;
+                if draft.screen != *id {
+                    return Err("目标显示器已更改，请重新预览".into());
+                }
+                *next.edit(id) = draft.scene.clone();
+                if let Some(data) = draft.import.as_deref() {
+                    let m = pack::parse(data)?.0;
+                    validate_import(&m)?;
+                    let key =
+                        pack::builtin(&m.id).map_or_else(|| m.id.clone(), |b| b.id.to_owned());
+                    install = Some((key, data));
+                }
             }
-            24 => next.edit(id).package.clear(),
-            30 | 31 => {
-                let items = if a == 30 { available()? } else { removable()? };
+            31 => {
+                let items = removable()?;
                 if items.is_empty() {
                     MessageBoxW(
                         self.h,
@@ -3229,41 +3932,31 @@ impl Panel {
                     return Ok(());
                 }
                 let (key, label) = &items[choice - 1];
-                if a == 30 {
-                    next.edit(id).package = key.clone();
+                let builtin = pack::builtin(key);
+                let question = if let Some(b) = builtin {
+                    format!(
+                        "移除「{}」的本地更新？\n使用它的显示器和收藏仍使用同名内置场景 v{}，不会移除内置资源。",
+                        b.name, b.version
+                    )
                 } else {
-                    let builtin = pack::builtin(key);
-                    let question = if let Some(b) = builtin {
-                        format!(
-                            "移除「{}」的本地更新？\n使用它的显示器和收藏仍使用同名内置场景 v{}，不会移除内置资源。",
-                            b.name, b.version
-                        )
-                    } else {
-                        format!(
-                            "移除本地场景包「{}」？\n使用它的显示器和收藏将改用内置山林，保留模拟参数。只删除本机安装目录中的副本。",
-                            label.replace("&&", "&")
-                        )
-                    };
-                    if MessageBoxW(
-                        self.h,
-                        w(&question).as_ptr(),
-                        w("移除场景包").as_ptr(),
-                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
-                    ) != IDYES
-                    {
-                        return Ok(());
-                    }
-                    if builtin.is_none() {
-                        next.forget_package(key);
-                    }
-                    remove = Some(key.clone());
-                }
-            }
-            402.. => {
-                let Some(sc) = cfg.favorites.get(a - 402) else {
-                    return Ok(());
+                    format!(
+                        "移除本地场景包「{}」？\n使用它的显示器和收藏将改用内置山谷林海，保留模拟参数。只删除本机安装目录中的副本。",
+                        label.replace("&&", "&")
+                    )
                 };
-                *next.edit(id) = sc.clone();
+                if MessageBoxW(
+                    self.h,
+                    w(&question).as_ptr(),
+                    w("移除场景包").as_ptr(),
+                    MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+                ) != IDYES
+                {
+                    return Ok(());
+                }
+                if builtin.is_none() {
+                    next.forget_package(key);
+                }
+                remove = Some(key.clone());
             }
             _ => unreachable!(),
         }
@@ -3289,6 +3982,7 @@ impl Panel {
             prepared.push((i, scene));
         }
         next.store()?;
+        let imported = install.is_some();
         let result = if let Some((key, data)) = install {
             save(&format!("scene-{key}.atmos"), data)
         } else if let Some(key) = remove {
@@ -3306,6 +4000,31 @@ impl Panel {
         }
         *cfg = next;
         self.candidate = None;
+
+        self.expanded = false;
+        set_text(
+            self.h,
+            85,
+            &cfg.scene(&list[self.index].mon.id)
+                .date
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+        );
+        if matches!(a, 23 | 31) {
+            self.set_page(if a == 31 { 1 } else { 0 });
+            self.notify(if a == 23 {
+                "壁纸与环境已应用"
+            } else {
+                "已移除本地场景包"
+            });
+            if a == 31 || imported {
+                self.library.clear();
+                if let Err(e) = self.reload_library() {
+                    eprintln!("刷新壁纸库：{e}")
+                }
+            }
+        }
+
         self.refresh(&list[self.index]);
         Ok(())
     }
@@ -3357,8 +4076,12 @@ impl Panel {
             );
         }
         let id = list[self.index].mon.id.clone();
-        let sc = cfg.scene(&id).clone();
-        let timing = (sc.day, sc.mode);
+
+        let sc = self
+            .candidate
+            .as_ref()
+            .map_or_else(|| cfg.scene(&id).clone(), |d| d.scene.clone());
+
         a = match a {
             10 => {
                 let labels = list
@@ -3447,20 +4170,125 @@ impl Panel {
                     },
                 ],
             ),
+            36 => {
+                let n = chrono::Utc::now().timestamp_subsec_nanos() as usize;
+                210 + if sc.pick == 0 {
+                    n % 20
+                } else {
+                    (n % 19 + sc.pick as usize) % 20
+                }
+            }
+            39 | 40 => {
+                if cfg.independent == (a == 40) {
+                    0
+                } else {
+                    11
+                }
+            }
+            41 | 42 => {
+                if cfg.always == (a == 42) {
+                    0
+                } else {
+                    4
+                }
+            }
+            38 => {
+                if sc.kind == 0 && sc.mode == 0 {
+                    241 + cfg.forecast().map_or(4, |f| f.kind.min(13)) as usize
+                } else {
+                    240
+                }
+            }
             _ => a,
         };
-        if matches!(a, 11 | 23 | 24 | 30 | 31 | 402..) {
+        if a >= LIBRARY_BASE {
+            let Some(item) = self.library.get(a - LIBRARY_BASE) else {
+                return Ok(false);
+            };
+            if pack::same_scene(&item.id, &cfg.scene(&id).package) {
+                if self.candidate.is_none() {
+                    self.quick_page = (a - LIBRARY_BASE) / QUICK_COUNT;
+                    self.set_page(0);
+                    return Ok(false);
+                }
+                a = 32;
+            } else {
+                let mut scene = sc;
+                scene.package.clone_from(&item.id);
+                self.stage(&list[self.index], scene, None)?;
+                self.quick_page = (a - LIBRARY_BASE) / QUICK_COUNT;
+                self.set_page(0);
+                return Ok(false);
+            }
+        }
+        if a >= 402 {
+            if let Some(fav) = cfg.favorites.get(a - 402).cloned() {
+                if self.candidate.is_some() || !pack::same_scene(&fav.package, &sc.package) {
+                    self.stage(&list[self.index], fav.clone(), None)?;
+                    if !matches!(self.page, 0 | 2) {
+                        self.set_page(2)
+                    }
+                } else {
+                    *cfg.edit(&id) = fav.clone();
+                    set_text(h, 85, &fav.date.map(|d| d.to_string()).unwrap_or_default());
+                    self.sim = Simulation::default();
+                    self.notify("已应用收藏");
+                    return Ok(true);
+                }
+            }
+            return Ok(false);
+        }
+        if self.candidate.is_some() && matches!(a, 11 | 31 | 100..=199 | 400 | 401) {
+            self.notify("请先应用或取消当前壁纸预览");
+            self.set_page(0);
+            return Ok(false);
+        }
+        if matches!(a, 11 | 23 | 31) {
             self.change_scene(a, cfg, list)?;
             return Ok(false);
         }
-        if matches!(a, 240..=308) && sc.mode == 3 {
-            cfg.edit(&id).mode = 0;
+        if matches!(a,6|7|26|200..=203|210..=229|240..=254|260..=264|270..=294|300..=308|320..=324)
+        {
+            if (200..=203).contains(&a) && a == 200 + sc.mode as usize {
+                return Ok(false);
+            }
+            let mut next = sc.clone();
+            let date = if a == 26 { text(h, 85) } else { String::new() };
+            edit_environment(&mut next, a, &date)?;
+            let changed = next != sc;
+            if !changed && a != 7 {
+                return Ok(false);
+            }
+            if matches!(a, 7 | 203) {
+                self.sim = Simulation::default()
+            } else if (next.day, next.mode) != (sc.day, sc.mode) {
+                self.sim.elapsed = 0.
+            }
+            if matches!(a,6|7|200..=203|210..=229) {
+                set_text(h, 85, &next.date.map(|d| d.to_string()).unwrap_or_default());
+            }
+            if (210..=229).contains(&a) {
+                self.transition = Some(Instant::now());
+            }
+            if let Some(draft) = &mut self.candidate {
+                draft.scene = next;
+                return Ok(false);
+            }
+            *cfg.edit(&id) = next;
+            return Ok(true);
         }
+        if matches!(a, 3 | 35 | 348..=350) {
+            self.animate(HitId::Cmd(a))
+        }
+
         match a {
             0 => return Ok(false),
             1 => {
                 set_text(h, 85, &sc.date.map(|d| d.to_string()).unwrap_or_default());
                 if IsWindowVisible(h) == 0 {
+                    if let Err(e) = self.reload_library() {
+                        eprintln!("加载壁纸库：{e}")
+                    }
                     self.refresh(&list[self.index]);
                     self.status(cfg, list, *paused);
                     // Compose off-screen while DWM still has no visible frame to decorate.
@@ -3487,6 +4315,9 @@ impl Panel {
                 self.first_frame = None;
                 self.thumbs = Rc::default();
                 self.candidate = None;
+
+                self.expanded = false;
+                self.keyboard = None;
                 return Ok(false);
             }
             9 => {
@@ -3494,40 +4325,39 @@ impl Panel {
                 ShowWindow(h, SW_MINIMIZE);
                 return Ok(false);
             }
-            3 => *paused = !*paused,
+            3 => {
+                *paused = !*paused;
+                return Ok(false);
+            }
             4 => cfg.always = !cfg.always,
             5 => PostQuitMessage(0),
-            6 | 7 | 200..=203 => {
-                let mode = match a {
-                    6 => 0,
-                    7 => 3,
-                    _ => (a - 200) as u8,
-                };
-                let s = cfg.edit(&id);
-                if mode == 2 {
-                    s.mode = 2;
-                    s.hour.get_or_insert(12.);
-                } else {
-                    *s = Scene {
-                        mode,
-                        package: sc.package,
-                        ..Scene::default()
-                    }
-                }
-            }
             20 => {
+                if self.net.pending.is_some() {
+                    return Ok(false);
+                }
+
                 let q = text(h, 83);
                 if q.trim().is_empty() {
                     return Err("请输入城市名".into());
                 }
                 self.net.request(None, q);
+                self.net.status = "正在搜索城市…".into();
+
+                return Ok(false);
             }
             21 => {
+                if cfg.city.is_none() || MessageBoxW(h,w("将清除所有显示器共用的城市与天气缓存，跟随当地天气的壁纸将切换为离线模拟。继续？").as_ptr(),w("清除城市并离线").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return Ok(false)}
+
                 cfg.city = None;
                 cfg.cache = None;
                 self.net = Network::new();
             }
-            22 => self.import(&list[self.index])?,
+
+            22 => {
+                self.import(&list[self.index], sc)?;
+                return Ok(false);
+            }
+
             33 => {
                 if self.updater.busy() {
                     return Ok(false);
@@ -3553,27 +4383,33 @@ impl Panel {
             }
             32 => {
                 self.candidate = None;
+
+                set_text(
+                    h,
+                    85,
+                    &cfg.scene(&id)
+                        .date
+                        .map(|d| d.to_string())
+                        .unwrap_or_default(),
+                );
+                self.expanded = false;
+                self.set_page(0);
+                self.notify("已取消预览，桌面保持不变");
+
                 self.refresh(&list[self.index]);
                 return Ok(false);
-            }
-            26 => {
-                let v = text(h, 85);
-                cfg.edit(&id).date = if v.trim().is_empty() {
-                    None
-                } else {
-                    Some(
-                        v.trim()
-                            .parse()
-                            .map_err(|_| "日期格式应为 YYYY-MM-DD，清空恢复自动")?,
-                    )
-                };
             }
             27 | 349 => {
                 autorun(true);
             }
             28 => {
+                if self.net.pending.is_some() {
+                    return Ok(false);
+                }
+
                 if cfg.city.is_some() {
                     self.net.request(cfg.city.clone(), String::new());
+                    self.net.status = "正在刷新预报…".into();
                     self.net.next = chrono::Utc::now().timestamp() + 1800;
                 }
                 return Ok(false);
@@ -3605,43 +4441,6 @@ impl Panel {
                     self.refresh(&list[self.index]);
                 }
             }
-            210..=229 => {
-                *cfg.edit(&id) = Scene {
-                    package: sc.package,
-                    ..Scene::preset(a - 210)
-                }
-            }
-            240..=254 => {
-                let s = cfg.edit(&id);
-                s.kind = (a - 240) as _;
-                s.pick = 0;
-                if a == 240 && s.mode == 2 {
-                    s.mode = 0;
-                }
-            }
-            260..=264 => {
-                let s = cfg.edit(&id);
-                s.season = (a - 260) as _;
-                if s.mode == 1 {
-                    s.mode = 0;
-                }
-            }
-            270..=294 => {
-                let s = cfg.edit(&id);
-                if a == 270 && s.mode == 2 {
-                    s.mode = 0;
-                }
-                s.hour = (a > 270).then(|| (a - 271) as _);
-                s.day = 0;
-            }
-            300..=308 => cfg.edit(&id).phase = (a > 300).then(|| (a - 301) as f32 / 8.),
-            320..=324 => {
-                cfg.edit(&id).day = if sc.mode == 3 {
-                    [0, 30, 60, 300, 900][a - 320]
-                } else {
-                    [0, 60, 300, 900, 3600][a - 320]
-                }
-            }
             340..=344 => cfg.fps = [15, 30, 60, 90, 120][a - 340],
             345..=347 => {
                 cfg.scale = [50, 75, 100][a - 345];
@@ -3651,21 +4450,313 @@ impl Panel {
             350 => cfg.disable_accent_sync = !cfg.disable_accent_sync,
             400 => {
                 if !cfg.favorites.contains(&sc) {
+                    self.notify("已添加到我的收藏");
+
                     cfg.favorites.push(sc)
                 }
             }
-            401 => cfg.favorites.retain(|s| s != &sc),
+
+            401 => {
+                cfg.favorites.retain(|s| s != &sc);
+                self.notify("已移出收藏");
+            }
             _ => {}
-        }
-        if matches!(a, 7 | 203) {
-            self.sim = Simulation::default();
-        } else if timing != (cfg.scene(&id).day, cfg.scene(&id).mode) {
-            self.sim.elapsed = 0.;
         }
         Ok(true)
     }
 }
 
+fn edit_environment(s: &mut Scene, a: usize, date: &str) -> Result<(), String> {
+    if matches!(a, 240..=308) && s.mode == 3 {
+        s.mode = 0;
+    }
+    match a {
+        6 | 7 | 200..=203 => {
+            let mode = match a {
+                6 => 0,
+                7 => 3,
+                _ => (a - 200) as u8,
+            };
+            if mode == 2 {
+                s.mode = 2;
+                s.hour.get_or_insert(12.);
+                if s.kind == 0 {
+                    s.kind = 1
+                }
+            } else {
+                *s = Scene {
+                    mode,
+                    package: s.package.clone(),
+                    ..Scene::default()
+                }
+            }
+        }
+        26 => {
+            s.date = if date.trim().is_empty() {
+                None
+            } else {
+                Some(
+                    date.trim()
+                        .parse()
+                        .map_err(|_| "日期格式应为 YYYY-MM-DD，清空恢复自动")?,
+                )
+            }
+        }
+        210..=229 => {
+            *s = Scene {
+                package: s.package.clone(),
+                ..Scene::preset(a - 210)
+            }
+        }
+        240..=254 => {
+            s.kind = (a - 240) as u8;
+            s.weather_override =
+                s.pick > 0 && s.kind != Scene::preset(s.pick.min(20) as usize - 1).kind;
+            if a == 240 {
+                s.mode = 0
+            }
+        }
+        260..=264 => {
+            s.season = (a - 260) as u8;
+            if s.mode == 1 {
+                s.mode = 0
+            }
+        }
+        270..=294 => {
+            if s.mode == 1 || a == 270 && s.mode == 2 {
+                s.mode = 0
+            }
+            s.hour = (a > 270).then(|| (a - 271) as f32);
+            s.absolute_hour = s.pick != 0 && s.hour.is_some();
+            s.day = 0;
+        }
+        300..=308 => s.phase = (a > 300).then(|| (a - 301) as f32 / 8.),
+        320..=324 => {
+            s.day = if s.mode == 3 {
+                [0, 30, 60, 300, 900][a - 320]
+            } else {
+                [0, 60, 300, 900, 3600][a - 320]
+            }
+        }
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    #[ignore = "Requires isolated LOCALAPPDATA and hidden native D3D11 windows"]
+    fn actual_three_builtin_settings_preview_apply() {
+        let root = std::env::var_os("ATMOSPHERE_QA_BUILTINS_ROOT").expect("isolated root");
+        assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
+        assert!(std::path::PathBuf::from(root).ends_with("builtins-ui-sandbox"));
+        let out = std::path::PathBuf::from(std::env::var_os("ATMOSPHERE_DEPTH_QA_DIR").unwrap());
+        assert!(out.is_dir());
+        assert!(installed().unwrap().is_empty());
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let layer = w("AtmosphereLayer");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: layer.as_ptr(),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                0,
+                w("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1096,
+                674,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let background = CreateWindowExW(
+                0,
+                w("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                960,
+                540,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!background.is_null());
+            let g = gpu::Renderer::new(background, 960, 540).unwrap();
+            let mut list = [Screen {
+                h: background,
+                mon: Monitor {
+                    rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 960,
+                        bottom: 540,
+                    },
+                    id: "qa".into(),
+                },
+                gpu: g,
+                thumbs: Rc::default(),
+                layers_changed: false,
+                frames: 0,
+                t: 0.,
+                last: None,
+                reason: "QA hidden".into(),
+                sim: Simulation::default(),
+            }];
+            let initial = list[0].prepare("").unwrap();
+            list[0].apply(initial);
+            let mut cfg = Config {
+                fps: 60,
+                scale: 100,
+                disable_accent_sync: true,
+                disable_update_check: true,
+                ..Default::default()
+            };
+            cfg.common = Scene::preset(1);
+            cfg.store().unwrap();
+            let mut panel = Panel::new(hwnd);
+            panel.refresh(&list[0]);
+            panel.reload_library().unwrap();
+            assert_eq!(
+                panel
+                    .library
+                    .iter()
+                    .map(|x| x.name.as_str())
+                    .collect::<Vec<_>>(),
+                ["山谷林海", "灯塔海岸", "雪山草甸"]
+            );
+            assert!(panel.library.iter().all(|x| !x.removable));
+            while panel.library.iter().any(|x| x.cover.is_none()) {
+                let (i, image) = panel
+                    .covers
+                    .as_ref()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(20))
+                    .unwrap();
+                panel.library[i].cover = Some(image);
+            }
+            let hdc = GetDC(hwnd);
+            panel.set_page(1);
+            panel.status(&cfg, &list, false);
+            let cv = panel.render(hdc).unwrap();
+            for i in 0..3 {
+                assert!(
+                    panel.hits.iter().any(|x| x.enabled
+                        && x.id == HitId::Cmd(LIBRARY_BASE + i)
+                        && x.rect.h > 0.)
+                );
+            }
+            let mut buf = format!("P6\n{} {}\n255\n", cv.w, cv.h).into_bytes();
+            for pix in cv.pixels_at(0, 0).chunks_exact(4) {
+                buf.extend_from_slice(&[pix[2], pix[1], pix[0]]);
+            }
+            std::fs::write(out.join("native-three-library.ppm"), buf).unwrap();
+            drop(cv);
+            let mut paused = false;
+            for i in [1, 2, 0] {
+                let expected = &pack::BUILTINS[i];
+                panel
+                    .command(LIBRARY_BASE + i, &mut cfg, &mut list, &mut paused)
+                    .unwrap();
+                assert_eq!(panel.candidate.as_ref().unwrap().name, expected.name);
+                assert_eq!(panel.preview.as_ref().unwrap().layers.name, expected.name);
+                // Render the real native controls into the live preview texture, then run the real shader.
+                panel.status(&cfg, &list, false);
+                let cv = panel.render(hdc).unwrap();
+                drop(cv);
+                let mut simulation = Simulation::default();
+                simulation.tick(&panel.candidate.as_ref().unwrap().scene, &cfg, 0.);
+                let mut params = simulation.params;
+                params[22] = -1.;
+                let p = panel.preview.as_mut().unwrap();
+                p.draw(params, false).unwrap();
+                assert!(!p.capture_rgba8().unwrap().is_empty());
+                panel.command(23, &mut cfg, &mut list, &mut paused).unwrap();
+                assert!(panel.candidate.is_none());
+                assert_eq!(list[0].gpu.layers.name, expected.name);
+                assert_eq!(list[0].gpu.layers.depth.is_some(), i != 0);
+                assert_eq!(
+                    Config::load().common.package,
+                    pack::selection_id(expected.id)
+                );
+                assert_eq!(cfg.common.pick, 2);
+            }
+            assert!(installed().unwrap().is_empty());
+            println!(
+                "3 BUILTINS native library + preview + apply + storage + depth/legacy transitions passed"
+            );
+            ReleaseDC(hwnd, hdc);
+            drop(panel);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn absolute_time_survives_same_preset_hour() {
+        let mut scene = Scene::preset(4);
+        assert_eq!(time_title(&scene), "日落后 2 小时");
+        edit_environment(&mut scene, 293, "").unwrap();
+        assert_eq!(time_title(&scene), "22:00");
+        assert!(scene.modified());
+        assert_eq!(scene.solar_pick(), 0);
+        edit_environment(&mut scene, 214, "").unwrap();
+        assert!(!scene.modified());
+        assert_eq!(scene.solar_pick(), 5);
+    }
+    #[test]
+    fn following_weather_keeps_other_overrides() {
+        let mut scene = Scene {
+            package: "lighthouse-coast".into(),
+            ..Scene::preset(4)
+        };
+        edit_environment(&mut scene, 26, "2026-01-24").unwrap();
+        let before = scene.clone();
+        edit_environment(&mut scene, 240, "").unwrap();
+        assert_eq!((scene.mode, scene.kind), (0, 0));
+        assert_eq!(
+            (
+                scene.season,
+                scene.phase,
+                scene.date,
+                scene.hour,
+                scene.package.as_str()
+            ),
+            (
+                before.season,
+                before.phase,
+                before.date,
+                before.hour,
+                before.package.as_str()
+            )
+        );
+        assert_eq!(time_title(&scene), "日落后 2 小时");
+    }
+    #[test]
+    fn manual_weather_survives_config_upgrade() {
+        let mut scene = Scene::preset(16);
+        edit_environment(&mut scene, 251, "").unwrap();
+        assert_eq!(scene.pick, 17);
+        assert!(scene.weather_override && scene.modified());
+        let mut cfg = Config {
+            common: scene,
+            ..Config::default()
+        };
+        cfg.refresh_named_presets();
+        assert_eq!(cfg.common.kind, 11);
+    }
+}
 impl Drop for Panel {
     fn drop(&mut self) {
         unsafe {

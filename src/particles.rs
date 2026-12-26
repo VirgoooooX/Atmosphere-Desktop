@@ -2809,3 +2809,293 @@ fn true_water_ripples_only_on_real_contacts() {
     // Far open water may legitimately be too remote for a resolvable ring.
     assert!(frames > 0);
 }
+
+#[test]
+#[ignore = "Real candidate format5 scene required; CPU only, no configuration changes"]
+fn alpine_foreground_scale_distribution() {
+    use crate::depth::DepthMap;
+    let map = if let Some(path) = std::env::var_os("ATMOSPHERE_MEADOW_PACK") {
+        let bytes = std::fs::read(path).unwrap();
+        let (m, _) = crate::pack::parse(&bytes).unwrap();
+        let (raw, crc) = crate::pack::depth_attachments(&bytes, &m)[0].unwrap();
+        DepthMap::parse(raw, crc).unwrap()
+    } else {
+        // Isolated early scale QA: actual Blender raw depth+semantic+camera,
+        // geometry CRC=0 solely for this explicit raw-sidecar test (not a pack).
+        let raw = std::fs::read(
+            std::env::var_os("ATMOSPHERE_MEADOW_RAW_ATDP")
+                .expect("actual R31 candidate raw sidecar"),
+        )
+        .unwrap();
+        DepthMap::parse(&raw, 0).unwrap()
+    };
+    let lighthouse = crate::real_lighthouse_depth();
+    let other = crate::depth::second_fixture_depth();
+    assert!(
+        (lighthouse.particle_scale() - 0.9935).abs() < 0.002,
+        "approved lighthouse baseline preserved"
+    );
+    assert!(other.particle_scale().is_finite() && (0.15..=40.).contains(&other.particle_scale()));
+    assert!((0.7..=3.).contains(&map.particle_scale()));
+    println!(
+        "SCALE lighthouse={} alpine={} second={}",
+        lighthouse.particle_scale(),
+        map.particle_scale(),
+        other.particle_scale()
+    );
+    for vp in [[1920., 1080.], [3440., 1440.]] {
+        for mode in ["spring", "autumn", "rain", "snow"] {
+            for sc in [40., map.particle_scale()] {
+                let mut w = Weather {
+                    distribution_v2: true,
+                    leaf_size_v21: true,
+                    scene_scale: sc,
+                    ..Default::default()
+                };
+                let mut visible = [0usize; 3];
+                let mut total = [0usize; 3];
+                let mut foreground = 0usize;
+                let mut foreground_visible = 0usize;
+                let mut absolute_near_visible = 0usize;
+                for n in 0..360 {
+                    let p = crate::depth_demo_params(mode, n as f32 / 30.);
+                    w.update_with_depth(&p, vp, Some(&map));
+                    for (v, z) in w.batch.iter().zip(&w.depths) {
+                        if !matches!(v[5] as i32, -1 | -2 | -3 | -9 | -10)
+                            || *z <= 0.
+                            || v[6] <= 0.001
+                            || v[0] < 0.
+                            || v[0] > vp[0]
+                            || v[1] < 0.
+                            || v[1] > vp[1]
+                        {
+                            continue;
+                        }
+                        let uv = DepthMap::screen_to_uv([v[0], v[1]], vp);
+                        let x = (uv[0] * map.width as f32)
+                            .floor()
+                            .clamp(0., map.width as f32 - 1.)
+                            as usize;
+                        let y = (uv[1] * map.height as f32)
+                            .floor()
+                            .clamp(0., map.height as f32 - 1.)
+                            as usize;
+                        let oc = map.codes[y * map.width as usize + x];
+                        let show = oc == 65535 || *z <= (oc as f32 / 65535.) + 0.0003;
+                        let physical = map
+                            .decode((*z * 65535.).round().min(65534.) as u16)
+                            .unwrap();
+                        let relative = physical / sc;
+                        let bin = if relative < 6. {
+                            0
+                        } else if relative < 30. {
+                            1
+                        } else {
+                            2
+                        };
+                        total[bin] += 1;
+                        visible[bin] += usize::from(show);
+                        if v[1] > vp[1] * 0.6 {
+                            foreground += 1;
+                            foreground_visible += usize::from(show);
+                        }
+                        if physical < 20. && show {
+                            absolute_near_visible += 1;
+                        }
+                    }
+                    assert!(w.surface.ripples.is_empty(), "alpine has no water");
+                    assert!(w.depth_stats().2 <= 32);
+                }
+                println!(
+                    "ALPINE_SCALE {:?} {} scale={:.4} visible={:?} total={:?} foreground={}/{} actual_near={} contacts={:?}",
+                    vp,
+                    mode,
+                    sc,
+                    visible,
+                    total,
+                    foreground_visible,
+                    foreground,
+                    absolute_near_visible,
+                    w.depth_stats()
+                );
+                if sc != 40. {
+                    assert!(
+                        foreground_visible > 0
+                            && absolute_near_visible > 0
+                            && visible.iter().all(|v| *v > 0),
+                        "weather should be visible through near/middle/far"
+                    );
+                }
+            }
+        }
+    }
+    // Legacy preserves its 2-D fallback and different valid camera must not inherit the R31.
+    let mut w = Weather::default();
+    w.update_with_depth(
+        &crate::depth_demo_params("snow", 0.),
+        [960., 540.],
+        Some(&other),
+    );
+    assert!(w.depths.iter().any(|v| *v > 0.));
+    w.update_with_depth(&crate::depth_demo_params("snow", 1.), [960., 540.], None);
+    assert!(w.depths.is_empty());
+}
+
+#[test]
+#[ignore = "Real R31 raw snow anchors (or complete actual pack) required; CPU only"]
+fn alpine_true_snow_contacts_with_foreground_scale() {
+    use crate::depth::DepthMap;
+    let maps = if let Some(path) = std::env::var_os("ATMOSPHERE_MEADOW_PACK") {
+        let bytes = std::fs::read(path).unwrap();
+        let (m, _) = crate::pack::parse(&bytes).unwrap();
+        crate::pack::depth_attachments(&bytes, &m).map(|v| {
+            let (b, c) = v.unwrap();
+            DepthMap::parse(b, c).unwrap()
+        })
+    } else {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("ATMOSPHERE_MEADOW_RAW_ROOT").expect("real anchors"),
+        );
+        [
+            "actual-r31-clear-scale-qa.atdp",
+            "actual-r31-snow25-scale-qa.atdp",
+            "actual-r31-snow50-scale-qa.atdp",
+            "actual-r31-snow100-scale-qa.atdp",
+        ]
+        .map(|name| DepthMap::parse(&std::fs::read(root.join(name)).unwrap(), 0).unwrap())
+    };
+    let sc = maps[0].particle_scale();
+    let mut hits = 0;
+    for vp in [[1920., 1080.], [3440., 1440.]] {
+        for (i, map) in maps.iter().enumerate().skip(1) {
+            assert!(map.same_calibration(&maps[0]));
+            for mode in ["rain", "snow", "autumn"] {
+                let mut w = Weather {
+                    distribution_v2: true,
+                    leaf_size_v21: true,
+                    scene_scale: sc,
+                    ..Default::default()
+                };
+                for n in 0..900 {
+                    let mut p = crate::depth_demo_params(mode, n as f32 / 30.);
+                    p[11] = [0., 0.25, 0.5, 1.][i];
+                    w.update_with_depth(&p, vp, Some(map));
+                    assert!(w.surface.ripples.is_empty());
+                    assert!(w.depth_stats().2 <= 32);
+                    for (_, _, class, _, _) in w.depth_contact_samples() {
+                        assert!(
+                            matches!(class, 2 | 5),
+                            "only genuine visible solid terrain/rock"
+                        );
+                    }
+                }
+                hits += w.depth_stats().0;
+                println!(
+                    "ALPINE_SNOW_CONTACT {:?} anchor={} mode={mode} hits={:?} classes={:?}",
+                    vp,
+                    i,
+                    w.depth_stats(),
+                    w.depth_hit_classes()
+                );
+            }
+        }
+    }
+    assert!(
+        hits > 0,
+        "expected naturally visible solid snow surface contacts"
+    );
+}
+
+#[test]
+#[ignore = "Actual R31 source depth/semantic; natural trajectory, no targeted contacts"]
+fn alpine_clear_natural_landing_180s() {
+    use crate::depth::DepthMap;
+    let map = if let Some(path) = std::env::var_os("ATMOSPHERE_MEADOW_PACK") {
+        let bytes = std::fs::read(path).unwrap();
+        let (m, _) = crate::pack::parse(&bytes).unwrap();
+        let (b, c) = crate::pack::depth_attachments(&bytes, &m)[0].unwrap();
+        DepthMap::parse(b, c).unwrap()
+    } else {
+        let raw =
+            std::fs::read(std::env::var_os("ATMOSPHERE_MEADOW_RAW_ATDP").expect("actual R31"))
+                .unwrap();
+        DepthMap::parse(&raw, 0).unwrap()
+    };
+    let sc = map.particle_scale();
+    for vp in [[1920., 1080.], [3440., 1440.]] {
+        for mode in ["spring", "autumn"] {
+            let mut w = Weather {
+                distribution_v2: true,
+                leaf_size_v21: true,
+                scene_scale: sc,
+                ..Default::default()
+            };
+            let mut attached_frames = 0usize;
+            let mut visible_contact_frames = 0usize;
+            let (mut vis, mut hidden) = (0usize, 0usize);
+            for n in 0..5400 {
+                w.update_with_depth(
+                    &crate::depth_demo_params(mode, n as f32 / 30.),
+                    vp,
+                    Some(&map),
+                );
+                let contact = w.depth_contact_samples();
+                if !contact.is_empty() {
+                    attached_frames += 1;
+                }
+                if contact.iter().any(|(_, _, class, _, p)| {
+                    assert!(matches!(*class, 2 | 5));
+                    map.project(*p).is_some_and(|[u, v, z]| {
+                        let q = DepthMap::uv_to_screen([u, v], vp);
+                        if q[0] < 0. || q[0] >= vp[0] || q[1] < 0. || q[1] >= vp[1] {
+                            return false;
+                        }
+                        let x = (u * map.width as f32)
+                            .floor()
+                            .clamp(0., map.width as f32 - 1.)
+                            as usize;
+                        let y = (v * map.height as f32)
+                            .floor()
+                            .clamp(0., map.height as f32 - 1.)
+                            as usize;
+                        let oc = map.codes[y * map.width as usize + x];
+                        map.encode_z(z * 0.985) <= oc as f32 / 65535. + 0.0003 || oc == 65535
+                    })
+                }) {
+                    visible_contact_frames += 1;
+                }
+                for (s, z) in w.batch.iter().zip(&w.depths) {
+                    if !matches!(s[5] as i32, -9 | -10)
+                        || s[6] <= 0.001
+                        || *z <= 0.
+                        || s[0] < 0.
+                        || s[0] >= vp[0]
+                        || s[1] < 0.
+                        || s[1] >= vp[1]
+                    {
+                        continue;
+                    }
+                    let uv = DepthMap::screen_to_uv([s[0], s[1]], vp);
+                    let x = (uv[0] * map.width as f32)
+                        .floor()
+                        .clamp(0., map.width as f32 - 1.) as usize;
+                    let y = (uv[1] * map.height as f32)
+                        .floor()
+                        .clamp(0., map.height as f32 - 1.) as usize;
+                    let oc = map.codes[y * map.width as usize + x];
+                    if oc == 65535 || *z <= oc as f32 / 65535. + 0.0003 {
+                        vis += 1;
+                    } else {
+                        hidden += 1;
+                    }
+                }
+            }
+            println!(
+                "ALPINE_CLEAR_180S {:?} {mode} hits={:?} attached_frames={attached_frames} approx_visible_contact_frames={visible_contact_frames} airborne_visible={vis} airborne_hidden={hidden}",
+                vp,
+                w.depth_stats()
+            );
+            assert!(vis > 0 && hidden > 0);
+        }
+    }
+}

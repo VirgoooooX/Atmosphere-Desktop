@@ -4,7 +4,7 @@ fn main() {
     println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg=/MANIFESTINPUT:app.manifest");
     println!("cargo:rerun-if-changed=app.rc");
-    println!("cargo:rerun-if-changed=Atmosphere-D1/desktop/Atmosphere.ico");
+    println!("cargo:rerun-if-changed=assets/Atmosphere.ico");
     println!("cargo:rerun-if-changed=src/scene.hlsl");
     println!("cargo:rerun-if-env-changed=FXC");
     let sdk_tool = |name: &str| {
@@ -53,7 +53,7 @@ fn main() {
     let compiler = env::var_os("FXC")
         .map(PathBuf::from)
         .unwrap_or_else(|| sdk_tool("fxc.exe"));
-    for stage in ["vs", "ps", "spriteVS", "spritePS"] {
+    for stage in ["vs", "ps", "spriteVS", "spritePS", "previewPS"] {
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(stage);
         assert!(
             Command::new(&compiler)

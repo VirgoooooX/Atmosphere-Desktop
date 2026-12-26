@@ -32,7 +32,7 @@ pub const BORDER: u32 = 0xE3E8F1;
 pub const BORDER_STRONG: u32 = 0xB9C7DD;
 pub const BORDER_ACCENT: u32 = 0x91AFE9;
 
-pub const ACCENT: u32 = 0x2F63D5;
+pub const ACCENT: u32 = 0x475FDF;
 pub const ACCENT_HOVER: u32 = 0x244FAA;
 pub const ACCENT_PRESS: u32 = 0x1F428E;
 
@@ -340,6 +340,22 @@ impl Drop for Fonts {
 pub struct Thumbnail(Vec<u32>);
 
 impl Thumbnail {
+    // A small hint of the selected landscape, mixed into the UI blue only.
+    pub fn accent(&self) -> u32 {
+        let samples: Vec<[u8; 4]> = self
+            .0
+            .iter()
+            .step_by(37)
+            .map(|v| {
+                let [_, r, g, b] = v.to_be_bytes();
+                [r, g, b, 255]
+            })
+            .collect();
+        let [r, g, b, _] = crate::accent::color(&samples, &[0.; 32]).to_le_bytes();
+        let tint = |a: u8, c: u8| ((a as u16 * 3 + c as u16) / 4) as u8;
+        let [_, x, y, z] = ACCENT.to_be_bytes();
+        u32::from_be_bytes([0, tint(x, r), tint(y, g), tint(z, b)])
+    }
     pub fn sample(w: u32, h: u32, rgba: &[u8]) -> Self {
         let mut pixels = Vec::with_capacity(160 * 90);
         for y in 0..90 {
@@ -426,6 +442,17 @@ impl Canvas {
         }
     }
 
+    pub fn pixels_at(&self, x: i32, y: i32) -> &[u8] {
+        assert!((0..self.w).contains(&x) && (0..self.h).contains(&y));
+        self.flush();
+        let offset = (y * self.w + x) as usize;
+        unsafe {
+            std::slice::from_raw_parts(
+                self.bits.add(offset).cast(),
+                (self.w as usize * self.h as usize - offset) * 4,
+            )
+        }
+    }
     pub unsafe fn blit(&self, target: HDC) {
         BitBlt(target, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
     }
@@ -712,67 +739,24 @@ impl Canvas {
     }
 
     pub fn poster(&mut self, image: &Thumbnail, x: f32, y: f32, w: f32, h: f32, radius: f32) {
-        self.draw_thumbnail(
-            image,
-            x + w * 0.5,
-            y + h * 0.5,
-            w,
-            h,
-            0.0,
-            BG_CARD,
-            radius,
-            0.0,
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn thumbnail(
-        &mut self,
-        image: &Thumbnail,
-        cx: f32,
-        cy: f32,
-        w: f32,
-        h: f32,
-        angle: f32,
-        border: u32,
-    ) {
-        let edge = if angle == 0.0 { w * 0.041 } else { w * 0.029 };
-        self.draw_thumbnail(image, cx, cy, w, h, angle, border, w * 0.09, edge);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_thumbnail(
-        &mut self,
-        image: &Thumbnail,
-        cx: f32,
-        cy: f32,
-        w: f32,
-        h: f32,
-        angle: f32,
-        border: u32,
-        radius: f32,
-        edge: f32,
-    ) {
-        let (sin, cos) = angle.to_radians().sin_cos();
-        let r = w * 0.61;
-        for y in ((cy - r) as i32).max(self.clip[1])..((cy + r) as i32).min(self.clip[3]) {
-            for x in ((cx - r) as i32).max(self.clip[0])..((cx + r) as i32).min(self.clip[2]) {
-                let dx = x as f32 + 0.5 - cx;
-                let dy = y as f32 + 0.5 - cy;
-                let u = dx * cos + dy * sin;
-                let v = dy * cos - dx * sin;
+        let scale = (w / 160.).max(h / 90.);
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        for py in (y.floor() as i32).max(self.clip[1])..((y + h).ceil() as i32).min(self.clip[3]) {
+            for px in
+                (x.floor() as i32).max(self.clip[0])..((x + w).ceil() as i32).min(self.clip[2])
+            {
+                let u = px as f32 + 0.5 - cx;
+                let v = py as f32 + 0.5 - cy;
                 let a = u.abs() - w * 0.5 + radius;
                 let b = v.abs() - h * 0.5 + radius;
-                let dist = a.max(b).min(0.0) + a.max(0.0).hypot(b.max(0.0)) - radius;
+                let dist = a.max(b).min(0.) + a.max(0.).hypot(b.max(0.)) - radius;
                 if dist >= 0.5 {
                     continue;
                 }
-                let ix = (80.0 + u * 160.0 / w).clamp(0.0, 159.0) as usize;
-                let iy = (45.0 + v * 90.0 / h).clamp(0.0, 89.0) as usize;
-                unsafe {
-                    self.blend_px(x, y, border, 0.5 - dist);
-                    self.blend_px(x, y, image.0[iy * 160 + ix], 0.5 - dist - edge);
-                }
+                let ix = (80. + u / scale).clamp(0., 159.) as usize;
+                let iy = (45. + v / scale).clamp(0., 89.) as usize;
+                unsafe { self.blend_px(px, py, image.0[iy * 160 + ix], 0.5 - dist) }
             }
         }
     }
@@ -811,6 +795,27 @@ impl Canvas {
         let u = s / 16.0;
         let t = (1.10 * u).max(1.0);
         match icon {
+            Icon::Moon => {
+                self.path(
+                    cx,
+                    cy,
+                    u,
+                    rgb,
+                    &[
+                        (-1., -6.),
+                        (-2., -3.),
+                        (-1., 1.),
+                        (2., 3.),
+                        (6., 3.),
+                        (3., 6.),
+                        (-1., 6.),
+                        (-5., 3.),
+                        (-6., -1.),
+                        (-4., -5.),
+                        (-1., -6.),
+                    ],
+                );
+            }
             Icon::Leaf => {
                 self.path(cx, cy, u, rgb, &[(-6., 6.), (1., -1.)]);
                 self.path(
@@ -1211,7 +1216,7 @@ impl Canvas {
         }
     }
 
-    pub fn draw_toggle(&mut self, rect: BoxF, on: bool, hovered: bool) {
+    pub fn draw_toggle(&mut self, rect: BoxF, on: bool, hovered: bool, progress: f32) {
         let r = rect.h * 0.5;
         let track = if on {
             if hovered { ACCENT_HOVER } else { ACCENT }
@@ -1233,7 +1238,7 @@ impl Canvas {
         );
         let pad = rect.h * 0.14;
         let kr = r - pad;
-        let kx = if on { rect.right() - r } else { rect.x + r };
+        let kx = rect.x + r + (rect.w - 2. * r) * progress;
         self.circle(kx, rect.y + r + 0.6, kr, 0x000000, 0.08);
         self.circle(kx, rect.y + r, kr, 0xFFFFFF, 1.0);
     }
@@ -1251,6 +1256,7 @@ impl Drop for Canvas {
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Icon {
+    Moon,
     Leaf,
     Sun,
     Expand,

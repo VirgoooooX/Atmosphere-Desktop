@@ -1,7 +1,8 @@
 use serde::Deserialize;
 use std::io::Cursor;
-pub static BUILTIN: &[u8] = include_bytes!("../mountain.atmos");
-pub static LIGHTHOUSE: &[u8] = include_bytes!("../lighthouse-coast.atmos");
+pub static BUILTIN: &[u8] = include_bytes!("../assets/scenes/mountain.atmos");
+pub static LIGHTHOUSE: &[u8] = include_bytes!("../assets/scenes/lighthouse-coast.atmos");
+pub static ALPINE_MEADOW: &[u8] = include_bytes!("../assets/scenes/alpine-meadow.atmos");
 
 pub struct BuiltinScene {
     pub id: &'static str,
@@ -10,11 +11,11 @@ pub struct BuiltinScene {
     pub bytes: &'static [u8],
 }
 // Static compressed source only: Renderer decodes the selected scene on demand, not this catalog.
-pub static BUILTINS: [BuiltinScene; 2] = [
+pub static BUILTINS: [BuiltinScene; 3] = [
     BuiltinScene {
         id: "mountain",
-        name: "山林",
-        version: 3,
+        name: "山谷林海",
+        version: 4,
         bytes: BUILTIN,
     },
     BuiltinScene {
@@ -22,6 +23,12 @@ pub static BUILTINS: [BuiltinScene; 2] = [
         name: "灯塔海岸",
         version: 4,
         bytes: LIGHTHOUSE,
+    },
+    BuiltinScene {
+        id: "alpine-meadow",
+        name: "雪山草甸",
+        version: 3,
+        bytes: ALPINE_MEADOW,
     },
 ];
 pub fn builtin(id: &str) -> Option<&'static BuiltinScene> {
@@ -47,15 +54,30 @@ fn builtin_catalog_integrity() {
         );
         assert!(matches!(
             (entry.id, m.format),
-            ("mountain", 2) | ("lighthouse-coast", 5)
+            ("mountain", 2) | ("lighthouse-coast", 5) | ("alpine-meadow", 5)
         ));
-        if entry.id == "lighthouse-coast" {
+        if m.format == 5 {
             let maps = depth_attachments(entry.bytes, &m);
             assert!(maps.iter().all(Option::is_some));
-            let (raw, crc) = maps[0].unwrap();
-            let map = crate::depth::DepthMap::parse(raw, crc).unwrap();
-            assert_eq!((map.width, map.height), (960, 540));
-            assert_eq!(map.codes.iter().filter(|&&q| q < 65535).count(), 262933);
+            let parsed: Vec<_> = maps
+                .iter()
+                .map(|entry| {
+                    let (raw, crc) = entry.unwrap();
+                    crate::depth::DepthMap::parse(raw, crc).unwrap()
+                })
+                .collect();
+            for map in &parsed {
+                assert_eq!((map.width, map.height), (960, 540));
+                assert!(map.same_calibration(&parsed[0]));
+            }
+            assert_eq!(
+                parsed[0].codes.iter().filter(|&&q| q < 65535).count(),
+                if entry.id == "lighthouse-coast" {
+                    262933
+                } else {
+                    432544
+                }
+            );
         } else {
             assert!(depth_attachment(entry.bytes, &m).is_none());
         }
@@ -387,7 +409,7 @@ fn integrity() {
     let (manifest, layers) = parse(BUILTIN).unwrap();
     assert_eq!(
         (manifest.format, manifest.id.as_str(), manifest.version),
-        (2, "mountain", 3)
+        (2, "mountain", 4)
     );
     assert!(layers[FIELD].is_empty());
     assert!(!layers[SKY].is_empty());

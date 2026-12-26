@@ -209,7 +209,52 @@ impl DepthMap {
                 .unwrap_or(0);
             lut[q]
         };
-        let particle_scale = (median / 12.).clamp(0.15, 40.);
+        // The global solid median is a useful default, but a mountain/skyline
+        // can occupy most solid pixels while nearby vegetation and ground are
+        // only tens of metres away. A 40x weather volume then puts essentially
+        // every "near" sprite behind that foreground. Use actual calibrated
+        // visible depth in a broad lower central band of the original image.
+        // This band stays largely inside the centered 16:9 / ultrawide cover
+        // crop (including the fixed zoom), and is independent of monitor DPI
+        // or scene identity. Do not infer depths from color or screen y.
+        histogram.fill(0);
+        let (w, h) = (width as usize, height as usize);
+        let (x0, x1) = (w * 15 / 100, w * 85 / 100);
+        let (y0, y1) = (h * 60 / 100, h * 86 / 100);
+        let mut foreground_count = 0u64;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = y * w + x;
+                let q = codes[i];
+                // Visible foliage is reliable for depth/scale, not solid support.
+                // Water, glass and unknown data do not define local-land scale.
+                if q != 65535 && matches!(semantic[i], 1 | GROUND | BUILDING | ROCK) {
+                    histogram[q as usize] += 1;
+                    foreground_count += 1;
+                }
+            }
+        }
+        let min_samples = ((x1.saturating_sub(x0) * y1.saturating_sub(y0)) / 8).max(16) as u64;
+        let reference = if foreground_count >= min_samples {
+            let mut total = 0u64;
+            let q = histogram
+                .iter()
+                .position(|&count| {
+                    total += count as u64;
+                    total * 2 >= foreground_count
+                })
+                .unwrap_or(0);
+            let local = lut[q];
+            // Preserve ordinary established scenes. Blend continuously toward
+            // the foreground only when the global solid estimate is strongly
+            // dominated by distant terrain. No arbitrary scene-name override.
+            let ratio = median / local.max(near);
+            let u = ((ratio - 2.) / 3.).clamp(0., 1.);
+            median + (local.min(median) - median) * u * u * (3. - 2. * u)
+        } else {
+            median
+        };
+        let particle_scale = (reference / 12.).clamp(0.15, 40.);
         Ok(Self {
             width,
             height,
@@ -263,6 +308,37 @@ impl DepthMap {
                     green.push(p);
                 }
             }
+        }
+        // A dense transparent grass/foliage surface can hide nearly all land
+        // from the sparse regular grid. Recover only actual valid visible ground
+        // in this case; do not invent a floor beneath class-1 occlusion pixels.
+        // Select at most one sample nearest each grid-cell centre. This bounded
+        // pass executes only when preparing a new scene's habitat, not per frame.
+        if ground.len() < 8 {
+            let (w, h) = (self.width as usize, self.height as usize);
+            let cols = w.div_ceil(step_x);
+            let rows = h.div_ceil(step_y);
+            let mut tile: Vec<Option<(usize, Vec3)>> = vec![None; cols * rows];
+            for (i, &class) in self.semantic.iter().enumerate() {
+                if class != GROUND {
+                    continue;
+                }
+                let Some(z) = self.decode(self.codes[i]) else {
+                    continue;
+                };
+                if z > max_z || z < self.near * 2. {
+                    continue;
+                }
+                let (x, y) = (i % w, i / w);
+                let k = y / step_y * cols + x / step_x;
+                let d = (x % step_x).abs_diff(step_x / 2).pow(2)
+                    + (y % step_y).abs_diff(step_y / 2).pow(2);
+                if tile[k].is_none_or(|(old, _)| d < old) {
+                    let (p, _, _) = self.sample(x, y).unwrap();
+                    tile[k] = Some((d, p));
+                }
+            }
+            ground = tile.into_iter().flatten().map(|(_, p)| p).collect();
         }
         // Trees alone do not imply a grass surface. Restrict vegetation
         // anchors to genuine nearby land at a similar physical elevation.
@@ -712,6 +788,36 @@ mod tests {
         assert!(v[0] > 0.);
         let d = DepthMap::parse(&fixture(VEGETATION), 42).unwrap();
         assert!(d.swept([0., 0., 1.], [0., 0., -1.]).is_none());
+    }
+    #[test]
+    fn sparse_visible_land_habitat_not_hidden_floor() {
+        let mut b = fixture(VEGETATION);
+        let (w, h) = (160usize, 90usize);
+        // The original grid (4x3) looks at (2 mod 4, 1 mod 3).
+        // Place only exact known ground away from those grid centres.
+        for y in (h / 2..h).step_by(9) {
+            for x in (0..w).step_by(16) {
+                b[96 + 2 * w * h + y * w + x] = GROUND;
+            }
+        }
+        let crc = crc32fast::hash(&b[24..]);
+        b[20..24].copy_from_slice(&crc.to_le_bytes());
+        let m = DepthMap::parse(&b, 42).unwrap();
+        assert!(
+            !m.ambient_habitat().is_empty(),
+            "real sparse land must not vanish"
+        );
+        for p in m.ambient_habitat() {
+            let uv = m.project(p).unwrap();
+            let x = (uv[0] * w as f32).floor() as usize;
+            let y = (uv[1] * h as f32).floor() as usize;
+            assert!(matches!(m.semantic[y * w + x], GROUND | VEGETATION));
+        }
+        let no_ground = DepthMap::parse(&fixture(VEGETATION), 42).unwrap();
+        assert!(
+            no_ground.ambient_habitat().is_empty(),
+            "trees alone must never imply unseen ground"
+        );
     }
     #[test]
     fn actual_lighthouse_depth_targeted_contacts() {

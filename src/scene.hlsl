@@ -19,6 +19,25 @@ Texture2D thinSnow:register(t10),mediumSnow:register(t11),overcastSnow:register(
 Texture2D thinOvercast:register(t14),mediumOvercast:register(t15),thinNight:register(t16),mediumNight:register(t17);
 Texture2D overcastClear:register(t18),winterCloud:register(t19),winterNight:register(t20),snowSky:register(t21);
 Texture2D<float> sceneDepth:register(t22),sceneDepthB:register(t23);
+// Final pass on the settings swap chain only. Black is the transparent
+// background of the DirectWrite control surface. Keep particles below it.
+Texture2D controls:register(t24);
+float4 previewPS(float4 pos:SV_Position):SV_Target {
+ float3 c=controls.Load(int3(pos.xy,0)).bgr;
+ float fade=smoothstep(.50,1.,pos.y/size.y)*.69;
+ float transition=saturate(-1.-frame)*.24;
+ float coverage=1.;
+ if(c.r<c.g && c.g<c.b && c.b<.44){
+   coverage=saturate(c.b/.36);
+   c/=max(.001,coverage);
+ }
+ // Neutral white labels are antialiased against black.
+ if(max(abs(c.r-c.g),abs(c.b-c.g))<.012) {coverage=c.g;c=1.;}
+ float a=coverage+(fade+transition*(1.-fade))*(1.-coverage);
+ float3 tint=lerp(float3(.025,.065,.14),float3(.95,.97,1.),transition);
+ float3 bg=tint*fade+float3(.95,.97,1.)*transition*(1.-fade);
+ return float4((c*coverage+bg*(1.-coverage))/max(.001,a),a);
+}
 SamplerState s;
 float4 vs(uint id:SV_VertexID):SV_Position{return float4(id==2?3:-1,id==1?3:-1,0,1);}
 float hash(float2 p){
