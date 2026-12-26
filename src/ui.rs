@@ -709,6 +709,7 @@ impl Panel {
         }
         let preview = self.preview.as_mut().ok_or("预览不可用")?;
         (preview.layers, self.thumbs) = prepare_scene(preview, &data)?;
+        preview.reset_weather_for_scene();
         self.candidate = Some(data);
         Ok(())
     }

@@ -1,7 +1,10 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #![windows_subsystem = "windows"]
 mod accent;
+mod depth;
 mod desktop;
+#[cfg(test)]
+mod distribution_qa;
 mod model;
 mod moon;
 mod particles;
@@ -343,6 +346,7 @@ impl Screen {
 
     fn apply(&mut self, scene: ui::PreparedScene) {
         (self.gpu.layers, self.thumbs) = scene;
+        self.gpu.reset_weather_for_scene();
         self.layers_changed = true;
     }
 }
@@ -476,11 +480,19 @@ unsafe fn run(
     mut restarting: Option<(std::path::PathBuf, u32)>,
 ) -> Result<(), String> {
     let mut cfg = if probe {
-        Config {
+        // Probe is explicitly diagnostic, never loads or overrides the user's config.
+        let mut cfg = Config {
             fps: 60,
             scale: 100,
             ..Default::default()
+        };
+        if let Ok(id) = std::env::var("ATMOSPHERE_PROBE_SCENE")
+            && let Some(b) = pack::builtin(&id)
+        {
+            cfg.common = Scene::preset(13);
+            cfg.common.package = b.id.into();
         }
+        cfg
     } else {
         Config::load()
     };
@@ -984,6 +996,55 @@ unsafe fn app() -> Result<(), String> {
     CloseHandle(mutex);
     result
 }
+
+#[cfg(test)]
+fn depth_demo_params(mode: &str, t: f32) -> [f32; 32] {
+    let mut p = [0.; 32];
+    p[2] = t;
+    p[3] = 1.;
+    p[4] = 1.;
+    p[14] = 1.15;
+    p[22] = -1.;
+    p[25] = 1.;
+    match mode {
+        "spring" => {
+            p[5] = 1.;
+            p[6] = 0.;
+            p[31] = 4.;
+            p[12] = 1.;
+        }
+        "rain" => {
+            p[12] = 6.;
+            p[13] = 2.;
+            p[10] = 0.25;
+            p[29] = 0.8;
+            p[0] = 0.65;
+            p[1] = 0.35;
+        }
+        "snow" => {
+            p[7] = 1.;
+            p[12] = 10.;
+            p[13] = 2.;
+            p[10] = 0.22;
+            p[29] = 0.7;
+            p[0] = 0.6;
+        }
+        _ => {
+            p[6] = 1.;
+            p[31] = 14.;
+            p[12] = 1.;
+        }
+    }
+    p
+}
+#[cfg(test)]
+fn real_lighthouse_depth() -> depth::DepthMap {
+    let (m, _) = pack::parse(pack::LIGHTHOUSE).unwrap();
+    let (blob, crc) =
+        pack::depth_attachment(pack::LIGHTHOUSE, &m).expect("built-in has true no-snow depth");
+    depth::DepthMap::parse(blob, crc).unwrap()
+}
+
 fn main() {
     unsafe {
         if let Err(e) = app() {

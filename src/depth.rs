@@ -1,0 +1,595 @@
+//! Isolated visible-surface depth sidecar, ATDP version 1 (raw, bounded).
+//! Geometry is sampled at pixel centers; this cannot represent hidden/back faces.
+//! The CRC binds this file to the exact original scene pack, not a guessed scene name.
+pub type Vec3 = [f32; 3];
+const MAGIC: &[u8; 8] = b"ATDP\x01\0\0\0";
+const HEADER: usize = 96;
+const MAX_PIXELS: usize = 3840 * 2160;
+const MAX_SWEEP_CELLS: usize = 900;
+pub const UNKNOWN: u8 = 0;
+#[cfg(test)]
+pub const VEGETATION: u8 = 1;
+pub const GROUND: u8 = 2;
+pub const BUILDING: u8 = 3;
+pub const WATER: u8 = 4;
+pub const ROCK: u8 = 5;
+pub const GLASS: u8 = 6;
+
+#[derive(Clone)]
+pub struct DepthMap {
+    pub width: u32,
+    pub height: u32,
+    pub near: f32,
+    pub far: f32,
+    pub codes: Vec<u16>,
+    pub semantic: Vec<u8>,
+    fx: f32,
+    fy: f32,
+    cx: f32,
+    cy: f32,
+    camera: [[f32; 4]; 3],
+    lut: Vec<f32>,
+    log_range: f32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Contact {
+    pub position: Vec3,
+    pub normal: Vec3,
+    pub class: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContactKind {
+    Leaf,
+    Petal,
+    Rain,
+    Snow,
+}
+
+#[derive(Clone, Copy)]
+struct Triangle {
+    a: Vec3,
+    u: Vec3,
+    v: Vec3,
+    n: Vec3,
+    class: u8,
+}
+
+fn add(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn mul(a: Vec3, s: f32) -> Vec3 {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn dot(a: Vec3, b: Vec3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn length(a: Vec3) -> f32 {
+    dot(a, a).sqrt()
+}
+
+impl DepthMap {
+    pub fn parse(bytes: &[u8], scene_crc: u32) -> Result<Self, String> {
+        if bytes.len() < HEADER || &bytes[..8] != MAGIC {
+            return Err("depth sidecar magic/version".into());
+        }
+        let uint = |i: usize| u32::from_le_bytes(bytes[i..i + 4].try_into().unwrap());
+        let float = |i: usize| f32::from_bits(uint(i));
+        let (width, height) = (uint(8), uint(12));
+        let count = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or("depth size overflow")?;
+        if width < 2
+            || height < 2
+            || width > 3840
+            || height > 2160
+            || count > MAX_PIXELS
+            || width as u64 * 9 != height as u64 * 16
+            || bytes.len() != HEADER + count * 3
+        {
+            return Err("depth dimensions or raw payload size mismatch".into());
+        }
+        if uint(16) != scene_crc {
+            return Err("depth scene CRC mismatch".into());
+        }
+        // Check the calibration and payload, not just image samples.
+        if crc32fast::hash(&bytes[24..]) != uint(20) {
+            return Err("depth payload/calibration CRC mismatch".into());
+        }
+        let (near, far, fx, fy, cx, cy) = (
+            float(24),
+            float(28),
+            float(32),
+            float(36),
+            float(40),
+            float(44),
+        );
+        if ![near, far, fx, fy, cx, cy].iter().all(|v| v.is_finite())
+            || !(0.001..=10.).contains(&near)
+            || far <= near
+            || far > 1e6
+            || fx < width as f32 * 0.1
+            || fx > width as f32 * 10.
+            || fy < height as f32 * 0.1
+            || fy > height as f32 * 10.
+            || cx < 0.
+            || cy < 0.
+            || cx > width as f32
+            || cy > height as f32
+        {
+            return Err("invalid depth calibration".into());
+        }
+        let mut camera = [[0.; 4]; 3];
+        for (i, row) in camera.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = float(48 + (i * 4 + j) * 4);
+            }
+        }
+        if !camera
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite() && v.abs() < 1e6)
+        {
+            return Err("invalid camera transform".into());
+        }
+        let [r0, r1, r2] = camera.map(|r| [r[0], r[1], r[2]]);
+        if [r0, r1, r2]
+            .iter()
+            .any(|r| (dot(*r, *r) - 1.).abs() > 0.002)
+            || dot(r0, r1).abs() > 0.002
+            || dot(r1, r2).abs() > 0.002
+            || dot(r2, r0).abs() > 0.002
+            || (dot(cross(r0, r1), r2) - 1.).abs() > 0.005
+        {
+            return Err("camera transform is not a rigid right-handed rotation".into());
+        }
+        let codes: Vec<u16> = bytes[HEADER..HEADER + count * 2]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|v| u16::from_le_bytes([v[0], v[1]]))
+            .collect();
+        let semantic = bytes[HEADER + count * 2..].to_vec();
+        // 65535 denotes missing visible geometry, not necessarily sky.
+        if semantic
+            .iter()
+            .zip(&codes)
+            .any(|(&s, &d)| s > GLASS || (d == 65535 && s != UNKNOWN))
+            || !codes.iter().any(|&d| d < 65535)
+        {
+            return Err("invalid semantic or missing all valid depths".into());
+        }
+        let log_range = (far / near).ln();
+        let lut = (0..=65534)
+            .map(|q| near * (log_range * q as f32 / 65534.).exp())
+            .collect();
+        Ok(Self {
+            width,
+            height,
+            near,
+            far,
+            codes,
+            semantic,
+            fx,
+            fy,
+            cx,
+            cy,
+            camera,
+            lut,
+            log_range,
+        })
+    }
+
+    pub fn encode_z(&self, z: f32) -> f32 {
+        if !z.is_finite() || z <= 0. {
+            return 0.;
+        }
+        (((z / self.near).ln() / self.log_range).clamp(0., 1.) * (65534. / 65535.)).max(1. / 65535.)
+    }
+
+    pub fn decode(&self, q: u16) -> Option<f32> {
+        self.lut.get(q as usize).copied()
+    }
+
+    pub fn unproject(&self, uv: [f32; 2], z: f32) -> Vec3 {
+        let local = [
+            (uv[0] * self.width as f32 - self.cx) * z / self.fx,
+            -(uv[1] * self.height as f32 - self.cy) * z / self.fy,
+            -z,
+        ];
+        self.camera.map(|r| dot([r[0], r[1], r[2]], local) + r[3])
+    }
+    pub fn project(&self, p: Vec3) -> Option<[f32; 3]> {
+        let d = sub(p, self.camera.map(|r| r[3]));
+        let local: [f32; 3] = std::array::from_fn(|i| dot(d, self.camera.map(|r| r[i])));
+        let z = -local[2];
+        if !z.is_finite() || z < self.near || z > self.far {
+            return None;
+        }
+        let uv = [
+            (self.cx + self.fx * local[0] / z) / self.width as f32,
+            (self.cy - self.fy * local[1] / z) / self.height as f32,
+            z,
+        ];
+        uv.iter().all(|v| v.is_finite()).then_some(uv)
+    }
+    pub fn screen_to_uv(screen: [f32; 2], viewport: [f32; 2]) -> [f32; 2] {
+        let a = viewport[0] / viewport[1] * 9. / 16.;
+        [
+            0.5 + (screen[0] / viewport[0] - 0.5) * a.min(1.) / 1.035,
+            0.5 + (screen[1] / viewport[1] - 0.5) * (1. / a).min(1.) / 1.035,
+        ]
+    }
+    pub fn uv_to_screen(uv: [f32; 2], viewport: [f32; 2]) -> [f32; 2] {
+        let a = viewport[0] / viewport[1] * 9. / 16.;
+        [
+            (0.5 + (uv[0] - 0.5) * 1.035 / a.min(1.)) * viewport[0],
+            (0.5 + (uv[1] - 0.5) * 1.035 / (1. / a).min(1.)) * viewport[1],
+        ]
+    }
+    fn sample(&self, x: usize, y: usize) -> Option<(Vec3, f32, u8)> {
+        let i = y * self.width as usize + x;
+        let z = self.decode(self.codes[i])?;
+        Some((
+            self.unproject(
+                [
+                    (x as f32 + 0.5) / self.width as f32,
+                    (y as f32 + 0.5) / self.height as f32,
+                ],
+                z,
+            ),
+            z,
+            self.semantic[i],
+        ))
+    }
+    fn triangle(&self, x: usize, y: usize, second: bool) -> Option<Triangle> {
+        let (a, za, ca) = if second {
+            self.sample(x + 1, y + 1)?
+        } else {
+            self.sample(x, y)?
+        };
+        if !matches!(ca, GROUND | BUILDING | WATER | ROCK) {
+            return None;
+        }
+        let (b, _, cb) = if second {
+            self.sample(x, y + 1)?
+        } else {
+            self.sample(x + 1, y)?
+        };
+        let (c, _, cc) = if second {
+            self.sample(x + 1, y)?
+        } else {
+            self.sample(x, y + 1)?
+        };
+        if ca != cb || ca != cc {
+            return None;
+        }
+        let u = sub(b, a);
+        let v = sub(c, a);
+        if length(u).max(length(v)).max(length(sub(b, c))) >= 2.5f32.min(8. * za / self.fx) {
+            return None;
+        }
+        let mut n = cross(u, v);
+        let area = length(n);
+        if area < 1e-10 {
+            return None;
+        }
+        n = mul(n, if n[2] < 0. { -1. / area } else { 1. / area });
+        if n[2] <= 0.12 {
+            return None;
+        }
+        Some(Triangle {
+            a,
+            u,
+            v,
+            n,
+            class: ca,
+        })
+    }
+    fn bounds(&self, a: Vec3, b: Vec3, pad: i32) -> Option<(usize, usize, usize, usize)> {
+        let aa = self.project(a)?;
+        let bb = self.project(b)?;
+        let axis = |i: usize, dim: u32| {
+            let lo = ((aa[i].min(bb[i]) * dim as f32).floor() as i32)
+                .saturating_sub(pad)
+                .max(0);
+            let hi = ((aa[i].max(bb[i]) * dim as f32).ceil() as i32)
+                .saturating_add(pad)
+                .min(dim as i32 - 2);
+            (lo, hi)
+        };
+        let (x0, x1) = axis(0, self.width);
+        let (y0, y1) = axis(1, self.height);
+        if x1 < x0 || y1 < y0 || (x1 - x0 + 1) as usize * (y1 - y0 + 1) as usize > MAX_SWEEP_CELLS {
+            return None;
+        }
+        Some((x0 as usize, x1 as usize, y0 as usize, y1 as usize))
+    }
+    pub fn swept(&self, a: Vec3, b: Vec3) -> Option<Contact> {
+        let (x0, x1, y0, y1) = self.bounds(a, b, 2)?;
+        let d = sub(b, a);
+        let mut best = 1.00001;
+        let mut hit = None;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                for second in [false, true] {
+                    let Some(t) = self.triangle(x, y, second) else {
+                        continue;
+                    };
+                    // Never turn a mere screen-space depth crossing into a hit.
+                    if dot(t.n, d) >= -1e-6 {
+                        continue;
+                    }
+                    let h = cross(d, t.v);
+                    let det = dot(t.u, h);
+                    if det.abs() < 1e-9 {
+                        continue;
+                    }
+                    let inv = 1. / det;
+                    let s = sub(a, t.a);
+                    let u = dot(s, h) * inv;
+                    let q = cross(s, t.u);
+                    let v = dot(d, q) * inv;
+                    let tau = dot(t.v, q) * inv;
+                    if u >= -1e-5
+                        && v >= -1e-5
+                        && u + v <= 1.00001
+                        && (1e-5..=1.).contains(&tau)
+                        && tau < best
+                    {
+                        best = tau;
+                        hit = Some(Contact {
+                            position: add(a, mul(d, tau)),
+                            normal: t.n,
+                            class: t.class,
+                        });
+                    }
+                }
+            }
+        }
+        hit
+    }
+    fn support(&self, p: Vec3, old: &Contact) -> Option<Contact> {
+        let (x0, x1, y0, y1) = self.bounds(p, p, 3)?;
+        let mut best = 0.22;
+        let mut hit = None;
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                for second in [false, true] {
+                    let Some(t) = self.triangle(x, y, second) else {
+                        continue;
+                    };
+                    if t.class != old.class || dot(t.n, old.normal) <= 0.67 {
+                        continue;
+                    }
+                    let dist = dot(sub(p, t.a), t.n);
+                    if dist.abs() >= best {
+                        continue;
+                    }
+                    let s = sub(sub(p, t.a), mul(t.n, dist));
+                    let uu = dot(t.u, t.u);
+                    let vv = dot(t.v, t.v);
+                    let uv = dot(t.u, t.v);
+                    let su = dot(s, t.u);
+                    let sv = dot(s, t.v);
+                    let den = uu * vv - uv * uv;
+                    if den < 1e-15 {
+                        continue;
+                    }
+                    let u = (vv * su - uv * sv) / den;
+                    let v = (uu * sv - uv * su) / den;
+                    if u >= -0.03 && v >= -0.03 && u + v <= 1.03 {
+                        best = dist.abs();
+                        hit = Some(Contact {
+                            position: sub(p, mul(t.n, dist)),
+                            normal: t.n,
+                            class: t.class,
+                        });
+                    }
+                }
+            }
+        }
+        hit
+    }
+    /// Update a limited-lifetime attachment. False means it lost the visible support.
+    /// Water only supports floating leaves/petals; rain and snow terminate.
+    pub fn advance_contact(
+        &self,
+        c: &mut Contact,
+        v: &mut Vec3,
+        kind: ContactKind,
+        dt: f32,
+    ) -> bool {
+        if kind == ContactKind::Snow || (c.class == WATER && kind == ContactKind::Rain) {
+            return false;
+        }
+        if !dt.is_finite() || dt <= 0. {
+            return true;
+        }
+        let dt = dt.min(0.05);
+        let n = c.normal;
+        let g = if c.class == WATER {
+            [0.12, 0.04, 0.]
+        } else {
+            [0., 0., -9.81]
+        };
+        let gravity_tangent = sub(g, mul(n, dot(g, n)));
+        let friction = if kind == ContactKind::Rain { 4. } else { 2.6 };
+        let max_speed = if kind == ContactKind::Rain {
+            1.25
+        } else if c.class == WATER {
+            0.15
+        } else {
+            0.8
+        };
+        // Flat ground is stable instead of perpetually jittering.
+        if c.class != WATER
+            && n[2]
+                > if kind == ContactKind::Rain {
+                    0.985
+                } else {
+                    0.94
+                }
+        {
+            *v = [0.; 3];
+            return true;
+        }
+        *v = mul(
+            add(sub(*v, mul(n, dot(*v, n))), mul(gravity_tangent, dt * 0.45)),
+            (-friction * dt).exp(),
+        );
+        let speed = length(*v);
+        if speed > max_speed {
+            *v = mul(*v, max_speed / speed);
+        }
+        let p = add(c.position, mul(*v, dt));
+        if let Some(next) = self.support(p, c) {
+            *c = next;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(class: u8) -> Vec<u8> {
+        let (w, h) = (160u32, 90u32);
+        let count = (w * h) as usize;
+        let mut b = Vec::with_capacity(HEADER + count * 3);
+        b.extend_from_slice(MAGIC);
+        for v in [w, h, 42, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let (near, far) = (0.05f32, 100000f32);
+        for v in [
+            near, far, 120., 120., 80., 45., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 10.,
+        ] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        let code = ((10. / near).ln() / (far / near).ln() * 65534.).round() as u16;
+        for _ in 0..count {
+            b.extend_from_slice(&code.to_le_bytes());
+        }
+        b.extend(std::iter::repeat_n(class, count));
+        let crc = crc32fast::hash(&b[24..]);
+        b[20..24].copy_from_slice(&crc.to_le_bytes());
+        b
+    }
+    #[test]
+    fn parse_rejects_wrong_scene_corrupt_size_calibration() {
+        let b = fixture(GROUND);
+        assert!(DepthMap::parse(&b, 42).is_ok());
+        assert!(DepthMap::parse(&b, 43).is_err());
+        assert!(DepthMap::parse(&b[..b.len() - 1], 42).is_err());
+        let mut q = b.clone();
+        q[32] ^= 1;
+        assert!(DepthMap::parse(&q, 42).is_err());
+        let mut q = b;
+        q[24..28].copy_from_slice(&f32::NAN.to_le_bytes());
+        let crc = crc32fast::hash(&q[24..]);
+        q[20..24].copy_from_slice(&crc.to_le_bytes());
+        assert!(DepthMap::parse(&q, 42).is_err());
+    }
+    #[test]
+    fn project_roundtrip_crop_and_real_sweep() {
+        let d = DepthMap::parse(&fixture(GROUND), 42).unwrap();
+        for size in [[1920., 1080.], [3440., 1440.], [390., 844.]] {
+            let at = [size[0] * 0.77, size[1] * 0.32];
+            let uv = DepthMap::screen_to_uv(at, size);
+            let sc = DepthMap::uv_to_screen(uv, size);
+            assert!((sc[0] - at[0]).abs() < 0.001 && (sc[1] - at[1]).abs() < 0.001);
+            let p = d.unproject(uv, 8.);
+            let q = d.project(p).unwrap();
+            assert!((uv[0] - q[0]).abs() < 1e-6 && (uv[1] - q[1]).abs() < 1e-6);
+        }
+        let c = d.swept([0., 0., 1.], [0., 0., -1.]).unwrap();
+        assert!(c.position[2].abs() < 0.003);
+        assert_eq!(c.class, GROUND);
+        assert!(c.normal[2] > 0.999);
+        assert!(d.swept([0., 0., -1.], [0., 0., 1.]).is_none());
+        assert!(d.swept([0., 0., -2.], [0., 0., -1.]).is_none());
+        let mut c = c;
+        let mut v = [1., 1., 1.];
+        assert!(d.advance_contact(&mut c, &mut v, ContactKind::Leaf, 0.016));
+        assert_eq!(v, [0., 0., 0.]);
+    }
+    #[test]
+    fn water_and_unknown_rules() {
+        let d = DepthMap::parse(&fixture(WATER), 42).unwrap();
+        let mut c = d.swept([0., 0., 1.], [0., 0., -1.]).unwrap();
+        let mut v = [0.; 3];
+        assert!(!d.advance_contact(&mut c, &mut v, ContactKind::Rain, 0.016));
+        assert!(!d.advance_contact(&mut c, &mut v, ContactKind::Snow, 0.016));
+        assert!(d.advance_contact(&mut c, &mut v, ContactKind::Petal, 0.016));
+        assert!(v[0] > 0.);
+        let d = DepthMap::parse(&fixture(VEGETATION), 42).unwrap();
+        assert!(d.swept([0., 0., 1.], [0., 0., -1.]).is_none());
+    }
+    #[test]
+    fn actual_lighthouse_depth_targeted_contacts() {
+        let d = crate::real_lighthouse_depth();
+        assert_eq!((d.width, d.height), (960, 540));
+        assert_eq!(d.codes.iter().filter(|&&q| q < 65535).count(), 262933);
+        let mut tests = Vec::new();
+        for class in [GROUND, BUILDING, WATER, ROCK] {
+            let mut count = 0;
+            for y in (0..d.height as usize - 1).step_by(7) {
+                for x in (0..d.width as usize - 1).step_by(7) {
+                    let Some(t) = d.triangle(x, y, false) else {
+                        continue;
+                    };
+                    if t.class != class || t.n[2] < 0.35 {
+                        continue;
+                    }
+                    let p = add(t.a, mul(add(t.u, t.v), 1. / 3.));
+                    let a = add(p, [0., 0., 0.06]);
+                    let b = sub(p, [0., 0., 0.06]);
+                    // A deliberately targeted trajectory intersects the real visible triangle.
+                    let Some(c) = d.swept(a, b) else {
+                        panic!("missed true target {x},{y} class{class}");
+                    };
+                    if c.class != class || length(sub(c.position, p)) > 0.005 {
+                        continue;
+                    }
+                    tests.push((a, b, c));
+                    count += 1;
+                    if count == 8 {
+                        break;
+                    }
+                }
+                if count == 8 {
+                    break;
+                }
+            }
+            assert_eq!(count, 8, "class {class}");
+        }
+        assert_eq!(tests.len(), 32);
+        let mut durations = Vec::with_capacity(300);
+        for _ in 0..300 {
+            let start = std::time::Instant::now();
+            for &(a, b, _) in &tests {
+                std::hint::black_box(d.swept(a, b).unwrap());
+            }
+            durations.push(start.elapsed().as_secs_f64() * 1000.);
+        }
+        durations.sort_by(f64::total_cmp);
+        eprintln!(
+            "32 real targeted sweeps p50={:.4} p95={:.4} p99={:.4} ms; optimized module only, no D3D",
+            durations[150], durations[285], durations[297]
+        );
+    }
+}

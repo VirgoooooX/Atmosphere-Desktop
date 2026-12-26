@@ -18,16 +18,36 @@ fn main() {
             .max()
             .unwrap_or_else(|| panic!("Windows SDK tool {name} not found"))
     };
-    let res = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("app.res");
+    // Keep the PE version resource, UI, CLI and updater on the same Cargo version.
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let version = env::var("CARGO_PKG_VERSION").unwrap();
+    let parts = ["MAJOR", "MINOR", "PATCH"].map(|part| {
+        env::var(format!("CARGO_PKG_VERSION_{part}"))
+            .unwrap()
+            .parse::<u16>()
+            .expect("PE version component must fit u16")
+    });
+    fs::write(
+        out_dir.join("atmosphere_version.h"),
+        format!(
+            "#define ATMOSPHERE_VERSION_NUM {},{},{},0\n#define ATMOSPHERE_VERSION_STR \"{}\"\n",
+            parts[0], parts[1], parts[2], version
+        ),
+    )
+    .unwrap();
+    let res = out_dir.join("app.res");
     assert!(
         Command::new(sdk_tool("rc.exe"))
-            .args(["/nologo", "/fo"])
+            .args(["/nologo", "/I"])
+            .arg(&out_dir)
+            .arg("/fo")
             .arg(&res)
             .arg("app.rc")
             .status()
             .unwrap()
             .success(),
-        "Failed to compile the application icon"
+        "Failed to compile the application resources"
     );
     println!("cargo:rustc-link-arg={}", res.display());
     let compiler = env::var_os("FXC")

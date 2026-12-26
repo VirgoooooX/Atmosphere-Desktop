@@ -181,6 +181,429 @@ impl Drop {
     }
 }
 type Sprite = [f32; 8];
+
+fn depth_jitter(i: usize, group: usize) -> f32 {
+    let mut x = (i as u32)
+        .wrapping_mul(0x9e3779b9)
+        .wrapping_add((group as u32 + 1).wrapping_mul(0x85ebca6b));
+    x ^= x >> 16;
+    x = x.wrapping_mul(0x7feb352d);
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x846ca68b);
+    x ^= x >> 16;
+    (x >> 8) as f32 / 16777216.
+}
+struct Distribution<'a> {
+    leaf_size_v21: bool,
+    rain_rank: &'a [f32],
+    snow: &'a [[f32; 10]],
+    leaf_layers: &'a [u8],
+    snow_far: usize,
+    snow_mid: usize,
+    snow_near: usize,
+    leaf_near: usize,
+    leaf_far: usize,
+    leaf_mid: usize,
+}
+impl Distribution<'_> {
+    // In a snow-covered version without an authored snow-depth attachment,
+    // retain V2.1 foreground snow appearance, but do not infer occlusion or
+    // collision. Additional foreground assignments compensate for the absence
+    // of actual occlusion. The selected cohorts are stable; easing snow cover
+    // gradually fades extra sprites through the near/far shape transition.
+    fn optical_snow(&self, i: usize, s: &mut Sprite, mix: f32) {
+        let Some(flake) = self.snow.get(i) else {
+            return;
+        };
+        let layer = flake[9] as usize;
+        if self.snow_near == 0 || layer > 1 {
+            return;
+        }
+        let (n, k, base_n) = if layer == 0 {
+            (
+                self.snow_far,
+                i,
+                (self.snow_far as f32 * 0.12).round() as usize,
+            )
+        } else {
+            (
+                self.snow_mid,
+                i.saturating_sub(self.snow_far),
+                (self.snow_mid as f32 * 0.28).round() as usize,
+            )
+        };
+        if n == 0 || k >= n {
+            return;
+        }
+        let spread = |i: usize, n: usize, m: usize| n > 0 && (i + 1) * m / n != i * m / n;
+        let base = spread(k, n, base_n);
+        let target = (self.snow.len() + 1) / 3;
+        let far_base = (self.snow_far as f32 * 0.12).round() as usize;
+        let mid_base = (self.snow_mid as f32 * 0.28).round() as usize;
+        let needed = target.saturating_sub(self.snow_near + far_base + mid_base);
+        // Keep the old true-depth foreground cohort as a subset, then distribute
+        // the remaining promotions to equalize the residual distant pools.
+        let far_remaining = self.snow_far.saturating_sub(far_base);
+        let mid_remaining = self.snow_mid.saturating_sub(mid_base);
+        let far_extra = ((far_remaining as i64 - mid_remaining as i64 + needed as i64) / 2)
+            .clamp(0, needed as i64) as usize;
+        let extra = if layer == 0 {
+            far_extra
+        } else {
+            needed - far_extra
+        };
+        let rank = k - k * base_n / n;
+        let alternate = !base && spread(rank, n - base_n, extra);
+        let amount = if base {
+            1.
+        } else if alternate {
+            let phase = depth_jitter(i, 1) * 0.55;
+            let t = ((mix - phase) / 0.45).clamp(0., 1.);
+            t * t * (3. - 2. * t)
+        } else {
+            0.
+        };
+        if amount <= 0. {
+            return;
+        }
+        let original = s[2];
+        let near = (original * if layer == 0 { 2.35 } else { 1.55 }).min(17.);
+        s[2] = original + (near - original) * amount;
+        s[3] = s[2];
+        if amount >= 0.5 {
+            s[5] = -3.;
+            s[6] *= 0.48 * (amount * 2. - 1.);
+        } else {
+            s[6] *= 1. - amount * 2.;
+        }
+    }
+
+    fn assigned(&self, group: usize, i: usize, s: &mut Sprite) -> Option<f32> {
+        let j = depth_jitter(i, group);
+        let original = [s[2], s[3]];
+        let z = match group {
+            0 => {
+                let d = *self.rain_rank.get(i)?;
+                // Existing size/velocity quantile authored by the weather generator.
+                // Only distance changes, never line brightness, width or motion.
+                if d > 0.74 {
+                    2.8 + 3.0 * j
+                } else if d > 0.40 {
+                    8. + 20. * j
+                } else {
+                    38. + 57. * j
+                }
+            }
+            1 => {
+                let layer = self.snow.get(i)?[9] as usize;
+                // Allocate the same total pool against the measured visibility loss:
+                // foreground ~70 at medium snow, not the old twelve. Far and mid
+                // retain more raw particles because real geometry obscures them.
+                let far_extra = (self.snow_far as f32 * 0.12).round() as usize;
+                let mid_extra = (self.snow_mid as f32 * 0.28).round() as usize;
+                let spread = |k: usize, n: usize, m: usize| n > 0 && (k + 1) * m / n != k * m / n;
+                let mid_i = i.saturating_sub(self.snow_far);
+                let promote = self.snow_near > 0
+                    && ((layer == 0 && spread(i, self.snow_far, far_extra))
+                        || (layer == 1 && spread(mid_i, self.snow_mid, mid_extra)));
+                if promote {
+                    // Soft foreground flakes retain their original trajectories.
+                    // Convert a selected source cohort once per spawn slot; no extra
+                    // particles or alpha gain and no position-conditioned snapping.
+                    s[5] = -3.;
+                    s[2] = (s[2] * if layer == 0 { 2.35 } else { 1.55 }).min(17.);
+                    s[3] = s[2];
+                    s[6] *= 0.48;
+                    2.6 + 2.8 * j
+                } else {
+                    match layer {
+                        0 => 48. + 47. * j,
+                        1 => 12. + 17. * j,
+                        _ => 1.7 + 2.3 * j,
+                    }
+                }
+            }
+            2 => {
+                let layer = *self.leaf_layers.get(i)?;
+                let petal = s[5] == -9.;
+                let ordinal =
+                    i.saturating_sub(self.leaf_layers.len().saturating_sub(self.leaf_near));
+                // Autumn near layer has large leaves; move only alternating near
+                // originals into genuine mid distance, optically reduce their size.
+                // Spring petal size remains the approved narrow range.
+                let mid_ordinal = i.saturating_sub(self.leaf_far);
+                if layer == 2 && !petal && ordinal != 0 {
+                    // Only one original extra-large leaf stays foreground. The
+                    // others become medium leaves, reducing near visual dominance.
+                    s[2] *= 0.52;
+                    s[3] *= 0.52;
+                    10. + 12. * j
+                } else if layer == 1 && mid_ordinal.is_multiple_of(if petal { 4 } else { 2 }) {
+                    // Normal medium-size leaves or petals also cross the near
+                    // space; near count is balanced but no large-leaf flood.
+                    if !petal {
+                        s[2] *= 0.72;
+                        s[3] *= 0.72;
+                    }
+                    2.8 + 2.8 * j
+                } else if layer == 1 && petal && mid_ordinal + 1 == self.leaf_mid {
+                    32. + 13. * j
+                } else {
+                    match layer {
+                        0 => {
+                            if !petal {
+                                s[2] *= 1.15;
+                                s[3] *= 1.15;
+                            }
+                            32. + 25. * j
+                        }
+                        1 => {
+                            if !petal {
+                                s[2] *= 0.83;
+                                s[3] *= 0.83;
+                            }
+                            9. + 12. * j
+                        }
+                        _ => {
+                            if !petal {
+                                s[2] *= 0.85;
+                                s[3] *= 0.85;
+                            }
+                            2.5 + 2.8 * j
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        };
+        if group == 2 && self.leaf_size_v21 && s[5] == -10. {
+            // Restore the independent biological size sample by removing the
+            // generator's original layer scale, then apply smooth bounded
+            // perspective to the already-balanced distance. No arbitrary quota
+            // for large leaves: every original leaf has its own physical size.
+            let serial_layer = *self.leaf_layers.get(i)? as usize;
+            let near_limit = 0.88 + 0.12 * ((z - 6.) / 6.).clamp(0., 1.);
+            let factor = near_limit * 1.18 / (1. + z / 23.).powf(0.7);
+            let scale = factor / [0.48, 0.92, 1.52][serial_layer];
+            s[2] = original[0] * scale;
+            s[3] = original[1] * scale;
+        }
+        Some(z)
+    }
+}
+
+#[derive(Default)]
+struct ContactTrack {
+    last: Option<([f32; 2], f32)>,
+    contact: Option<crate::depth::Contact>,
+    velocity: [f32; 3],
+    age: f32,
+    expired: bool,
+    released: Option<([f32; 3], [f32; 3], f32)>,
+}
+
+#[derive(Default)]
+struct SurfaceParticles {
+    tracks: [Vec<ContactTrack>; 3],
+    hits: u64,
+    slides: u64,
+    peak: usize,
+}
+
+impl SurfaceParticles {
+    fn apply(
+        &mut self,
+        map: &crate::depth::DepthMap,
+        batch: &mut [Sprite],
+        depths: &mut Vec<f32>,
+        viewport: [f32; 2],
+        dt: f32,
+        distribution: Option<&Distribution>,
+    ) {
+        use crate::depth::{ContactKind, DepthMap};
+        depths.resize(batch.len(), -1.);
+        let mut counts = [0usize; 3];
+        let mut occupied = self
+            .tracks
+            .iter()
+            .flat_map(|v| v.iter())
+            .filter(|t| t.contact.is_some() || t.released.is_some())
+            .count();
+        for (index, s) in batch.iter_mut().enumerate() {
+            let tile = s[5] as i32;
+            let group = match tile {
+                -1 => 0,
+                -2 | -3 => 1,
+                -9 | -10 => 2,
+                _ => continue,
+            };
+            let i = counts[group];
+            counts[group] += 1;
+            // Botanical mid/far layers intentionally stay closer than precipitation.
+            // Fixed deterministic assignment, independent of original opacity/size RNG.
+            let legacy_z = match group {
+                0 if i % 12 == 0 => [6., 12., 40., 55., 18., 28., 80.][(i / 12) % 7],
+                0 => [90., 28., 1.5, 28., 90., 28., 1.5][i % 7],
+                1 if tile == -3 => 1.5,
+                1 => {
+                    if i % 2 == 0 {
+                        90.
+                    } else {
+                        28.
+                    }
+                }
+                _ => [55., 12., 18., 1.5, 38., 9., 24.][i % 7],
+            };
+            let z = distribution
+                .and_then(|d| d.assigned(group, i, s))
+                .unwrap_or(legacy_z);
+            depths[index] = map.encode_z(z);
+            if z <= 1.5 {
+                continue;
+            }
+            // Finite, sparse interaction pool. All other particles are visibility-only.
+            if (group == 0 && i % 12 != 0) || (group == 1 && i % 8 != 0) {
+                continue;
+            }
+            if self.tracks[group].len() <= i {
+                self.tracks[group].resize_with(i + 1, ContactTrack::default);
+            }
+            let track = &mut self.tracks[group][i];
+            let tip = if group == 0 {
+                [
+                    s[0] - s[4].sin() * s[3] * 0.5,
+                    s[1] + s[4].cos() * s[3] * 0.5,
+                ]
+            } else {
+                [s[0], s[1]]
+            };
+            let uv = DepthMap::screen_to_uv(tip, viewport);
+            let previous = track.last.replace((uv, z));
+            let wrapped = previous.is_some_and(|(p, z0)| {
+                (p[0] - uv[0]).abs() > 0.15 || (p[1] - uv[1]).abs() > 0.18 || z0 != z
+            });
+            if wrapped || previous.is_none() {
+                if track.contact.take().is_some() || track.released.take().is_some() {
+                    occupied = occupied.saturating_sub(1);
+                }
+                track.expired = false;
+                track.age = 0.;
+            }
+            if track.expired {
+                s[6] = 0.;
+                continue;
+            }
+            let kind = match tile {
+                -1 => ContactKind::Rain,
+                -2 | -3 => ContactKind::Snow,
+                -9 => ContactKind::Petal,
+                _ => ContactKind::Leaf,
+            };
+            if let Some((mut pos, mut vel, elapsed)) = track.released.take() {
+                let e = elapsed + dt;
+                vel[2] -= 9.81 * dt;
+                for q in 0..3 {
+                    pos[q] += vel[q] * dt;
+                }
+                if e < 0.45
+                    && let Some([u, v, cz]) = map.project(pos)
+                {
+                    let screen = DepthMap::uv_to_screen([u, v], viewport);
+                    s[0] = screen[0];
+                    s[1] = screen[1];
+                    s[6] *= (1. - e / 0.45).clamp(0., 1.);
+                    depths[index] = map.encode_z(cz);
+                    track.released = Some((pos, vel, e));
+                    continue;
+                }
+                occupied = occupied.saturating_sub(1);
+                track.expired = true;
+                s[6] = 0.;
+                continue;
+            }
+            if let Some(mut contact) = track.contact.take() {
+                track.age += dt;
+                let life = if group == 0 {
+                    0.75
+                } else if contact.class == 4 {
+                    1.5
+                } else {
+                    2.6
+                };
+                let good = track.age < life
+                    && map.advance_contact(&mut contact, &mut track.velocity, kind, dt);
+                if good && let Some([u, v, cz]) = map.project(contact.position) {
+                    let screen = DepthMap::uv_to_screen([u, v], viewport);
+                    s[0] = screen[0];
+                    s[1] = screen[1];
+                    s[6] *= ((life - track.age) / 0.35).clamp(0., 1.);
+                    if group == 0 {
+                        s[3] = s[3].min(7.);
+                        s[2] = s[2].min(2.5);
+                        s[4] = 0.;
+                    } else {
+                        s[3] = (s[2] * 0.42).max(1.);
+                        s[4] *= 0.35;
+                    }
+                    // Slightly in front of the supporting surface, not a depth-test bypass.
+                    depths[index] = map.encode_z(cz * 0.985);
+                    track.contact = Some(contact);
+                    continue;
+                }
+                if track.age < life
+                    && let Some([u, v, cz]) = map.project(contact.position)
+                {
+                    let screen = DepthMap::uv_to_screen([u, v], viewport);
+                    s[0] = screen[0];
+                    s[1] = screen[1];
+                    depths[index] = map.encode_z(cz * 0.985);
+                    track.released = Some((contact.position, track.velocity, 0.));
+                    continue;
+                }
+                occupied = occupied.saturating_sub(1);
+                track.expired = true;
+                s[6] = 0.;
+                continue;
+            }
+            if !wrapped
+                && let Some((p, z0)) = previous
+                && occupied < 32
+            {
+                let a = map.unproject(p, z0);
+                let b = map.unproject(uv, z);
+                if let Some(contact) = map.swept(a, b) {
+                    self.hits += 1;
+                    if group == 1 || (group == 0 && contact.class == 4) {
+                        track.expired = true;
+                        s[6] = 0.;
+                        continue;
+                    }
+                    if let Some([u, v, cz]) = map.project(contact.position) {
+                        let screen = DepthMap::uv_to_screen([u, v], viewport);
+                        s[0] = screen[0];
+                        s[1] = screen[1];
+                        if group == 0 {
+                            s[3] = s[3].min(7.);
+                            s[2] = s[2].min(2.5);
+                            s[4] = 0.;
+                        } else {
+                            s[3] = (s[2] * 0.42).max(1.);
+                            s[4] *= 0.35;
+                        }
+                        depths[index] = map.encode_z(cz * 0.985);
+                        track.velocity = [0.; 3];
+                        track.contact = Some(contact);
+                        track.age = 0.;
+                        occupied += 1;
+                        self.slides += 1;
+                        self.peak = self.peak.max(occupied);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Weather {
     key: Option<(usize, usize, usize, bool, bool)>,
@@ -202,6 +625,14 @@ pub struct Weather {
     next_shoot: f32,
     pub batch: Vec<Sprite>,
     previous_sprites: Vec<Sprite>,
+    previous_depths: Vec<f32>,
+    pub depths: Vec<f32>,
+    surface: SurfaceParticles,
+    depth_enabled: bool,
+    pub distribution_v2: bool,
+    pub leaf_size_v21: bool,
+    rain_rank: Vec<f32>,
+    leaf_layers: Vec<u8>,
     fade_start: f32,
     active_count: usize,
 }
@@ -210,6 +641,81 @@ impl Weather {
         crate::model::layer_ease(self.previous - self.fade_start, 0.48)
     }
 
+    #[cfg(test)]
+    pub fn update_with_depth(
+        &mut self,
+        p: &[f32; 32],
+        viewport: [f32; 2],
+        map: Option<&crate::depth::DepthMap>,
+    ) -> [f32; 4] {
+        self.update_with_scene_depth(p, viewport, map, None)
+    }
+    pub fn update_with_scene_depth(
+        &mut self,
+        p: &[f32; 32],
+        viewport: [f32; 2],
+        map: Option<&crate::depth::DepthMap>,
+        optical_snow: Option<f32>,
+    ) -> [f32; 4] {
+        let old_time = self.previous;
+        let mode = map.is_some();
+        if self.depth_enabled != mode {
+            self.surface = Default::default();
+            self.depth_enabled = mode;
+            self.depths.clear();
+            self.previous_depths.clear();
+        }
+        let frame = self.update(p, viewport);
+        self.depths.clear();
+        let distribution = self.distribution_v2.then(|| Distribution {
+            leaf_size_v21: self.leaf_size_v21,
+            rain_rank: &self.rain_rank,
+            snow: &self.snow,
+            leaf_layers: &self.leaf_layers,
+            snow_far: self.snow.iter().filter(|d| d[9] == 0.).count(),
+            snow_mid: self.snow.iter().filter(|d| d[9] == 1.).count(),
+            snow_near: self.snow.iter().filter(|d| d[9] == 2.).count(),
+            leaf_near: self.leaf_layers.iter().filter(|&&z| z == 2).count(),
+            leaf_far: self.leaf_layers.iter().filter(|&&z| z == 0).count(),
+            leaf_mid: self.leaf_layers.iter().filter(|&&z| z == 1).count(),
+        });
+        if let Some(map) = map {
+            let dt = (p[2] - old_time).clamp(0., crate::MAX_STEP);
+            self.surface.apply(
+                map,
+                &mut self.batch[..self.active_count],
+                &mut self.depths,
+                viewport,
+                dt,
+                distribution.as_ref(),
+            );
+            self.depths.resize(self.batch.len(), -1.);
+            for (d, old) in self
+                .depths
+                .iter_mut()
+                .skip(self.active_count)
+                .zip(&self.previous_depths)
+            {
+                *d = *old;
+            }
+            self.depth_enabled = true;
+        } else if let (Some(mix), Some(d)) = (optical_snow, distribution.as_ref()) {
+            for (i, s) in self
+                .batch
+                .iter_mut()
+                .take(self.active_count)
+                .filter(|s| matches!(s[5] as i32, -2 | -3))
+                .enumerate()
+            {
+                d.optical_snow(i, s, mix.clamp(0., 1.));
+            }
+        }
+        frame
+    }
+    #[cfg(test)]
+    pub fn depth_stats(&self) -> (u64, u64, usize) {
+        (self.surface.hits, self.surface.slides, self.surface.peak)
+    }
     pub fn update(&mut self, p: &[f32; 32], [w, h]: [f32; 2]) -> [f32; 4] {
         let (t, night, k, l, wind, residue) = (
             p[2],
@@ -224,9 +730,20 @@ impl Weather {
         let key = (k, l, p[31] as usize, p[30] > 0., !rain && residue > 0.06);
         let init = self.key != Some(key) || t < self.previous;
         if init {
-            let mut previous_sprites = std::mem::take(&mut self.batch);
-            previous_sprites.truncate(self.active_count);
-            previous_sprites.retain(|v| v[5] < 0.);
+            let mut previous_sprites = Vec::new();
+            let mut previous_depths = Vec::new();
+            for (i, v) in std::mem::take(&mut self.batch)
+                .into_iter()
+                .take(self.active_count)
+                .enumerate()
+            {
+                if v[5] < 0. {
+                    previous_sprites.push(v);
+                    if self.depth_enabled {
+                        previous_depths.push(self.depths.get(i).copied().unwrap_or(-1.));
+                    }
+                }
+            }
             // The Web glass only rebuilds for a different rain level.
             let keep_glass = self.key.is_some_and(|(kind, level, _, _, lingering)| {
                 if rain {
@@ -248,7 +765,11 @@ impl Weather {
             *self = Self {
                 drops,
                 children,
+                distribution_v2: self.distribution_v2,
+                leaf_size_v21: self.leaf_size_v21,
+                depth_enabled: self.depth_enabled,
                 previous_sprites,
+                previous_depths,
                 fade_start: if self.key.is_some() { t } else { t - 0.95 },
                 drift: self.drift,
                 key: Some(key),
@@ -462,6 +983,7 @@ impl Weather {
                     } else {
                         (0.14 + d * 0.28) * [0., 0.92, 1.18, 1.42][l]
                     };
+                    self.rain_rank.push(d);
                     self.rain
                         .push([r() * (w + 420.), r() * h, wid, len, vx, vy, a, 0.]);
                 }
@@ -586,6 +1108,7 @@ impl Weather {
                             (6.6 + r().powf(1.25) * 7.6) * [0.48, 0.92, 1.52][z]
                         };
                         let vx = (0.95 + r() * 1.35) * (0.65 + f * 1.15) * speed;
+                        self.leaf_layers.push(z as u8);
                         self.leaves.push([
                             r() * w,
                             r() * h,
@@ -889,6 +1412,7 @@ impl Weather {
             }));
         } else {
             self.previous_sprites.clear();
+            self.previous_depths.clear();
         }
         [self.flash, self.drift, w, h]
     }
@@ -1013,4 +1537,212 @@ fn autumn_leaves_have_stable_mixed_opacity_and_varied_size() {
             petals
         );
     }
+}
+
+#[test]
+fn depth_candidate_natural_batch_and_legacy_regression() {
+    let map = crate::real_lighthouse_depth();
+    for mode in ["spring", "autumn", "rain", "snow"] {
+        let mut legacy = Weather::default();
+        let mut disabled = Weather {
+            distribution_v2: true,
+            leaf_size_v21: true,
+            ..Default::default()
+        };
+        let mut depth = Weather {
+            distribution_v2: true,
+            leaf_size_v21: true,
+            ..Default::default()
+        };
+        let mut timings = [Vec::new(), Vec::new()];
+        for n in 0..360 {
+            let p = crate::depth_demo_params(mode, n as f32 / 30.);
+            let start = std::time::Instant::now();
+            legacy.update(&p, [960., 540.]);
+            timings[0].push(start.elapsed().as_secs_f64() * 1000.);
+            disabled.update_with_depth(&p, [960., 540.], None);
+            assert_eq!(legacy.batch, disabled.batch);
+            assert!(disabled.depths.is_empty());
+            let start = std::time::Instant::now();
+            depth.update_with_depth(&p, [960., 540.], Some(&map));
+            timings[1].push(start.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(depth.depths.len(), depth.batch.len());
+            assert_eq!(depth.batch.len(), legacy.batch.len());
+            assert!(depth.batch.iter().flatten().all(|v| v.is_finite()));
+            assert!(depth.depth_stats().2 <= 32);
+        }
+        for t in &mut timings {
+            t.sort_by(|a, b| a.total_cmp(b));
+        }
+        println!(
+            "{mode}: CPU Update old p50 {:.4} p95 {:.4}ms; depth p50 {:.4} p95 {:.4}ms; natural stats {:?}",
+            timings[0][180],
+            timings[0][342],
+            timings[1][180],
+            timings[1][342],
+            depth.depth_stats()
+        );
+        assert!(depth.depth_stats().0 > 0);
+    }
+}
+
+#[test]
+fn autumn_size_v21_preserves_randomness_and_alpha() {
+    let map = crate::real_lighthouse_depth();
+    let stats = |values: &[f32]| {
+        if values.is_empty() {
+            return serde_json::json!({"n":0});
+        }
+        let mut a = values.to_vec();
+        a.sort_by(f32::total_cmp);
+        serde_json::json!({"n":a.len(),"min":a[0],"p25":a[a.len()/4],"median":a[a.len()/2],"p75":a[a.len()*3/4],"max":a[a.len()-1],"small_lt6":a.iter().filter(|&&v|v<6.).count(),"medium_6_10":a.iter().filter(|&&v|(6.0..=10.0).contains(&v)).count(),"large_gt10":a.iter().filter(|&&v|v>10.).count()})
+    };
+    for viewport in [[1920., 1080.], [3440., 1440.]] {
+        let mut v1 = Weather::default();
+        let mut v2 = Weather::default();
+        let mut v21 = Weather::default();
+        v2.distribution_v2 = true;
+        v21.distribution_v2 = true;
+        v21.leaf_size_v21 = true;
+        let p = crate::depth_demo_params("autumn", 0.);
+        v1.update_with_depth(&p, viewport, Some(&map));
+        v2.update_with_depth(&p, viewport, Some(&map));
+        v21.update_with_depth(&p, viewport, Some(&map));
+        assert_eq!(v1.leaves, v2.leaves);
+        assert_eq!(v2.leaves, v21.leaves);
+        let raw: Vec<_> = v1
+            .leaves
+            .iter()
+            .zip(&v1.leaf_layers)
+            .map(|(b, z)| b[2] / [0.48, 0.92, 1.52][*z as usize])
+            .collect();
+        let alpha: Vec<_> = v1.leaves.iter().map(|b| b[10]).collect();
+        let original: Vec<_> = v1.leaves.iter().map(|b| b[2]).collect();
+        println!(
+            "LEAF_SIZE {}",
+            serde_json::json!({"viewport":viewport,"variant":"authored","source_pool":stats(&original),"physical_size":stats(&raw),"alpha":stats(&alpha),"opaque":alpha.iter().filter(|&&v|v==1.).count()})
+        );
+        for (name, w) in [("V1", &v1), ("V2", &v2), ("V2.1", &v21)] {
+            let mut sizes = [Vec::new(), Vec::new(), Vec::new()];
+            let mut alphas = [Vec::new(), Vec::new(), Vec::new()];
+            for (i, s) in w.batch.iter().enumerate() {
+                if s[5] != -10. {
+                    continue;
+                }
+                let z = map.decode((w.depths[i] * 65535.).round() as u16).unwrap();
+                let b = if z < 6. {
+                    0
+                } else if z <= 30. {
+                    1
+                } else {
+                    2
+                };
+                sizes[b].push(s[2] * 0.5);
+                alphas[b].push(s[6]);
+            }
+            println!(
+                "LEAF_SIZE {}",
+                serde_json::json!({"viewport":viewport,"variant":name,"size":sizes.iter().map(|v|stats(v)).collect::<Vec<_>>(),"alpha_min_max":alphas.iter().map(|v|[v.iter().copied().fold(1.,f32::min),v.iter().copied().fold(0.,f32::max)]).collect::<Vec<_>>(),"opaque_by_layer":alphas.iter().map(|v|v.iter().filter(|&&a|a==1.).count()).collect::<Vec<_>>() })
+            );
+        }
+        for n in 1..360 {
+            let p = crate::depth_demo_params("autumn", n as f32 / 30.);
+            v2.update_with_depth(&p, viewport, Some(&map));
+            v21.update_with_depth(&p, viewport, Some(&map));
+            assert_eq!(v2.depths, v21.depths);
+            assert_eq!(v2.leaves, v21.leaves);
+            assert_eq!(v2.depth_stats(), v21.depth_stats());
+            assert_eq!(v2.batch.len(), v21.batch.len());
+            for (a, b) in v2.batch.iter().zip(&v21.batch) {
+                // Only botanical quad dimensions differ, exact path, colour/alpha and depth unaffected.
+                if a[5] == -10. {
+                    for i in [0, 1, 4, 5, 6, 7] {
+                        assert_eq!(a[i], b[i]);
+                    }
+                } else {
+                    assert_eq!(a, b);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn formal_optical_snow_fallback_is_bounded_and_no_fake_depth() {
+    let map = crate::real_lighthouse_depth();
+    for level in 1..=3 {
+        let mut old = Weather::default();
+        let mut styled = Weather {
+            distribution_v2: true,
+            leaf_size_v21: true,
+            ..Default::default()
+        };
+        let mut p = crate::depth_demo_params("snow", 0.);
+        p[13] = level as f32;
+        // True no-snow geometry at first, followed by a weather/cover transition.
+        styled.update_with_scene_depth(&p, [1920., 1080.], Some(&map), None);
+        let mut last = 0usize;
+        for step in 1..=60 {
+            p[2] = step as f32 / 30.;
+            p[11] = step as f32 / 60. * 0.5;
+            let m = (p[11] / 0.05).clamp(0., 1.);
+            styled.update_with_scene_depth(&p, [1920., 1080.], None, Some(m));
+            old.update(&p, [1920., 1080.]);
+            assert!(styled.depths.is_empty());
+            assert_eq!(styled.depth_stats(), (0, 0, 0));
+            assert_eq!(styled.snow.len(), old.snow.len());
+            assert!(styled.batch.iter().flatten().all(|v| v.is_finite()));
+            let near = styled
+                .batch
+                .iter()
+                .take(styled.active_count)
+                .filter(|s| s[5] == -3.)
+                .count();
+            assert!(near >= last || step == 1);
+            last = near;
+        }
+        let total = styled.snow.len();
+        // At full optical style, roughly a third of original flakes are near,
+        // without increasing the total or invoking any true-depth contact.
+        assert!(
+            (last as i32 - total as i32 / 3).abs() <= 4,
+            "{level}: {last}/{total}"
+        );
+        println!("OPTICAL snow level {level}: near {last}, total {total}, depth/contact disabled");
+    }
+}
+
+#[test]
+fn formal_depth_legacy_depth_does_not_reuse_old_contacts() {
+    let map = crate::real_lighthouse_depth();
+    let mut w = Weather::default();
+    let mut legacy = Weather::default();
+    w.distribution_v2 = true;
+    w.leaf_size_v21 = true;
+    let viewport = [960., 540.];
+    for i in 0..360 {
+        let p = crate::depth_demo_params("rain", i as f32 / 30.);
+        w.update_with_scene_depth(&p, viewport, Some(&map), None);
+        legacy.update(&p, viewport);
+    }
+    assert!(w.depth_stats().0 > 0);
+    for i in 360..400 {
+        let p = crate::depth_demo_params("rain", i as f32 / 30.);
+        w.update_with_scene_depth(&p, viewport, None, None);
+        legacy.update(&p, viewport);
+        assert!(w.depths.is_empty());
+        assert_eq!(w.depth_stats(), (0, 0, 0));
+        assert_eq!(
+            legacy.batch, w.batch,
+            "legacy no-depth pool must not retain transformed sprites"
+        );
+    }
+    let p = crate::depth_demo_params("rain", 400. / 30.);
+    w.update_with_scene_depth(&p, viewport, Some(&map), None);
+    assert_eq!(w.depths.len(), w.batch.len());
+    assert_eq!(
+        w.depth_stats(),
+        (0, 0, 0),
+        "first depth frame may not reuse stale sweeps or contacts"
+    );
 }

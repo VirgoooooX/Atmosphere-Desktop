@@ -9,4 +9,8 @@ try {
     if ((& ./target/release/Atmosphere.exe --version | Out-String).Trim() -cne "Atmosphere Desktop $version") {
         throw 'Executable version mismatch'
     }
+    $pe = (Get-Item ./target/release/Atmosphere.exe).VersionInfo
+    if ($pe.FileVersion -cne $version -or $pe.ProductVersion -cne $version) {
+        throw 'PE resource version mismatch'
+    }
 } finally { Pop-Location }

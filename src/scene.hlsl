@@ -10,6 +10,7 @@ cbuffer Frame : register(b0) {
  float flash,drift;float2 viewport;
  float hasField,hasSky,legacy,covered;
  float wet,glassOpacity,richSnow,hasSnowSky;
+ float hasDepth;float3 depthPadding;
 }
 // Preserve the nine historical slots and particle atlas t9 for format 1/2 packs.
 Texture2D summer:register(t0),spring:register(t1),autumn:register(t2),winter:register(t3),
@@ -17,6 +18,7 @@ Texture2D summer:register(t0),spring:register(t1),autumn:register(t2),winter:reg
 Texture2D thinSnow:register(t10),mediumSnow:register(t11),overcastSnow:register(t12),nightSnow:register(t13);
 Texture2D thinOvercast:register(t14),mediumOvercast:register(t15),thinNight:register(t16),mediumNight:register(t17);
 Texture2D overcastClear:register(t18),winterCloud:register(t19),winterNight:register(t20),snowSky:register(t21);
+Texture2D<float> sceneDepth:register(t22);
 SamplerState s;
 float4 vs(uint id:SV_VertexID):SV_Position{return float4(id==2?3:-1,id==1?3:-1,0,1);}
 float hash(float2 p){
@@ -279,12 +281,14 @@ float4 ps(float4 pos:SV_Position):SV_Target{
 }
 struct Sprite {float4 rect;float4 meta;};
 cbuffer Batch : register(b1) {Sprite sprites[2048];}
-struct Vertex {float4 pos:SV_Position;float2 q:TEXCOORD0;float4 meta:TEXCOORD1;float2 dim:TEXCOORD2;};
+cbuffer SpriteDepths : register(b2) {float4 spriteDepths[512];}
+struct Vertex {float4 pos:SV_Position;float2 q:TEXCOORD0;float4 meta:TEXCOORD1;float2 dim:TEXCOORD2;nointerpolation float depth:TEXCOORD3;};
 Vertex spriteVS(uint id:SV_VertexID,uint idx:SV_InstanceID){
  Sprite a=sprites[idx];
  Vertex v;
  v.q=float2(id==1||id==2||id==4?1:-1,id==0||id==1||id==3?-1:1);
  v.meta=a.meta;v.dim=a.rect.zw;
+ v.depth=hasDepth?spriteDepths[idx/4][idx%4]:-1;
  float2 d=v.q*v.dim*.5;
  float sn=sin(v.meta.x),cs=cos(v.meta.x);
  float2 uv=(a.rect.xy+float2(cs*d.x-sn*d.y,sn*d.x+cs*d.y))/viewport-.5;
@@ -292,10 +296,29 @@ Vertex spriteVS(uint id:SV_VertexID,uint idx:SV_InstanceID){
  v.pos=float4(uv*float2(2,-2),0,1);
  return v;
 }
+float depthVisibility(float2 uv,float particleDepth){
+ uint w,h;sceneDepth.GetDimensions(w,h);
+ float2 p=uv*float2(w,h)-.5;
+ int2 i=int2(floor(p));
+ float2 f=frac(p);
+ float4 values;
+ [unroll]for(int j=0;j<4;j++){
+  int2 q=clamp(i+int2(j&1,j>>1),int2(0,0),int2(w,h)-1);
+  float z=sceneDepth.Load(int3(q,0));
+  // Compare four raw samples independently; never interpolate metric depth across silhouettes.
+  values[j]=(z>=.999999 || particleDepth<=z+.0003)?1:0;
+ }
+ return lerp(lerp(values.x,values.y,f.x),lerp(values.z,values.w,f.x),f.y);
+}
 float4 spritePS(Vertex v):SV_Target{
  float2 q=v.q;
  float tile=v.meta.y,a=v.meta.z,k=v.meta.w,r=length(q);
  float2 screen=v.pos.xy/size;
+ [branch]if(hasDepth && v.depth>0 && tile<0){
+  float2 uv=crop(screen);
+  a*=max(depthVisibility(uv,v.depth),skyWeight(uv));
+  clip(a-.00001);
+ }
  [branch]if(tile>=0){
  float2 tc=float2(fmod(tile,4),floor(tile*.25))*.25+.125+q*.121;
  float diameter=max(1,min(v.dim.x*size.x/viewport.x,v.dim.y*size.y/viewport.y)*1.035);

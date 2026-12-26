@@ -20,7 +20,7 @@ pub static BUILTINS: [BuiltinScene; 2] = [
     BuiltinScene {
         id: "lighthouse-coast",
         name: "灯塔海岸",
-        version: 2,
+        version: 3,
         bytes: LIGHTHOUSE,
     },
 ];
@@ -47,9 +47,17 @@ fn builtin_catalog_integrity() {
         );
         assert!(matches!(
             (entry.id, m.format),
-            ("mountain", 2) | ("lighthouse-coast", 3)
+            ("mountain", 2) | ("lighthouse-coast", 4)
         ));
-        if m.format == 3 {
+        if entry.id == "lighthouse-coast" {
+            let (raw, crc) = depth_attachment(entry.bytes, &m).unwrap();
+            let map = crate::depth::DepthMap::parse(raw, crc).unwrap();
+            assert_eq!((map.width, map.height), (960, 540));
+            assert_eq!(map.codes.iter().filter(|&&q| q < 65535).count(), 262933);
+        } else {
+            assert!(depth_attachment(entry.bytes, &m).is_none());
+        }
+        if m.format >= 3 {
             for (i, b) in layers.into_iter().enumerate() {
                 if i == ATLAS {
                     assert!(b.is_empty());
@@ -75,6 +83,15 @@ pub struct Manifest {
     #[serde(default)]
     masks: Vec<String>,
     lengths: Vec<usize>,
+    // Preserve old strict schemas. Format 4 deliberately accepts malformed optional
+    // metadata as opaque JSON; valid image layers must remain usable without depth.
+    #[serde(default, deserialize_with = "optional_depth")]
+    depth: Option<serde_json::Value>,
+}
+fn optional_depth<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(d).map(Some)
 }
 pub const FIELD: usize = 7;
 pub const SKY: usize = 8;
@@ -82,6 +99,7 @@ pub const ATLAS: usize = 9;
 pub const RICH_START: usize = 10;
 pub const SNOW_SKY: usize = 21;
 pub const PARTS: usize = 22;
+const MAX_DEPTH_BLOB: usize = 96 + 3 * 3840 * 2160;
 pub const RICH_LAYERS: [&str; 11] = [
     "snow-thin",
     "snow-medium",
@@ -111,7 +129,8 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
         .ok_or(bad)?
         .0;
     let m: Manifest = serde_json::from_slice(&bytes[4..end]).map_err(|_| bad)?;
-    if !matches!(m.format, 1 | 2 | 3)
+    if !matches!(m.format, 1..=4)
+        || (m.format < 4 && m.depth.is_some())
         || m.version == 0
         || m.id.is_empty()
         || m.id.len() > 48
@@ -130,22 +149,20 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
     match m.format {
         1 if m.layers.len() == 8 && m.layers[7] == "snowfield" && m.masks.is_empty() => (),
         2 if m.layers.len() == 7 => (),
-        3 if m.layers.len() == 7 + RICH_LAYERS.len()
-            && m.layers.iter().skip(7).map(String::as_str).eq(RICH_LAYERS)
-            && m.masks.len() == 3
-            && ["snowfield", "sky", "snow-sky"]
-                .iter()
-                .all(|x| m.masks.iter().any(|y| y == *x)) =>
-        {
-            ()
-        }
+        3 | 4
+            if m.layers.len() == 7 + RICH_LAYERS.len()
+                && m.layers.iter().skip(7).map(String::as_str).eq(RICH_LAYERS)
+                && m.masks.len() == 3
+                && ["snowfield", "sky", "snow-sky"]
+                    .iter()
+                    .all(|x| m.masks.iter().any(|y| y == *x)) => {}
         _ => return Err(bad.into()),
     }
     let mut rest = &bytes[end + 1..];
     let mut parts = [&[][..]; PARTS];
     for (i, &len) in m.lengths.iter().enumerate() {
         let slot = if i < m.layers.len() {
-            if m.format == 3 && i >= 7 {
+            if m.format >= 3 && i >= 7 {
                 RICH_START + i - 7
             } else {
                 i
@@ -154,7 +171,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
             match m.masks[i - m.layers.len()].as_str() {
                 "sky" => SKY,
                 "snowfield" => FIELD,
-                "snow-sky" if m.format == 3 => SNOW_SKY,
+                "snow-sky" if m.format >= 3 => SNOW_SKY,
                 _ => return Err(bad.into()),
             }
         };
@@ -163,10 +180,51 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
         }
         (parts[slot], rest) = rest.split_at_checked(len).ok_or(bad)?;
     }
-    if !rest.is_empty() {
+    if (m.format < 4 && !rest.is_empty()) || rest.len() > MAX_DEPTH_BLOB {
         return Err(bad.into());
     }
     Ok((m, parts))
+}
+
+/// Returns a strictly described optional raw attachment, and a CRC over the exact
+/// ordered image/mask bytes (not the manifest or outer CRC). Caller must use the
+/// Manifest from successful parse(bytes). The underlying ATDP parser validates all
+/// dimensions, calibration, payload CRC and this image-geometry binding before use.
+/// Invalid optional metadata/bytes never break the already-validated image scene.
+pub fn depth_attachment<'a>(bytes: &'a [u8], m: &Manifest) -> Option<(&'a [u8], u32)> {
+    if m.format != 4 {
+        return None;
+    }
+    let obj = m.depth.as_ref()?.as_object()?;
+    if obj.len() != 3
+        || obj.get("encoding")?.as_str()? != "ATDP1"
+        || obj.get("geometry")?.as_str()? != "clear-no-snow"
+    {
+        return None;
+    }
+    let len = usize::try_from(obj.get("length")?.as_u64()?).ok()?;
+    if !(96..=MAX_DEPTH_BLOB).contains(&len) {
+        return None;
+    }
+    let start = bytes
+        .iter()
+        .take(4096)
+        .enumerate()
+        .skip(4)
+        .find(|(_, b)| **b == 10)?
+        .0
+        + 1;
+    let image_len = m
+        .lengths
+        .iter()
+        .try_fold(0usize, |acc, &n| acc.checked_add(n))?;
+    let end = start.checked_add(image_len)?;
+    let image_data = bytes.get(start..end)?;
+    let attachment = bytes.get(end..)?;
+    if attachment.len() != len {
+        return None;
+    }
+    Some((attachment, crc32fast::hash(image_data)))
 }
 pub fn decode(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
     let mut dec = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
@@ -286,4 +344,62 @@ fn rich_weather_scene_contract() {
     let mut corrupt = valid;
     *corrupt.last_mut().unwrap() ^= 1;
     assert!(parse(&corrupt).is_err());
+}
+
+#[test]
+fn optional_depth_attachment_contract() {
+    let good = LIGHTHOUSE;
+    let (m, _) = parse(good).unwrap();
+    let (raw, crc) = depth_attachment(good, &m).unwrap();
+    assert!(crate::depth::DepthMap::parse(raw, crc).is_ok());
+    let split = good[4..].iter().position(|&b| b == 10).unwrap() + 4;
+    let original: serde_json::Value = serde_json::from_slice(&good[4..split]).unwrap();
+    let image_len: usize = m.lengths.iter().sum();
+    let images = &good[split + 1..split + 1 + image_len];
+    let make = |header: &serde_json::Value, image_data: &[u8], attachment: &[u8]| {
+        let mut bytes = vec![0; 4];
+        bytes.extend(header.to_string().bytes());
+        bytes.push(b'\n');
+        bytes.extend(image_data);
+        bytes.extend(attachment);
+        let checksum = crc32fast::hash(&bytes[4..]);
+        bytes[..4].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    };
+    let mut wrong = original.clone();
+    wrong["depth"]["geometry"] = serde_json::json!("snow-thick");
+    let bytes = make(&wrong, images, raw);
+    let (m, _) = parse(&bytes).unwrap();
+    assert!(depth_attachment(&bytes, &m).is_none());
+    wrong = original.clone();
+    wrong["depth"] = serde_json::json!(null);
+    let bytes = make(&wrong, images, raw);
+    let (m, _) = parse(&bytes).unwrap();
+    assert!(depth_attachment(&bytes, &m).is_none());
+    let bytes = make(&original, images, &raw[..raw.len() - 1]);
+    let (m, _) = parse(&bytes).unwrap();
+    assert!(depth_attachment(&bytes, &m).is_none());
+    // Image geometry edited/re-CRC'ed by a writer must not silently reuse stale depth.
+    let mut edited = images.to_vec();
+    edited[100] ^= 1;
+    let bytes = make(&original, &edited, raw);
+    let (m, _) = parse(&bytes).unwrap();
+    let (d, crc) = depth_attachment(&bytes, &m).unwrap();
+    assert!(crate::depth::DepthMap::parse(d, crc).is_err());
+    let mut bad_depth = raw.to_vec();
+    bad_depth[100] ^= 1;
+    let bytes = make(&original, images, &bad_depth);
+    let (m, _) = parse(&bytes).unwrap();
+    let (d, crc) = depth_attachment(&bytes, &m).unwrap();
+    assert!(crate::depth::DepthMap::parse(d, crc).is_err());
+    let mut corrupt = bytes;
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(parse(&corrupt).is_err());
+    wrong = original;
+    wrong["format"] = serde_json::json!(3);
+    assert!(parse(&make(&wrong, images, &[])).is_err());
+    wrong.as_object_mut().unwrap().remove("depth");
+    assert!(parse(&make(&wrong, images, raw)).is_err());
+    let bytes = make(&wrong, images, &[]);
+    assert!(parse(&bytes).is_ok());
 }

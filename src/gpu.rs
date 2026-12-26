@@ -19,6 +19,8 @@ pub struct Layers {
     views: Vec<Option<ID3D11ShaderResourceView>>,
     exposure: f32,
     pub name: String,
+    pub depth: Option<std::sync::Arc<crate::depth::DepthMap>>,
+    depth_view: Option<ID3D11ShaderResourceView>,
 }
 
 pub struct Renderer {
@@ -32,6 +34,9 @@ pub struct Renderer {
     sprite_ps: ID3D11PixelShader,
     blend: ID3D11BlendState,
     buffer: ID3D11Buffer,
+    depth_buffer: ID3D11Buffer,
+    #[cfg(test)]
+    pub depth_enabled: bool,
     weather: crate::particles::Weather,
     target: Option<ID3D11RenderTargetView>,
     pub layers: Layers,
@@ -88,7 +93,7 @@ impl Renderer {
         )?;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 176,
+                ByteWidth: 192,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
                 ..Default::default()
             },
@@ -145,7 +150,17 @@ impl Renderer {
             None,
             Some(&mut buffer),
         )?;
-        ctx.VSSetConstantBuffers(0, Some(&[cb.clone(), buffer.clone()]));
+        let mut depth_buffer = None;
+        device.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: 8192,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
+                ..Default::default()
+            },
+            None,
+            Some(&mut depth_buffer),
+        )?;
+        ctx.VSSetConstantBuffers(0, Some(&[cb.clone(), buffer.clone(), depth_buffer.clone()]));
         Ok(Self {
             target,
             layers: Layers::default(),
@@ -157,12 +172,19 @@ impl Renderer {
             sprite_ps: sprite_ps.unwrap(),
             blend: blend.unwrap(),
             buffer: buffer.unwrap(),
+            depth_buffer: depth_buffer.unwrap(),
+            #[cfg(test)]
+            depth_enabled: true,
             device,
             ctx,
             chain,
             constants: cb.unwrap(),
             size: [width as _, height as _],
         })
+    }
+    // Scene contacts are tied to geometry; never carry them to a different scene.
+    pub fn reset_weather_for_scene(&mut self) {
+        self.weather = Default::default();
     }
     // The settings preview runs on the desktop render thread. Share the device and
     // immutable scene textures, but keep a separate back buffer and particle state.
@@ -194,6 +216,9 @@ impl Renderer {
             sprite_ps: self.sprite_ps.clone(),
             blend: self.blend.clone(),
             buffer: self.buffer.clone(),
+            depth_buffer: self.depth_buffer.clone(),
+            #[cfg(test)]
+            depth_enabled: self.depth_enabled,
             weather: Default::default(),
             viewport: [1920., 1080.],
             size: [width as _, height as _],
@@ -296,14 +321,88 @@ impl Renderer {
         views[pack::ATLAS] = self
             .texture(1024, 1024, crate::particles::atlas(), true, false)
             .map_err(|e| e.to_string())?;
+        // Optional attachment is authenticated by the geometry payload CRC and
+        // its own checked manifest. A failed allocation must keep old visuals usable.
+        let depth = pack::depth_attachment(data, &m)
+            .and_then(|(blob, geometry_crc)| crate::depth::DepthMap::parse(blob, geometry_crc).ok())
+            .map(std::sync::Arc::new);
+        let upload_depth =
+            |map: &crate::depth::DepthMap| -> Result<Option<ID3D11ShaderResourceView>> {
+                let mut tex = None;
+                let mut view = None;
+                self.device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: map.width,
+                        Height: map.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R16_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_IMMUTABLE,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
+                        ..Default::default()
+                    },
+                    Some(&D3D11_SUBRESOURCE_DATA {
+                        pSysMem: map.codes.as_ptr().cast(),
+                        SysMemPitch: map.width * 2,
+                        SysMemSlicePitch: 0,
+                    }),
+                    Some(&mut tex),
+                )?;
+                self.device.CreateShaderResourceView(
+                    tex.as_ref().unwrap(),
+                    None,
+                    Some(&mut view),
+                )?;
+                Ok(view)
+            };
+        let depth_view = depth
+            .as_deref()
+            .and_then(|map| upload_depth(map).ok().flatten());
+        let depth = if depth_view.is_some() { depth } else { None };
         Ok(Layers {
+            depth,
+            depth_view,
             views,
             legacy: m.format == 1,
-            rich_snow: m.format == 3,
+            rich_snow: m.format >= 3,
             exposure: m.exposure,
             name: m.name,
         })
     }
+    // Candidate QA only. Read the actual post-particle RGBA8 back buffer; no call on regular draws.
+    #[cfg(test)]
+    pub unsafe fn capture_rgba8(&self) -> Result<Vec<u8>> {
+        let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        back.GetDesc(&mut desc);
+        desc.BindFlags = 0;
+        desc.MiscFlags = 0;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
+        let mut staging = None;
+        self.device
+            .CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.unwrap();
+        self.ctx.CopyResource(&staging, &back);
+        let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+        let pitch = desc.Width as usize * 4;
+        let mut result = Vec::with_capacity(pitch * desc.Height as usize);
+        for row in 0..desc.Height as usize {
+            result.extend_from_slice(std::slice::from_raw_parts(
+                map.pData.byte_add(row * map.RowPitch as usize).cast::<u8>(),
+                pitch,
+            ));
+        }
+        self.ctx.Unmap(&staging, 0);
+        Ok(result)
+    }
+
     // Read a sparse grid from the finished landscape, before transient particles.
     unsafe fn sample(&self) -> Result<[[u8; 4]; 512]> {
         let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
@@ -345,7 +444,94 @@ impl Renderer {
         Ok(pixels)
     }
 
-    pub unsafe fn draw(&mut self, mut params: [f32; 32], sample: bool) -> Result<Option<u32>> {
+    #[cfg(test)]
+    pub fn depth_stats(&self) -> (u64, u64, usize) {
+        self.weather.depth_stats()
+    }
+
+    // Ordinary rendering never allocates queries or waits for GPU completion.
+    pub unsafe fn draw(&mut self, params: [f32; 32], sample: bool) -> Result<Option<u32>> {
+        self.draw_impl(params, sample, None)
+    }
+
+    // Candidate QA: bracket landscape + particle Draw calls, excluding Present.
+    // The caller must not pass sample=true, because staging readback would contaminate timings.
+    #[cfg(test)]
+    pub unsafe fn draw_timed(
+        &mut self,
+        params: [f32; 32],
+        sample: bool,
+    ) -> Result<(Option<u32>, Option<f64>)> {
+        use windows::core::Interface;
+        let make = |kind| -> Result<ID3D11Query> {
+            let mut query = None;
+            self.device.CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: kind,
+                    MiscFlags: 0,
+                },
+                Some(&mut query),
+            )?;
+            Ok(query.unwrap())
+        };
+        let disjoint = make(D3D11_QUERY_TIMESTAMP_DISJOINT)?;
+        let start = make(D3D11_QUERY_TIMESTAMP)?;
+        let end = make(D3D11_QUERY_TIMESTAMP)?;
+        let accent = self.draw_impl(params, sample, Some((&disjoint, &start, &end)))?;
+        self.ctx.Flush();
+        // windows-rs GetData wraps both S_OK and S_FALSE as Ok(()), so retain
+        // the original HRESULT via the generated interface vtable.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let poll = |query: &ID3D11Query, ptr: *mut c_void, size: u32| -> Result<bool> {
+            loop {
+                let hr = (Interface::vtable(&self.ctx).GetData)(
+                    Interface::as_raw(&self.ctx),
+                    Interface::as_raw(query),
+                    ptr,
+                    size,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                );
+                if hr.0 == 0 {
+                    return Ok(true);
+                }
+                if hr.0 != 1 {
+                    hr.ok()?;
+                    return Ok(false);
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        let mut data = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+        let mut a = 0u64;
+        let mut b = 0u64;
+        if !poll(
+            &disjoint,
+            (&mut data as *mut D3D11_QUERY_DATA_TIMESTAMP_DISJOINT).cast(),
+            std::mem::size_of_val(&data) as u32,
+        )? || !poll(&start, (&mut a as *mut u64).cast(), 8)?
+            || !poll(&end, (&mut b as *mut u64).cast(), 8)?
+            || data.Disjoint.as_bool()
+            || data.Frequency == 0
+            || b < a
+            || sample
+        {
+            return Ok((accent, None));
+        }
+        Ok((
+            accent,
+            Some((b - a) as f64 * 1000.0 / data.Frequency as f64),
+        ))
+    }
+
+    unsafe fn draw_impl(
+        &mut self,
+        mut params: [f32; 32],
+        sample: bool,
+        timing: Option<(&ID3D11Query, &ID3D11Query, &ID3D11Query)>,
+    ) -> Result<Option<u32>> {
         self.ctx
             .OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
         self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -355,7 +541,24 @@ impl Renderer {
             ..Default::default()
         }]));
         self.ctx.PSSetShaderResources(0, Some(&self.layers.views));
-        let mut frame = [0f32; 44];
+        let enable_depth = params[11] <= 0.0 && self.layers.depth_view.is_some();
+        #[cfg(test)]
+        let enable_depth = enable_depth && self.depth_enabled;
+        let enabled_depth = if enable_depth {
+            self.layers.depth.clone()
+        } else {
+            None
+        };
+        self.ctx.PSSetShaderResources(
+            22,
+            Some(&[if enable_depth {
+                self.layers.depth_view.clone()
+            } else {
+                None
+            }]),
+        );
+        let mut frame = [0f32; 48];
+        frame[44] = enable_depth as u8 as f32;
         frame[39] = params[0]; // diffuse overcast light
         frame[40] = params[1]; // wet-weather exposure
         params[..2].copy_from_slice(&self.size);
@@ -364,10 +567,25 @@ impl Renderer {
         frame[37] = self.layers.views[pack::SKY].is_some() as u8 as f32;
         frame[38] = self.layers.legacy as u8 as f32;
         frame[..32].copy_from_slice(&params);
-        frame[32..36].copy_from_slice(&self.weather.update(&params, self.viewport));
+        self.weather.distribution_v2 = self.layers.depth.is_some();
+        self.weather.leaf_size_v21 = self.layers.depth.is_some();
+        frame[32..36].copy_from_slice(&self.weather.update_with_scene_depth(
+            &params,
+            self.viewport,
+            enabled_depth.as_deref(),
+            if self.layers.depth.is_some() && !enable_depth && params[11] > 0. {
+                Some((params[11] / 0.05).clamp(0., 1.))
+            } else {
+                None
+            },
+        ));
         frame[41] = self.weather.glass_opacity();
         frame[42] = self.layers.rich_snow as u8 as f32;
         frame[43] = self.layers.views[pack::SNOW_SKY].is_some() as u8 as f32;
+        if let Some((q, start, _)) = timing {
+            self.ctx.Begin(q);
+            self.ctx.End(start);
+        }
         self.ctx
             .UpdateSubresource(&self.constants, 0, None, frame.as_ptr().cast(), 0, 0);
         self.ctx.VSSetShader(&self.vs, None);
@@ -393,12 +611,33 @@ impl Renderer {
             for (i, chunk) in self.weather.batch.as_chunks::<2048>().0.iter().enumerate() {
                 self.ctx
                     .UpdateSubresource(&self.buffer, 0, None, chunk.as_ptr().cast(), 0, 0);
+                if enable_depth {
+                    let mut depths = [-1f32; 2048];
+                    let start = i * 2048;
+                    let available = self.weather.depths.len().saturating_sub(start).min(2048);
+                    if available > 0 {
+                        depths[..available]
+                            .copy_from_slice(&self.weather.depths[start..start + available]);
+                    }
+                    self.ctx.UpdateSubresource(
+                        &self.depth_buffer,
+                        0,
+                        None,
+                        depths.as_ptr().cast(),
+                        0,
+                        0,
+                    );
+                }
                 self.ctx
                     .DrawInstanced(6, (count - i * 2048).min(2048) as u32, 0, 0);
             }
             self.weather.batch.truncate(count);
         }
 
+        if let Some((q, _, end)) = timing {
+            self.ctx.End(end);
+            self.ctx.End(q);
+        }
         self.chain.Present(0, DXGI_PRESENT(0)).ok()?;
         Ok(accent)
     }
@@ -411,6 +650,157 @@ impl Drop for Renderer {
             self.ctx.OMSetRenderTargets(None, None);
             self.layers.views.fill(None);
             self.ctx.PSSetShaderResources(0, Some(&self.layers.views));
+            self.ctx.PSSetShaderResources(22, Some(&[None]));
+        }
+    }
+}
+
+#[test]
+#[ignore = "Requires Windows desktop and D3D11; hidden window only, no configuration changes"]
+fn rendered_formal_depth_particles() {
+    use std::path::PathBuf;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    struct Window(windows_sys::Win32::Foundation::HWND);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+    unsafe {
+        let qa = std::env::var_os("ATMOSPHERE_DEPTH_QA_DIR").map(PathBuf::from);
+        if let Some(ref dir) = qa {
+            assert!(dir.is_dir(), "QA directory must already exist");
+        }
+        for (w, h) in [(960, 540), (3440, 1440)] {
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let _window = Window(hwnd);
+            let mut r = Renderer::new(hwnd, w, h).unwrap();
+            // An actual renderer created from the formal format4 built-in, no standalone shader.
+            r.layers = r.prepare_layers(pack::LIGHTHOUSE, |_, _, _, _| {}).unwrap();
+            assert!(
+                r.layers.rich_snow && r.layers.depth.is_some() && r.layers.depth_view.is_some()
+            );
+            let mut hits = 0;
+            for mode in ["spring", "autumn", "rain", "snow"] {
+                r.reset_weather_for_scene();
+                let mut times = Vec::new();
+                let mut max_enabled = 0;
+                for step in 0..360 {
+                    let p = crate::depth_demo_params(mode, step as f32 / 30.);
+                    if step % 6 == 0 {
+                        if let Some(ms) = r.draw_timed(p, false).unwrap().1 {
+                            assert!(ms.is_finite() && ms >= 0.);
+                            times.push(ms);
+                        }
+                    } else {
+                        r.draw(p, false).unwrap();
+                    }
+                    assert!(r.weather.distribution_v2 && r.weather.leaf_size_v21);
+                    assert_eq!(r.weather.depths.len(), r.weather.batch.len());
+                    max_enabled =
+                        max_enabled.max(r.weather.depths.iter().filter(|v| **v > 0.).count());
+                    assert!(r.depth_stats().2 <= 32);
+                }
+                assert!(max_enabled > 0, "{mode}: expected true per-particle depth");
+                assert!(!times.is_empty(), "{mode}: no reliable GPU timestamps");
+                times.sort_by(f64::total_cmp);
+                let q =
+                    |p: f64| times[((times.len() as f64 * p).ceil() as usize).saturating_sub(1)];
+                let stats = r.depth_stats();
+                hits += stats.0;
+                let pixels = r.capture_rgba8().unwrap();
+                assert_eq!(pixels.len(), w as usize * h as usize * 4);
+                assert!(
+                    pixels
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .step_by(100)
+                        .any(|c| c[..3] != pixels[..3]),
+                    "non-uniform rendered frame"
+                );
+                if let Some(ref dir) = qa {
+                    std::fs::write(dir.join(format!("formal-{w}x{h}-{mode}.rgba")), pixels)
+                        .unwrap();
+                }
+                println!(
+                    "FORMAL_GPU {w}x{h} {mode} true_depth_max_sprites={max_enabled} contacts={} slides={} peak={} valid={} p50_ms={:.4} p95_ms={:.4}",
+                    stats.0,
+                    stats.1,
+                    stats.2,
+                    times.len(),
+                    q(0.5_f64),
+                    q(0.95_f64)
+                );
+            }
+            assert!(
+                hits > 0,
+                "expected actual natural contacts in a 12s weather run"
+            );
+            // Married with a snowy background, real no-snow geometry must not be used.
+            // Optical snow style remains a visual-only approximation, with around one third near.
+            let mut p = crate::depth_demo_params("snow", 12.);
+            p[11] = 0.5;
+            r.draw(p, false).unwrap();
+            assert!(r.weather.depths.is_empty() && r.depth_stats() == (0, 0, 0));
+            assert!(r.weather.distribution_v2);
+            let total = r
+                .weather
+                .batch
+                .iter()
+                .filter(|s| matches!(s[5] as i32, -2 | -3))
+                .count();
+            let near = r.weather.batch.iter().filter(|s| s[5] == -3.).count();
+            assert!(
+                total > 0 && (near as i32 - total as i32 / 3).abs() <= 4,
+                "optical fallback near {near}/{total}"
+            );
+            if let Some(ref dir) = qa {
+                std::fs::write(
+                    dir.join(format!("formal-{w}x{h}-snow-fallback.rgba")),
+                    r.capture_rgba8().unwrap(),
+                )
+                .unwrap();
+            }
+            println!("FORMAL_GPU {w}x{h} optical snow near={near}/{total}, depth/contact=disabled");
+
+            // Clear actual bound SRVs and release the previous full scene before a second decode.
+            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 23]));
+            r.layers = Layers::default();
+            r.reset_weather_for_scene();
+            r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
+            assert!(r.layers.depth.is_none() && r.layers.depth_view.is_none());
+            r.draw(crate::depth_demo_params("autumn", 0.), false)
+                .unwrap();
+            assert!(r.weather.depths.is_empty() && r.depth_stats() == (0, 0, 0));
+            assert!(!r.weather.distribution_v2 && !r.weather.leaf_size_v21);
+            // Returning to the format4 scene must not leave the previous contact state.
+            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 23]));
+            r.layers = Layers::default();
+            r.reset_weather_for_scene();
+            r.layers = r.prepare_layers(pack::LIGHTHOUSE, |_, _, _, _| {}).unwrap();
+            assert_eq!(r.depth_stats(), (0, 0, 0));
+            r.draw(crate::depth_demo_params("spring", 0.), false)
+                .unwrap();
+            assert!(r.weather.depths.iter().any(|d| *d > 0.));
+            println!("FORMAL_GPU {w}x{h} legacy fallback and scene return verified");
+            drop(r);
         }
     }
 }
