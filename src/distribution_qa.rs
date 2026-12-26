@@ -149,10 +149,20 @@ fn native_particle_distribution_metrics() {
                 ("depth_v1", true, false, false),
                 ("depth_v2", true, true, false),
                 ("depth_v21", true, true, true),
+                ("depth_v3", true, true, true),
             ] {
                 let mut weather = Weather::default();
                 weather.distribution_v2 = v2;
                 weather.leaf_size_v21 = v21;
+                weather.spatial_distribution = label == "depth_v3";
+                weather.perceptual_density = if weather.spatial_distribution {
+                    std::env::var("ATMOSPHERE_QA_DENSITY")
+                        .ok()
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(1)
+                } else {
+                    0
+                };
                 let mut bins = [Bin::default(); 4]; // near,mid,far,unassigned (legacy)
                 let mut grid = [0.; 12];
                 let mut count_grid = [0.; 12];
@@ -287,6 +297,222 @@ fn native_particle_distribution_metrics() {
                     "limitations":"CPU 5x5 rotated sprite approximation; valid/invalid geometry is a proxy, not high-res sky mask. Shape/rain/snow weights approximate; actual renderer additionally maxes depth visibility with true skyWeight. Not GPU measurements."
                 });
                 println!("DISTRIBUTION {}", report);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Crossing {
+    prev: Option<([f32; 2], u8, bool)>,
+    covered: Option<u8>,
+}
+/// Long native trajectory audit, including uninterrupted entry into and exit
+/// from actual visible surface silhouettes. This is a centre/footprint proxy,
+/// not a claim of hidden geometry or pixel-exact shader visibility.
+#[test]
+#[ignore = "Detailed deterministic trajectory A/B over real embedded maps"]
+fn spatial_distribution_real_scene_audit() {
+    for (id, data) in [
+        ("lighthouse-coast", crate::pack::LIGHTHOUSE),
+        ("alpine-meadow", crate::pack::ALPINE_MEADOW),
+    ] {
+        let (m, _) = crate::pack::parse(data).unwrap();
+        let maps = crate::pack::depth_attachments(data, &m).map(|a| {
+            let (raw, crc) = a.unwrap();
+            DepthMap::parse(raw, crc).unwrap()
+        });
+        let scale = maps[0].particle_scale();
+        let far_start = maps[0].weather_far_start();
+        for viewport in [[1920., 1080.], [3440., 1440.]] {
+            for (mode, anchor) in [
+                ("spring", 0),
+                ("autumn", 0),
+                ("rain", 0),
+                ("snow", 0),
+                ("snow", 1),
+                ("snow", 2),
+                ("snow", 3),
+            ] {
+                let map = &maps[anchor];
+                for seed in [0u32, 17, 1337] {
+                    for spatial in [false, true] {
+                        let mut w = Weather::default();
+                        w.qa_seed(seed);
+                        w.distribution_v2 = true;
+                        w.leaf_size_v21 = true;
+                        w.spatial_distribution = spatial;
+                        w.perceptual_density = if spatial {
+                            std::env::var("ATMOSPHERE_QA_DENSITY")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(1)
+                        } else {
+                            0
+                        };
+                        w.scene_scale = scale;
+                        w.scene_far_start = far_start;
+                        let frames = if mode == "autumn" || mode == "spring" {
+                            5400
+                        } else {
+                            360
+                        };
+                        let mut bins = [Bin::default(); 3];
+                        let mut n = 0.;
+                        let mut crossings: Vec<Crossing> = Vec::new();
+                        let mut entered = [0u64; 7];
+                        let mut emerged = [0u64; 7];
+                        let mut times = Vec::new();
+                        let mut shape_stats = [(f32::INFINITY, 0.0f32); 3];
+                        for frame in 0..frames {
+                            let mut p = crate::depth_demo_params(mode, frame as f32 / 30.);
+                            if mode == "snow" {
+                                p[11] = [0., 0.25, 0.5, 1.][anchor];
+                            }
+                            let start = std::time::Instant::now();
+                            w.update_with_anchor_depth(
+                                &p,
+                                viewport,
+                                Some(map),
+                                Some(anchor as u8),
+                                None,
+                                None,
+                            );
+                            times.push(start.elapsed().as_secs_f64() * 1000.);
+                            let mut slot = 0;
+                            let sampling =
+                                frame >= 60 && frame % if frames > 1000 { 15 } else { 3 } == 0;
+                            if sampling {
+                                n += 1.;
+                            }
+                            for (index, s) in w.batch.iter().enumerate() {
+                                let tile = s[5] as i32;
+                                if !matches_mode(mode, tile) {
+                                    continue;
+                                }
+                                let j = slot;
+                                slot += 1;
+                                if crossings.len() <= j {
+                                    crossings.push(Crossing::default());
+                                }
+                                let track = &mut crossings[j];
+                                let enc = w.depths.get(index).copied().unwrap_or(-1.);
+                                let visible_alpha = s[6] > 0.005;
+                                let inside = s[0] >= 0.
+                                    && s[0] < viewport[0]
+                                    && s[1] >= 0.
+                                    && s[1] < viewport[1];
+                                if !inside || !visible_alpha || enc <= 0. {
+                                    track.prev = None;
+                                    track.covered = None;
+                                    continue;
+                                }
+                                let Some(z) =
+                                    map.decode((enc * 65535.).round().clamp(0., 65534.) as u16)
+                                else {
+                                    continue;
+                                };
+                                let bin = if z / scale < 6. {
+                                    0
+                                } else if z / scale <= 30. {
+                                    1
+                                } else {
+                                    2
+                                };
+                                let xy = [s[0], s[1]];
+                                let uv = DepthMap::screen_to_uv(xy, viewport);
+                                let ix = (uv[0] * map.width as f32).clamp(0., map.width as f32 - 1.)
+                                    as usize;
+                                let iy = (uv[1] * map.height as f32)
+                                    .clamp(0., map.height as f32 - 1.)
+                                    as usize;
+                                let c = map.semantic[iy * map.width as usize + ix];
+                                let (vis, _) = visibility(map, uv, enc);
+                                let blocked = vis < 0.10;
+                                let direct = track.prev.is_some_and(|(q, _, _)| {
+                                    (q[0] - xy[0]).abs() < viewport[0] * 0.07
+                                        && (q[1] - xy[1]).abs() < viewport[1] * 0.09
+                                });
+                                if direct {
+                                    if blocked && matches!(c, 1 | 2 | 3 | 5 | 6) {
+                                        if track.prev.is_some_and(|(_, _, b)| !b) {
+                                            entered[c as usize] += 1;
+                                            track.covered = Some(c);
+                                        }
+                                    } else if vis > 0.90 {
+                                        if let Some(old) = track.covered.take() {
+                                            // Must leave the previous silhouette, not move
+                                            // in front of it along the viewing ray.
+                                            if c != old {
+                                                emerged[old as usize] += 1;
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    track.covered = None;
+                                }
+                                track.prev = Some((xy, c, blocked));
+                                if !sampling {
+                                    continue;
+                                }
+                                let (sin, cos) = s[4].sin_cos();
+                                let (mut shape_weight, mut pre, mut post) = (0., 0., 0.);
+                                let mut on = false;
+                                for iy in 0..5 {
+                                    for ix in 0..5 {
+                                        let (qx, qy) = (
+                                            (ix as f32 + 0.5) * 0.4 - 1.,
+                                            (iy as f32 + 0.5) * 0.4 - 1.,
+                                        );
+                                        let shape = footprint(tile, qx, qy, s) as f64;
+                                        shape_weight += shape;
+                                        let (dx, dy) = (qx * s[2] * 0.5, qy * s[3] * 0.5);
+                                        let (x, y) = (
+                                            s[0] + cos * dx - sin * dy,
+                                            s[1] + sin * dx + cos * dy,
+                                        );
+                                        if shape <= 1e-6
+                                            || x < 0.
+                                            || x >= viewport[0]
+                                            || y < 0.
+                                            || y >= viewport[1]
+                                        {
+                                            continue;
+                                        }
+                                        on = true;
+                                        pre += shape;
+                                        let (v, _) = visibility(
+                                            map,
+                                            DepthMap::screen_to_uv([x, y], viewport),
+                                            enc,
+                                        );
+                                        post += shape * v;
+                                    }
+                                }
+                                if shape_weight > 1e-6 {
+                                    let r = (s[2] as f64 * s[3] as f64).sqrt() * 0.5;
+                                    let area = post * s[6] as f64 * s[2] as f64 * s[3] as f64 / 25.;
+                                    bins[bin].observe(
+                                        r,
+                                        on,
+                                        ratio(post, pre),
+                                        s[6] as f64 * pre / shape_weight,
+                                        s[6] as f64 * post / shape_weight,
+                                        area,
+                                    );
+                                    let d = s[2].max(s[3]);
+                                    shape_stats[bin].0 = shape_stats[bin].0.min(d);
+                                    shape_stats[bin].1 = shape_stats[bin].1.max(d);
+                                }
+                            }
+                        }
+                        times.sort_by(f64::total_cmp);
+                        println!(
+                            "SPATIAL_AUDIT {}",
+                            json!({"scene":id,"mode":mode,"anchor":anchor,"viewport":viewport,"seed":seed,"spatial":spatial,"scale":scale,"far_start":far_start,"bins":bins.map(|b|b.report(n)),"entered":entered,"emerged":emerged,"shape":shape_stats.map(|(a,b)|[if a.is_finite(){a}else{0.},b]),"contacts":w.depth_stats(),"hits":w.depth_hit_classes().0,"p95":times[times.len()*95/100]})
+                        );
+                    }
+                }
             }
         }
     }

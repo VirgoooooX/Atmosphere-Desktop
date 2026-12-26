@@ -78,4 +78,29 @@ fn main() {
                 .success()
         );
     }
+    // The rare fully blended legacy weather frame has no inactive layer to skip.
+    // Use the original unbranched pixel shaders for that case.
+    for stage in ["ps", "spritePS"] {
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{stage}-full-mix"));
+        assert!(
+            Command::new(&compiler)
+                .args([
+                    "/nologo",
+                    "/O3",
+                    "/Qstrip_reflect",
+                    "/D",
+                    "ATMOSPHERE_FULL_MIX=1",
+                    "/E",
+                    stage,
+                    "/T",
+                    "ps_5_0",
+                    "/Fo"
+                ])
+                .arg(out)
+                .arg("src/scene.hlsl")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
 }

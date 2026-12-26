@@ -195,6 +195,9 @@ fn depth_jitter(i: usize, group: usize) -> f32 {
 }
 struct Distribution<'a> {
     leaf_size_v21: bool,
+    spatial: bool,
+    perceptual: u8,
+    base_counts: [usize; 3],
     rain_rank: &'a [f32],
     snow: &'a [[f32; 10]],
     leaf_layers: &'a [u8],
@@ -281,16 +284,49 @@ impl Distribution<'_> {
     fn assigned(&self, group: usize, i: usize, s: &mut Sprite) -> Option<f32> {
         let j = depth_jitter(i, group);
         let original = [s[2], s[3]];
+        if self.spatial && self.perceptual > 0 && i >= self.base_counts[group] {
+            // An independent, sparse middle/remote-air cohort. Its nearest
+            // possible depth is well beyond the foreground; never promote
+            // these extras into the legacy near allocation.
+            let middle = depth_jitter(i, group + 19) < 0.24;
+            let z = if middle {
+                19. + 10. * j
+            } else {
+                match group {
+                    0 => 38. + 50. * j,
+                    1 => 48. + 42. * j,
+                    _ => 33. + 23. * j,
+                }
+            };
+            if group == 2 && s[5] == -10. {
+                // Same biological size distribution as original foliage,
+                // with a restrained far-readability floor. Far leaves still
+                // have clearly smaller typical projected dimensions than near.
+                let factor =
+                    1.18 / (1. + z / 23.).powf(0.7) * (1. + 0.20 * ((z - 27.) / 10.).clamp(0., 1.));
+                s[2] *= factor / 0.48;
+                s[3] *= factor / 0.48;
+            }
+            return Some(z);
+        }
         let z = match group {
             0 => {
                 let d = *self.rain_rank.get(i)?;
                 // Existing size/velocity quantile authored by the weather generator.
-                // Only distance changes, never line brightness, width or motion.
-                if d > 0.74 {
+                // Keep the foreground cohort, width, opacity and velocity exactly.
+                // Redistribute distant visual weight out of the middle cohort.
+                let near = 0.74;
+                let mid = if self.spatial { 0.52 } else { 0.40 };
+                if d > near {
                     2.8 + 3.0 * j
-                } else if d > 0.40 {
+                } else if d > mid {
                     8. + 20. * j
                 } else {
+                    // Preserve the authored rain alpha and narrow water streak;
+                    // a small length floor helps distant falling rain register.
+                    if self.spatial {
+                        s[3] *= 1.10;
+                    }
                     38. + 57. * j
                 }
             }
@@ -316,10 +352,30 @@ impl Distribution<'_> {
                     s[6] *= 0.48;
                     2.6 + 2.8 * j
                 } else {
-                    match layer {
-                        0 => 48. + 47. * j,
-                        1 => 12. + 17. * j,
-                        _ => 1.7 + 2.3 * j,
+                    let remaining = self.snow_mid.saturating_sub(mid_extra);
+                    let rank = mid_i.saturating_sub(mid_i * mid_extra / self.snow_mid.max(1));
+                    let deeper = self.spatial
+                        && layer == 1
+                        && spread(rank, remaining, (remaining as f32 * 0.28).round() as usize);
+                    if deeper {
+                        // Move some optically dominant mid flakes away. Keep the
+                        // soft foreground exactly as authored and the far flakes
+                        // visibly smaller than the middle ones.
+                        s[2] *= 0.78;
+                        s[3] = s[2];
+                        48. + 47. * j
+                    } else {
+                        match layer {
+                            0 => {
+                                if self.spatial {
+                                    s[2] *= 1.14;
+                                    s[3] = s[2];
+                                }
+                                48. + 47. * j
+                            }
+                            1 => 12. + 17. * j,
+                            _ => 1.7 + 2.3 * j,
+                        }
                     }
                 }
             }
@@ -337,7 +393,11 @@ impl Distribution<'_> {
                     // others become medium leaves, reducing near visual dominance.
                     s[2] *= 0.52;
                     s[3] *= 0.52;
-                    10. + 12. * j
+                    if self.spatial && ordinal.is_multiple_of(3) {
+                        32. + 25. * j
+                    } else {
+                        10. + 12. * j
+                    }
                 } else if layer == 1 && mid_ordinal.is_multiple_of(if petal { 4 } else { 2 }) {
                     // Normal medium-size leaves or petals also cross the near
                     // space; near count is balanced but no large-leaf flood.
@@ -346,6 +406,14 @@ impl Distribution<'_> {
                         s[3] *= 0.72;
                     }
                     if petal { 3.6 + 1.9 * j } else { 2.8 + 2.8 * j }
+                } else if layer == 1
+                    && self.spatial
+                    && mid_ordinal % 4 == (if petal { 2 } else { 1 })
+                {
+                    // Stable independent depth cohort. Flowers retain their
+                    // deliberately narrow authored size; leaves use the same
+                    // individual biological size sample and perspective below.
+                    32. + 25. * j
                 } else if layer == 1 && petal && mid_ordinal + 1 == self.leaf_mid {
                     32. + 13. * j
                 } else {
@@ -383,7 +451,12 @@ impl Distribution<'_> {
             // for large leaves: every original leaf has its own physical size.
             let serial_layer = *self.leaf_layers.get(i)? as usize;
             let near_limit = 0.88 + 0.12 * ((z - 6.) / 6.).clamp(0., 1.);
-            let factor = near_limit * 1.18 / (1. + z / 23.).powf(0.7);
+            let readability = if self.spatial {
+                1. + 0.20 * ((z - 27.) / 10.).clamp(0., 1.)
+            } else {
+                1.
+            };
+            let factor = near_limit * 1.18 / (1. + z / 23.).powf(0.7) * readability;
             let scale = factor / [0.48, 0.92, 1.52][serial_layer];
             s[2] = original[0] * scale;
             s[3] = original[1] * scale;
@@ -452,6 +525,7 @@ impl SurfaceParticles {
         allow_contact: bool,
         secondary: Option<&crate::depth::DepthMap>,
         scene_scale: f32,
+        far_start: f32,
     ) {
         use crate::depth::{ContactKind, DepthMap};
         self.flight_time += dt;
@@ -496,7 +570,20 @@ impl SurfaceParticles {
             } else {
                 map.particle_scale()
             };
-            let nominal = nominal_ref * scale;
+            // A stable majority of distant particles occupies genuine air
+            // beyond visible mid-distance geometry. Retain a bridging cohort
+            // in the original depth band; never force a trajectory toward a
+            // landmark. Optical sizes still refer to the species/cohort scale.
+            let deep_far = nominal_ref > 30.
+                && distribution.is_some_and(|d| d.spatial)
+                && depth_jitter(i, group + 11) > 0.22;
+            let start = if deep_far { far_start.max(30.) } else { 30. };
+            let reference = if deep_far {
+                start + (nominal_ref - 30.) * 0.82
+            } else {
+                nominal_ref
+            };
+            let nominal = (reference * scale).clamp(map.near, map.far);
             if distribution.is_none() {
                 depths[index] = map.encode_z(nominal);
             }
@@ -522,8 +609,10 @@ impl SurfaceParticles {
             } else if nominal_ref <= 30. {
                 (6.001 * scale, 29.999 * scale)
             } else {
-                (30.001 * scale, 150. * scale)
+                ((start + 0.001) * scale, (start + 120.) * scale)
             };
+            let lo = lo.max(map.near);
+            let hi = hi.min(map.far);
             let amplitude = (nominal * fraction)
                 .min((nominal - lo).max(0.))
                 .min((hi - nominal).max(0.));
@@ -947,6 +1036,8 @@ impl AmbientParticles {
 pub struct Weather {
     key: Option<(usize, usize, usize, bool, bool)>,
     rng: Random,
+    extra_rng: Random,
+    base_counts: [usize; 3],
     #[cfg(test)]
     seed_override: u32,
     previous: f32,
@@ -976,6 +1067,9 @@ pub struct Weather {
     depth_identity: Option<(u32, u32)>,
     secondary_identity: Option<(u32, u32)>,
     pub scene_scale: f32,
+    pub scene_far_start: f32,
+    pub spatial_distribution: bool,
+    pub perceptual_density: u8,
     pub distribution_v2: bool,
     pub leaf_size_v21: bool,
     rain_rank: Vec<f32>,
@@ -984,6 +1078,10 @@ pub struct Weather {
     active_count: usize,
 }
 impl Weather {
+    #[cfg(test)]
+    pub(crate) fn qa_seed(&mut self, seed: u32) {
+        self.seed_override = seed;
+    }
     pub fn glass_opacity(&self) -> f32 {
         crate::model::layer_ease(self.previous - self.fade_start, 0.48)
     }
@@ -1057,15 +1155,36 @@ impl Weather {
         self.depths.clear();
         let distribution = self.distribution_v2.then(|| Distribution {
             leaf_size_v21: self.leaf_size_v21,
-            rain_rank: &self.rain_rank,
-            snow: &self.snow,
-            leaf_layers: &self.leaf_layers,
-            snow_far: self.snow.iter().filter(|d| d[9] == 0.).count(),
-            snow_mid: self.snow.iter().filter(|d| d[9] == 1.).count(),
-            snow_near: self.snow.iter().filter(|d| d[9] == 2.).count(),
-            leaf_near: self.leaf_layers.iter().filter(|&&z| z == 2).count(),
-            leaf_far: self.leaf_layers.iter().filter(|&&z| z == 0).count(),
-            leaf_mid: self.leaf_layers.iter().filter(|&&z| z == 1).count(),
+            spatial: self.spatial_distribution && mode,
+            perceptual: self.perceptual_density,
+            base_counts: self.base_counts,
+            rain_rank: &self.rain_rank[..self.base_counts[0]],
+            snow: &self.snow[..self.base_counts[1]],
+            leaf_layers: &self.leaf_layers[..self.base_counts[2]],
+            snow_far: self.snow[..self.base_counts[1]]
+                .iter()
+                .filter(|d| d[9] == 0.)
+                .count(),
+            snow_mid: self.snow[..self.base_counts[1]]
+                .iter()
+                .filter(|d| d[9] == 1.)
+                .count(),
+            snow_near: self.snow[..self.base_counts[1]]
+                .iter()
+                .filter(|d| d[9] == 2.)
+                .count(),
+            leaf_near: self.leaf_layers[..self.base_counts[2]]
+                .iter()
+                .filter(|&&z| z == 2)
+                .count(),
+            leaf_far: self.leaf_layers[..self.base_counts[2]]
+                .iter()
+                .filter(|&&z| z == 0)
+                .count(),
+            leaf_mid: self.leaf_layers[..self.base_counts[2]]
+                .iter()
+                .filter(|&&z| z == 1)
+                .count(),
         });
         if let Some(map) = map {
             let dt = (p[2] - old_time).clamp(0., crate::MAX_STEP);
@@ -1079,6 +1198,11 @@ impl Weather {
                 contact_anchor.is_some(),
                 secondary,
                 self.scene_scale,
+                if self.scene_far_start.is_finite() && self.scene_far_start >= 30. {
+                    self.scene_far_start
+                } else {
+                    map.weather_far_start()
+                },
             );
             self.depths.resize(self.batch.len(), -1.);
             for (d, old) in self
@@ -1106,6 +1230,34 @@ impl Weather {
             );
             self.surface
                 .draw_ripples(map, viewport, dt, &mut self.batch, &mut self.depths);
+            // Additional far/mid sprites are appended for stable simulation
+            // slot identity. Draw them before their respective original group,
+            // so they cannot visually paint over the original near cohort.
+            // Rotate only complete contiguous weather segments; previous
+            // transitions, atmosphere and detached ripples keep their order.
+            if self.perceptual_density > 0 {
+                for g in 0..3 {
+                    let base = self.base_counts[g];
+                    let actual = [self.rain.len(), self.snow.len(), self.leaves.len()][g];
+                    if actual <= base || base == 0 {
+                        continue;
+                    }
+                    let same_group = |s: &Sprite| match g {
+                        0 => s[5] == -1.,
+                        1 => matches!(s[5] as i32, -2 | -3),
+                        _ => matches!(s[5] as i32, -9 | -10),
+                    };
+                    if let Some(begin) = self.batch[..self.active_count].iter().position(same_group)
+                    {
+                        let end = begin + actual;
+                        if end <= self.active_count && self.batch[begin..end].iter().all(same_group)
+                        {
+                            self.batch[begin..end].rotate_left(base);
+                            self.depths[begin..end].rotate_left(base);
+                        }
+                    }
+                }
+            }
             self.depth_enabled = true;
         } else if let (Some(mix), Some(d)) = (optical_snow, distribution.as_ref()) {
             for (i, s) in self
@@ -1200,6 +1352,10 @@ impl Weather {
                 rng: Random(self.seed_override),
                 #[cfg(test)]
                 seed_override: self.seed_override,
+                #[cfg(test)]
+                extra_rng: Random(self.seed_override ^ 0x4593d27a),
+                #[cfg(not(test))]
+                extra_rng: Random(0x4593d27a),
                 drops,
                 children,
                 distribution_v2: self.distribution_v2,
@@ -1209,6 +1365,9 @@ impl Weather {
                 depth_identity: self.depth_identity,
                 secondary_identity: self.secondary_identity,
                 scene_scale: self.scene_scale,
+                scene_far_start: self.scene_far_start,
+                spatial_distribution: self.spatial_distribution,
+                perceptual_density: self.perceptual_density,
                 previous_sprites,
                 previous_depths,
                 fade_start: if self.key.is_some() { t } else { t - 0.95 },
@@ -1229,6 +1388,8 @@ impl Weather {
         let sleet = k == 13;
         let heavy = lvl == 3;
         let rng = &mut self.rng;
+        let extra_rng = &mut self.extra_rng;
+        let mut er = || extra_rng.next();
         let out = &mut self.batch;
         out.clear();
         self.ambient_slots.clear();
@@ -1588,6 +1749,117 @@ impl Weather {
                     }
                 }
             }
+            // Snapshot original emitter identities before appending any
+            // extras. Separate RNG and these boundaries preserve every
+            // original spawn/respawn and foreground promotion slot.
+            self.base_counts = [self.rain.len(), self.snow.len(), self.leaves.len()];
+            if self.spatial_distribution && self.perceptual_density > 0 {
+                let stronger = self.perceptual_density >= 2;
+                let rain_n = (self.base_counts[0] as f32 * if stronger { 0.16 } else { 0.10 })
+                    .round() as usize;
+                for _ in 0..rain_n {
+                    let d = 0.10 + er() * 0.40;
+                    let wid = [
+                        0.65 + d * 0.65,
+                        0.55 + d * 0.5,
+                        0.85 + d * 0.8,
+                        0.72 + d.powf(1.35) * 1.78,
+                    ][lvl];
+                    let len = [
+                        18. + d * 30.,
+                        14. + d * 20.,
+                        24. + d * 36.,
+                        26. + d.powf(1.15) * 69.,
+                    ][lvl];
+                    let vx = if sleet {
+                        1.6 + d * 1.5
+                    } else {
+                        [0., 1.15, 2.45, 4.6][l] * (1. + d * 0.9)
+                    };
+                    let vy = if sleet {
+                        (10.5 + d * 11.) * 1.05
+                    } else {
+                        (11.5 + d * 13.5) * [0., 0.92, 1.22, 1.62][l]
+                    };
+                    let alpha = if sleet {
+                        (0.14 + d * 0.25) * 1.05
+                    } else {
+                        (0.14 + d * 0.28) * [0., 0.92, 1.18, 1.42][l]
+                    };
+                    self.rain_rank.push(d);
+                    self.rain.push([
+                        er() * (w + 420.),
+                        er() * h,
+                        wid,
+                        len * 1.06,
+                        vx,
+                        vy,
+                        alpha,
+                        0.,
+                    ]);
+                }
+                let snow_n = (self.base_counts[1] as f32 * if stronger { 0.18 } else { 0.12 })
+                    .round() as usize;
+                for _ in 0..snow_n {
+                    // Keep genuinely fine distant flakes; middle sample is
+                    // somewhat larger, with snow's existing soft white shader.
+                    let mid = depth_jitter(self.snow.len(), 20) < 0.24;
+                    let diameter = (if mid { 4.0 } else { 3.2 }) + er() * 2.1;
+                    self.snow.push([
+                        er() * w,
+                        er() * h,
+                        diameter * [0., 0.78, 1.05, 1.45][l],
+                        (0.38 + er() * 0.38) * [0., 0.78, 1.15, 1.85][l],
+                        0.16 * [0., 0.6, 1.2, 2.65][l] * (0.7 + er() * 0.6),
+                        0.2 * if l == 3 { 1.4 } else { 1. },
+                        0.6 + er() * 1.1,
+                        er() * TAU,
+                        0.50 + er() * 0.23,
+                        0.,
+                    ]);
+                }
+                let petal = key.2 == 4;
+                let n = (self.base_counts[2] as f32 * if stronger { 0.65 } else { 0.40 }).round()
+                    as usize;
+                let n = n.min(if petal {
+                    if stronger { 18 } else { 12 }
+                } else {
+                    if stronger { 22 } else { 14 }
+                });
+                let f = ((wind * 20. - 5.) / 22.).clamp(0.25, 1.);
+                for _ in 0..n {
+                    let mid = depth_jitter(self.leaves.len(), 21) < 0.24;
+                    let speed = if mid { 0.86 } else { 0.58 };
+                    let sz = if petal {
+                        (6.4 + er() * 1.8) * 0.90
+                    } else {
+                        (6.6 + er().powf(1.25) * 7.6) * 0.48
+                    };
+                    let vx = (0.95 + er() * 1.35) * (0.65 + f * 1.15) * speed;
+                    let opacity = if er() < if petal { 0.30 } else { 0.34 } {
+                        1.
+                    } else if petal {
+                        0.52 + er() * 0.39
+                    } else {
+                        0.52 + er() * 0.30
+                    };
+                    self.leaf_layers.push(0);
+                    self.leaves.push([
+                        er() * w,
+                        er() * h,
+                        sz,
+                        vx,
+                        (0.45 + er() * 0.72) * if petal { 0.85 } else { 1.05 } * speed,
+                        er() * TAU,
+                        (er() - 0.5) * 0.045,
+                        er() * TAU,
+                        0.03 + er() * 0.045,
+                        er() * TAU,
+                        opacity,
+                        vx,
+                    ]);
+                }
+            }
         }
         let stars = if k == 0 {
             let v = ((night - 0.64) / 0.36).clamp(0., 1.);
@@ -1736,12 +2008,17 @@ impl Weather {
         } else {
             (t * 0.55).sin() * if heavy { 1.2 } else { 0.5 }
         };
-        for d in &mut self.rain {
+        for (i, d) in self.rain.iter_mut().enumerate() {
+            let extra = i >= self.base_counts[0];
+            if extra && !self.depth_enabled {
+                continue;
+            }
             let vx = (shift + d[4]) * wind;
             d[0] += vx * step;
             d[1] += d[5] * step;
             if d[1] > h + 30. {
-                if rain
+                if !extra
+                    && rain
                     && r() < [0., 0.08, 0.22, 0.38][l]
                     && self.splashes.len() < [0, 8, 24, 64][l]
                 {
@@ -1756,8 +2033,9 @@ impl Weather {
                         [0., 5., 7., 9.][l] + r() * if heavy { 12. } else { 7. },
                     ]);
                 }
-                d[1] = -30. - r() * if sleet { 60. } else { 80. };
-                d[0] = r() * w;
+                let dy = if extra { er() } else { r() };
+                d[1] = -30. - dy * if sleet { 60. } else { 80. };
+                d[0] = (if extra { er() } else { r() }) * w;
             }
             if d[0] > w + 40. {
                 d[0] = -40.
@@ -1786,7 +2064,11 @@ impl Weather {
             true
         });
         let gust = ((t * 0.32).sin() * 0.7 + (t * 0.83).sin() * 0.3) * [0., 0.32, 0.62, 1.35][l];
-        for d in &mut self.snow {
+        for (i, d) in self.snow.iter_mut().enumerate() {
+            let extra = i >= self.base_counts[1];
+            if extra && !self.depth_enabled {
+                continue;
+            }
             let z = d[9] as usize;
             let g = if sleet {
                 shift * 0.5
@@ -1797,7 +2079,7 @@ impl Weather {
             d[0] += ((d[4] + g) * wind + (t * d[6] + d[7]).sin() * d[5]) * step;
             if d[1] > h + 24. {
                 d[1] = -24.;
-                d[0] = r() * w;
+                d[0] = (if extra { er() } else { r() }) * w;
             }
             if d[0] > w + 28. {
                 d[0] = -28.
@@ -1820,6 +2102,10 @@ impl Weather {
         }
         let gust = 0.5 + 0.5 * (t * 0.52).sin() * (t * 0.23 + 0.6).sin();
         for (i, b) in self.leaves.iter_mut().enumerate() {
+            let extra = i >= self.base_counts[2];
+            if extra && !self.depth_enabled {
+                continue;
+            }
             b[11] += (b[3] * (0.65 + gust * 1.45) * (0.24 + 0.76 * wind) - b[11])
                 * (1. - 0.965f32.powf(step));
             let petal = key.2 == 4;
@@ -1841,13 +2127,13 @@ impl Weather {
             b[5] += b[6] * (0.32 + wind * 0.53 + gust * 0.85) * step;
             b[7] += b[8] * step;
             if b[0] > w + 38. {
-                b[0] = -30. - r() * 40.;
-                b[1] = r() * h * 0.85;
+                b[0] = -30. - (if extra { er() } else { r() }) * 40.;
+                b[1] = (if extra { er() } else { r() }) * h * 0.85;
                 b[11] = b[3]
             }
             if b[1] > h + 38. {
-                b[1] = -26. - r() * 30.;
-                b[0] = r() * w * 0.85;
+                b[1] = -26. - (if extra { er() } else { r() }) * 30.;
+                b[0] = (if extra { er() } else { r() }) * w * 0.85;
                 b[11] = b[3]
             }
             let petal = key.2 == 4;

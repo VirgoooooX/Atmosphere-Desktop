@@ -414,7 +414,9 @@ impl ActiveLoad {
                     source,
                 }) => {
                     for t in &mut self.targets {
-                        t.builder = Some(gpu::SceneUpload::new(format, exposure, name.clone()));
+                        let mut building = gpu::SceneUpload::new(format, exposure, name.clone());
+                        building.bind_source(source.bytes());
+                        t.builder = Some(building);
                         t.ready = None
                     }
                     self.source = Some(source);
@@ -1020,6 +1022,9 @@ impl Panel {
     }
 
     pub unsafe fn prepare_preview(&mut self, screen: &Screen) -> Result<(), String> {
+        if !screen.gpu.scene_resident() && self.prepared_preview.is_none() {
+            return Ok(());
+        }
         if !std::mem::take(&mut self.preview_pending) {
             return Ok(());
         }
@@ -1099,6 +1104,18 @@ impl Panel {
             self.cancel_draft();
             self.refresh(screen);
         }
+    }
+    // The preview shares scene SRVs on the same D3D device; release its references
+    // only when the settings window is hidden and there is no draft to preserve.
+    pub fn release_idle_preview(&mut self) {
+        if self.candidate.is_none() && !self.load_pending() {
+            self.preview = None;
+            self.prepared_preview = None;
+            self.preview_pending = true;
+        }
+    }
+    pub fn start_restore(&self, id: String) -> loader::Session {
+        self.worker.start(loader::Request::Package(id))
     }
     pub fn load_pending(&self) -> bool {
         self.pending_load.is_some()
@@ -5013,6 +5030,8 @@ mod tests {
                 frames: 0,
                 t: 0.,
                 last: None,
+                quiet_since: None,
+                restore_retry: None,
                 reason: "QA hidden".into(),
                 sim: Simulation::default(),
             }];
@@ -5308,6 +5327,8 @@ mod tests {
                         frames: 0,
                         t: 0.,
                         last: None,
+                        quiet_since: None,
+                        restore_retry: None,
                         reason: "QA frozen".into(),
                         sim: Simulation::default(),
                     };

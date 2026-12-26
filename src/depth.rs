@@ -32,6 +32,7 @@ pub struct DepthMap {
     log_range: f32,
     identity: (u32, u32),
     particle_scale: f32,
+    weather_far_start: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -255,6 +256,40 @@ impl DepthMap {
             median
         };
         let particle_scale = (reference / 12.).clamp(0.15, 40.);
+        // Weather has two different calibration needs: foreground distance
+        // (local foliage/ground above), and a meaningful middle-distance
+        // occluder volume. Sample actual terrestrial surfaces in the shared
+        // cover crop; neither infinitely distant mountains nor water/sky
+        // determine the volume. Only enough real pixels may move the far band.
+        histogram.fill(0);
+        let mut occluders = 0u64;
+        for y in h * 14 / 100..h * 86 / 100 {
+            for x in w * 5 / 100..w * 95 / 100 {
+                let i = y * w + x;
+                let q = codes[i];
+                if q == 65535 || !matches!(semantic[i], 1 | GROUND | BUILDING | ROCK) {
+                    continue;
+                }
+                let z = lut[q as usize] / particle_scale;
+                if (20. ..=95.).contains(&z) {
+                    histogram[q as usize] += 1;
+                    occluders += 1;
+                }
+            }
+        }
+        let weather_far_start = if occluders >= (count / 200).max(16) as u64 {
+            let mut total = 0u64;
+            let q = histogram
+                .iter()
+                .position(|&n| {
+                    total += n as u64;
+                    total * 100 >= occluders * 85
+                })
+                .unwrap_or(0);
+            (lut[q] / particle_scale + 3.).clamp(30., 95.)
+        } else {
+            30.
+        };
         Ok(Self {
             width,
             height,
@@ -271,6 +306,7 @@ impl DepthMap {
             log_range,
             identity: (scene_crc, uint(20)),
             particle_scale,
+            weather_far_start,
         })
     }
 
@@ -283,6 +319,11 @@ impl DepthMap {
     /// robust median visible solid depth to scale independently of image resolution.
     pub fn particle_scale(&self) -> f32 {
         self.particle_scale
+    }
+    /// Scene-calibrated far-air reference, in the same units as particle_scale.
+    /// Reuse the clear anchor during accumulation; never infer hidden geometry.
+    pub fn weather_far_start(&self) -> f32 {
+        self.weather_far_start
     }
 
     /// A bounded, deterministic set of visible ground/vegetation anchors for

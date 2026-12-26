@@ -140,16 +140,29 @@ float3 authoredSnow(float3 bare,float2 uv,float cloud){
 }
 // engine.js updateWallpaper: layer order and premultiplied CSS gradient.
 float3 baseSeason(float2 uv){
+ // Do not discard an earlier source for a weight of exactly one: keeping
+ // the original lerp evaluation avoids RGBA8 rounding changes at endpoints.
  float3 c=summer.SampleLevel(s,uv,0).rgb;
+#ifdef ATMOSPHERE_FULL_MIX
  c=lerp(c,winter.SampleLevel(s,uv,0).rgb,season.w);
  c=lerp(c,spring.SampleLevel(s,uv,0).rgb,season.y);
  c=lerp(c,autumn.SampleLevel(s,uv,0).rgb,season.z);
+#else
+ [branch]if(season.w!=0)c=lerp(c,winter.SampleLevel(s,uv,0).rgb,season.w);
+ [branch]if(season.y!=0)c=lerp(c,spring.SampleLevel(s,uv,0).rgb,season.y);
+ [branch]if(season.z!=0)c=lerp(c,autumn.SampleLevel(s,uv,0).rgb,season.z);
+#endif
  return c;
 }
 float3 legacyBackground(float2 uv,float2 screen){
  float3 c=baseSeason(uv);
+#ifdef ATMOSPHERE_FULL_MIX
  c=lerp(c,mist.SampleLevel(s,uv,0).rgb,mistAlpha);
  c=lerp(c,dark.SampleLevel(s,uv,0).rgb,night);
+#else
+ [branch]if(mistAlpha!=0)c=lerp(c,mist.SampleLevel(s,uv,0).rgb,mistAlpha);
+ [branch]if(night!=0)c=lerp(c,dark.SampleLevel(s,uv,0).rgb,night);
+#endif
  [branch]if(pack>0)c=lerp(c,white.SampleLevel(s,uv,0).rgb*(1-.72*night),snowMask(uv));
  float cloud=cloudAmount(),bare=season.w*(1-season.y)*(1-season.z);
  float direct=(1-covered)*(1-smoothstep(0,1,cloud));
@@ -173,6 +186,9 @@ float3 richBackground(float2 uv){
  float cloud=authoredCloud();
  float3 c=0;
  [branch]if(pack>=1)c=authoredSnowStage(3,uv,cloud);
+#ifndef ATMOSPHERE_FULL_MIX
+ else if(pack>.25)c=authoredSnow(c,uv,cloud);
+#endif
  else {
   bool activeSnow=(pack>0 || (kind>=9 && kind<=12));
   // Model uses winter as a substrate under autumn/spring; compute its final visible weight.
@@ -225,6 +241,9 @@ float density(float2 p){
  return v*255;
 }
 float3 air(float3 c,float2 screen){
+#ifndef ATMOSPHERE_FULL_MIX
+ [branch]if(cover<=.01 && !(kind==0 && night>.01 && fraction>=.001))return c;
+#endif
  float2 uv=crop(screen);
  float visible=skyWeight(uv);
  float3 base=c;

@@ -333,6 +333,8 @@ struct Screen {
     frames: u64,
     t: f64,
     last: Option<Instant>,
+    quiet_since: Option<Instant>,
+    restore_retry: Option<Instant>,
     reason: String,
     sim: Simulation,
 }
@@ -355,6 +357,128 @@ impl Screen {
         (self.gpu.layers, self.thumbs) = scene;
         self.gpu.reset_weather_for_scene();
         self.layers_changed = true;
+        self.quiet_since = None;
+        self.restore_retry = None;
+    }
+    // Shared production deadline for all pause reasons. No frame or simulation
+    // state is touched by reclaim; preview/load ownership can delay it.
+    unsafe fn update_residency(
+        &mut self,
+        now: Instant,
+        frozen: bool,
+        paused: bool,
+        system_suspended: bool,
+        can_park: bool,
+    ) -> Option<Instant> {
+        if !frozen {
+            self.quiet_since = None;
+            return None;
+        }
+        let since = *self.quiet_since.get_or_insert(now);
+        let grace = if paused {
+            30
+        } else if system_suspended {
+            60
+        } else {
+            120
+        };
+        let deadline = since + Duration::from_secs(grace);
+        if self.gpu.scene_resident() && can_park {
+            if now >= deadline {
+                self.gpu.park_scene();
+            } else {
+                return Some(deadline);
+            }
+        }
+        None
+    }
+    fn restore(&mut self, scene: ui::PreparedScene) {
+        if self.gpu.layers.source_key == scene.0.source_key && scene.0.source_key.0 > 0 {
+            (self.gpu.layers, self.thumbs) = scene;
+            self.restore_retry = None;
+            self.quiet_since = None;
+        } else {
+            self.apply(scene);
+        }
+        self.last = None;
+    }
+}
+
+// Reuse exactly the v0.5.1 latest-wins worker, with no independent decoder pool.
+struct WakeLoad {
+    index: usize,
+    monitor: String,
+    device: usize,
+    id: String,
+    session: scene_loader::Session,
+    source: Option<scene_loader::Source>,
+    builder: Option<gpu::SceneUpload>,
+}
+impl WakeLoad {
+    fn new(index: usize, screen: &Screen, id: String, panel: &ui::Panel) -> Self {
+        Self {
+            index,
+            monitor: screen.mon.id.clone(),
+            device: screen.gpu.device_key(),
+            session: panel.start_restore(id.clone()),
+            id,
+            source: None,
+            builder: None,
+        }
+    }
+    fn valid(&self, screen: &Screen, id: &str) -> bool {
+        self.monitor == screen.mon.id
+            && self.device == screen.gpu.device_key()
+            && self.id == id
+            && !screen.gpu.scene_resident()
+    }
+    unsafe fn poll(&mut self, screen: &Screen) -> Result<Option<ui::PreparedScene>, String> {
+        use scene_loader::Event;
+        match self.session.poll() {
+            Ok(Event::Begin {
+                format,
+                exposure,
+                name,
+                source,
+            }) => {
+                let mut b = gpu::SceneUpload::new(format, exposure, name);
+                b.bind_source(source.bytes());
+                self.builder = Some(b);
+                self.source = Some(source);
+            }
+            Ok(Event::Layer {
+                index,
+                w,
+                h,
+                pixels,
+            }) => self
+                .builder
+                .as_mut()
+                .ok_or("restore missing header")?
+                .layer(&screen.gpu, index, w, h, &pixels)?,
+            Ok(Event::Done { depth, thumbs }) => {
+                if !self
+                    .source
+                    .take()
+                    .ok_or("restore missing source")?
+                    .current()
+                {
+                    return Err("scene changed during restore".into());
+                }
+                let layers = self
+                    .builder
+                    .take()
+                    .ok_or("restore missing layers")?
+                    .finish(&screen.gpu, depth)?;
+                return Ok(Some((layers, thumbs.into())));
+            }
+            Ok(Event::Failed(e)) => return Err(e),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                return Err("scene restore interrupted".into());
+            }
+        }
+        Ok(None)
     }
 }
 impl Drop for Screen {
@@ -392,6 +516,8 @@ unsafe fn screens(cfg: &mut Config) -> Result<Vec<Screen>, String> {
             frames: 0,
             t: 0.,
             last: None,
+            quiet_since: None,
+            restore_retry: None,
             reason: String::new(),
             sim: Simulation::default(),
         };
@@ -530,6 +656,8 @@ unsafe fn run(
     let timer = CreateWaitableTimerExW(null(), null(), 2, 0x1f0003);
     let mut power = SYSTEM_POWER_STATUS::default();
     let mut stage = 0;
+    let mut wake_load: Option<WakeLoad> = None;
+    let mut wake_needed = Vec::new();
     loop {
         let mut msg = MSG::default();
         let mut rebuild = false;
@@ -611,6 +739,7 @@ unsafe fn run(
                 .iter()
                 .map(|s| (s.mon.id.clone(), s.sim.clone()))
                 .collect::<std::collections::BTreeMap<_, _>>();
+            wake_load = None;
             list.clear();
             for _ in 0..10 {
                 if let Ok(v) = screens(&mut cfg) {
@@ -679,9 +808,38 @@ unsafe fn run(
         let mut shared_updated = false;
         let mut changed = false;
         let mut draw_failed = false;
-        for s in &mut list {
-            let reason =
+        let panel_hidden = IsWindowVisible(h) == 0 || IsIconic(h) != 0 || FLAGS.load(Relaxed) != 0;
+        if panel_hidden {
+            panel.release_idle_preview();
+        }
+        let preview_requested =
+            !panel_hidden && panel.preview_active() && panel.candidate.is_none();
+        wake_needed.resize(list.len(), false);
+        wake_needed.fill(false);
+        for (i, s) in list.iter_mut().enumerate() {
+            let playback =
                 playback_reason(s.mon.rect, blocker, cfg.always, paused, FLAGS.load(Relaxed));
+            let frozen = playback != "播放中" && s.frames > 0;
+            let preview_wants_scene = preview_requested && panel.index == i;
+            let can_park = !panel.load_pending()
+                && (panel.index != i
+                    || (panel_hidden && panel.preview.is_none() && panel.candidate.is_none()));
+            if let Some(deadline) =
+                s.update_residency(now, frozen, paused, FLAGS.load(Relaxed) != 0, can_park)
+            {
+                next = next.min(deadline);
+            }
+            let resident = s.gpu.scene_resident();
+            wake_needed[i] = !resident && (!frozen || preview_wants_scene);
+            let reason = if !resident && !frozen {
+                if s.restore_retry.is_some_and(|t| t > now) {
+                    "恢复失败 · 等待重试"
+                } else {
+                    "恢复场景"
+                }
+            } else {
+                playback
+            };
             if reason != s.reason {
                 eprintln!(
                     "{seconds:.3} {} {reason} frame={} t={:.6} x={:.6}",
@@ -693,7 +851,7 @@ unsafe fn run(
                 s.reason = reason.into();
                 changed = true;
             }
-            if reason != "播放中" && s.frames > 0 {
+            if frozen || !resident {
                 s.last = None;
                 continue;
             }
@@ -805,6 +963,57 @@ unsafe fn run(
             if panel.load_pending() {
                 next = next.min(Instant::now() + Duration::from_millis(8));
             }
+        }
+        // Restores are subordinate to explicit scene selection. One upload per loop;
+        // no desktop frame or simulation update until the complete scene is resident.
+        if let Some(mut load) = wake_load.take()
+            && !panel.load_pending()
+            && wake_needed.get(load.index) == Some(&true)
+            && list
+                .get(load.index)
+                .is_some_and(|s| load.valid(s, &cfg.scene(&s.mon.id).package))
+        {
+            let i = load.index;
+            match load.poll(&list[i]) {
+                Ok(Some(scene)) => {
+                    list[i].restore(scene);
+                    if panel.index == i && panel.candidate.is_none() {
+                        panel.refresh(&list[i]);
+                    }
+                    changed = true;
+                    next = next.min(Instant::now());
+                }
+                Ok(None) => {
+                    wake_load = Some(load);
+                }
+                Err(e) => {
+                    eprintln!("{} restore deferred: {e}", list[i].mon.id);
+                    list[i].restore_retry = Some(Instant::now() + Duration::from_secs(15));
+                    changed = true;
+                }
+            }
+        }
+        if wake_load.is_none() && !panel.load_pending() {
+            for (i, s) in list.iter().enumerate() {
+                if wake_needed[i] && !s.gpu.scene_resident() {
+                    if let Some(retry) = s.restore_retry
+                        && retry > now
+                    {
+                        next = next.min(retry);
+                        continue;
+                    }
+                    wake_load = Some(WakeLoad::new(
+                        i,
+                        s,
+                        cfg.scene(&s.mon.id).package.clone(),
+                        &panel,
+                    ));
+                    break;
+                }
+            }
+        }
+        if wake_load.is_some() {
+            next = next.min(Instant::now() + Duration::from_millis(8));
         }
         let preview_active = panel.preview_active() && FLAGS.load(Relaxed) == 0;
         if preview_active && let Err(e) = panel.prepare_preview(&list[panel.index]) {

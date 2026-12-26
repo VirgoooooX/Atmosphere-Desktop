@@ -19,6 +19,7 @@ pub struct Layers {
     views: Vec<Option<ID3D11ShaderResourceView>>,
     exposure: f32,
     pub name: String,
+    pub source_key: (usize, u32),
     pub depth: Option<std::sync::Arc<crate::depth::DepthMap>>,
     depth_view: Option<ID3D11ShaderResourceView>,
     snow_depths: [Option<std::sync::Arc<crate::depth::DepthMap>>; 3],
@@ -90,6 +91,7 @@ pub struct SceneUpload {
     format: u32,
     exposure: f32,
     name: String,
+    source_key: (usize, u32),
     views: Vec<Option<ID3D11ShaderResourceView>>,
 }
 impl SceneUpload {
@@ -98,8 +100,15 @@ impl SceneUpload {
             format,
             exposure,
             name,
+            source_key: (0, 0),
             views: vec![None; pack::PARTS],
         }
+    }
+    pub fn bind_source(&mut self, bytes: &[u8]) {
+        self.source_key = (
+            bytes.len(),
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()),
+        );
     }
     pub unsafe fn layer(
         &mut self,
@@ -175,6 +184,7 @@ impl SceneUpload {
             rich_snow: self.format >= 3,
             exposure: self.exposure,
             name: self.name,
+            source_key: self.source_key,
         })
     }
 }
@@ -187,6 +197,8 @@ pub struct Renderer {
     ps: ID3D11PixelShader,
     sprite_vs: ID3D11VertexShader,
     sprite_ps: ID3D11PixelShader,
+    full_mix_ps: ID3D11PixelShader,
+    full_mix_sprite_ps: ID3D11PixelShader,
     blend: ID3D11BlendState,
     buffer: ID3D11Buffer,
     depth_buffer: ID3D11Buffer,
@@ -198,6 +210,12 @@ pub struct Renderer {
     pub layers: Layers,
     pub viewport: [f32; 2],
     pub size: [f32; 2],
+    #[cfg(test)]
+    pub qa_spatial_override: Option<bool>,
+    #[cfg(test)]
+    qa_perceptual_override: Option<u8>,
+    #[cfg(test)]
+    qa_layer_filter: Option<i8>,
 }
 impl Renderer {
     pub unsafe fn new(hwnd: *mut c_void, width: u32, height: u32) -> Result<Self> {
@@ -297,6 +315,18 @@ impl Renderer {
             RenderTargetWriteMask: D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8,
         };
         device.CreateBlendState(&desc, Some(&mut blend))?;
+        let mut full_mix_ps = None;
+        let mut full_mix_sprite_ps = None;
+        device.CreatePixelShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/ps-full-mix")),
+            None,
+            Some(&mut full_mix_ps),
+        )?;
+        device.CreatePixelShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/spritePS-full-mix")),
+            None,
+            Some(&mut full_mix_sprite_ps),
+        )?;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
                 ByteWidth: 65536,
@@ -322,11 +352,19 @@ impl Renderer {
             overlay: None,
             layers: Layers::default(),
             viewport: [width as _, height as _],
+            #[cfg(test)]
+            qa_spatial_override: None,
+            #[cfg(test)]
+            qa_perceptual_override: None,
+            #[cfg(test)]
+            qa_layer_filter: None,
             weather: Default::default(),
             vs: vs.unwrap(),
             ps: ps.unwrap(),
             sprite_vs: sprite_vs.unwrap(),
             sprite_ps: sprite_ps.unwrap(),
+            full_mix_ps: full_mix_ps.unwrap(),
+            full_mix_sprite_ps: full_mix_sprite_ps.unwrap(),
             blend: blend.unwrap(),
             buffer: buffer.unwrap(),
             depth_buffer: depth_buffer.unwrap(),
@@ -386,6 +424,8 @@ impl Renderer {
             ps: self.ps.clone(),
             sprite_vs: self.sprite_vs.clone(),
             sprite_ps: self.sprite_ps.clone(),
+            full_mix_ps: self.full_mix_ps.clone(),
+            full_mix_sprite_ps: self.full_mix_sprite_ps.clone(),
             blend: self.blend.clone(),
             buffer: self.buffer.clone(),
             depth_buffer: self.depth_buffer.clone(),
@@ -394,6 +434,12 @@ impl Renderer {
             weather: Default::default(),
             viewport: self.viewport,
             size: [width as _, height as _],
+            #[cfg(test)]
+            qa_spatial_override: self.qa_spatial_override,
+            #[cfg(test)]
+            qa_perceptual_override: self.qa_perceptual_override,
+            #[cfg(test)]
+            qa_layer_filter: self.qa_layer_filter,
         })
     }
     pub fn clear_overlay(&mut self) {
@@ -528,6 +574,7 @@ impl Renderer {
     ) -> std::result::Result<Layers, String> {
         let (m, layers) = pack::parse(data)?;
         let mut building = SceneUpload::new(m.format, m.exposure, m.name.clone());
+        building.bind_source(data);
         for (i, b) in layers.into_iter().enumerate() {
             if b.is_empty() {
                 continue;
@@ -538,6 +585,27 @@ impl Renderer {
             building.layer(self, i, w, h, &p)?;
         }
         building.finish(self, prepare_depth(data, &m))
+    }
+    pub fn scene_resident(&self) -> bool {
+        self.layers
+            .views
+            .get(pack::ATLAS)
+            .is_some_and(Option::is_some)
+    }
+    // Drop immutable scene inputs only. Keep the last submitted image and the
+    // complete weather state; never Present while the scene is parked.
+    pub unsafe fn park_scene(&mut self) {
+        if !self.scene_resident() {
+            return;
+        }
+        self.ctx
+            .PSSetShaderResources(0, Some(&[const { None }; 26]));
+        self.layers.views.fill(None);
+        self.layers.depth = None;
+        self.layers.depth_view = None;
+        self.layers.snow_depths.fill(None);
+        self.layers.snow_depth_views.fill(None);
+        self.ctx.Flush();
     }
     pub fn device_key(&self) -> usize {
         use windows::core::Interface;
@@ -750,9 +818,31 @@ impl Renderer {
         frame[..32].copy_from_slice(&params);
         self.weather.distribution_v2 = self.layers.any_depth();
         self.weather.leaf_size_v21 = self.layers.any_depth();
-        self.weather.scene_scale = (0..4)
-            .find_map(|i| self.layers.depth_at(i))
+        let clear_calibration = (0..4).find_map(|i| self.layers.depth_at(i));
+        self.weather.scene_scale = clear_calibration
+            .as_ref()
             .map_or(1., |map| map.particle_scale());
+        self.weather.scene_far_start = clear_calibration
+            .as_ref()
+            .map_or(30., |map| map.weather_far_start());
+        self.weather.spatial_distribution = self.layers.any_depth();
+        #[cfg(test)]
+        if let Some(enabled) = self.qa_spatial_override {
+            self.weather.spatial_distribution = enabled && self.layers.any_depth();
+        }
+        self.weather.perceptual_density = if self.weather.spatial_distribution {
+            1
+        } else {
+            0
+        };
+        #[cfg(test)]
+        if let Some(level) = self.qa_perceptual_override {
+            self.weather.perceptual_density = if self.weather.spatial_distribution {
+                level.min(2)
+            } else {
+                0
+            };
+        }
         frame[32..36].copy_from_slice(&self.weather.update_with_anchor_depth(
             &params,
             self.viewport,
@@ -774,8 +864,17 @@ impl Renderer {
         }
         self.ctx
             .UpdateSubresource(&self.constants, 0, None, frame.as_ptr().cast(), 0, 0);
+        // Legacy fully blended frames have no inactive color image to skip.
+        let full_mix = !self.layers.rich_snow && params[5..=9].iter().all(|&w| w != 0.);
         self.ctx.VSSetShader(&self.vs, None);
-        self.ctx.PSSetShader(&self.ps, None);
+        self.ctx.PSSetShader(
+            if full_mix {
+                &self.full_mix_ps
+            } else {
+                &self.ps
+            },
+            None,
+        );
         self.ctx.OMSetBlendState(None, None, u32::MAX);
         self.ctx.Draw(3, 0);
         let accent = if sample && frame[32] < 0.01 {
@@ -792,9 +891,46 @@ impl Renderer {
                 .batch
                 .resize(count.div_ceil(2048) * 2048, [0.; 8]);
             self.ctx.VSSetShader(&self.sprite_vs, None);
-            self.ctx.PSSetShader(&self.sprite_ps, None);
+            self.ctx.PSSetShader(
+                if full_mix {
+                    &self.full_mix_sprite_ps
+                } else {
+                    &self.sprite_ps
+                },
+                None,
+            );
             self.ctx.OMSetBlendState(&self.blend, None, u32::MAX);
-            for (i, chunk) in self.weather.batch.as_chunks::<2048>().0.iter().enumerate() {
+            let sprites = self.weather.batch.as_slice();
+            #[cfg(test)]
+            let qa_filtered = self.qa_layer_filter.map(|filter| {
+                let mut copy = sprites.to_vec();
+                let (near, mid) = clear_calibration.as_ref().map_or((0., 0.), |map| {
+                    (
+                        map.encode_z(6. * self.weather.scene_scale),
+                        map.encode_z(30. * self.weather.scene_scale),
+                    )
+                });
+                for (i, s) in copy.iter_mut().enumerate() {
+                    if !matches!(s[5] as i32, -1 | -2 | -3 | -9 | -10) {
+                        continue;
+                    }
+                    let z = self.weather.depths.get(i).copied().unwrap_or(-1.);
+                    let band = if z < near {
+                        0
+                    } else if z <= mid {
+                        1
+                    } else {
+                        2
+                    };
+                    if filter < 0 || band != filter {
+                        s[6] = 0.;
+                    }
+                }
+                copy
+            });
+            #[cfg(test)]
+            let sprites = qa_filtered.as_deref().unwrap_or(sprites);
+            for (i, chunk) in sprites.as_chunks::<2048>().0.iter().enumerate() {
                 self.ctx
                     .UpdateSubresource(&self.buffer, 0, None, chunk.as_ptr().cast(), 0, 0);
                 if enable_depth {
@@ -1909,6 +2045,593 @@ fn alpine_meadow_render_all_modes_and_optics() {
             );
             assert!(bins.iter().map(|b| b[0]).sum::<u64>() > 0);
             assert!(range[0].is_finite() && range[1] >= range[0]);
+        }
+    }
+}
+
+/// A/B the actual committed shader and textures using identical simulation
+/// times, native backbuffer readback, and the real fixed presets. Test-only
+/// filtering isolates RGB delta energy from each actual spatial particle band.
+#[test]
+#[ignore = "Real hidden D3D11 A/B and optional frame sequence; no wallpaper/config changes"]
+fn spatial_distribution_native_gpu_ab() {
+    use crate::model::{Config, Scene, Simulation};
+    use std::path::PathBuf;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    struct Window(windows_sys::Win32::Foundation::HWND);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+    fn delta(a: &[u8], b: &[u8]) -> (u64, u64) {
+        let mut energy = 0u64;
+        let mut pixels = 0u64;
+        for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+            let d = (0..3).map(|i| a[i].abs_diff(b[i]) as u64).sum::<u64>();
+            energy += d;
+            pixels += u64::from(d >= 3);
+        }
+        (energy, pixels)
+    }
+    let out = PathBuf::from(std::env::var_os("ATMOSPHERE_DEPTH_QA_DIR").unwrap());
+    assert!(out.is_dir());
+    let video = std::env::var_os("ATMOSPHERE_QA_VIDEO").is_some();
+    let native_crop = std::env::var_os("ATMOSPHERE_QA_NATIVE_CROP").is_some();
+    let video_step = std::env::var("ATMOSPHERE_QA_VIDEO_STEP")
+        .ok()
+        .and_then(|x| x.parse::<usize>().ok())
+        .unwrap_or(3)
+        .clamp(1, 3);
+    let video_mode = std::env::var("ATMOSPHERE_QA_VIDEO_MODE").unwrap_or_else(|_| "autumn".into());
+    let cfg = Config::default();
+    unsafe {
+        for (w, h) in if video {
+            if native_crop {
+                vec![(3440, 1440)]
+            } else {
+                vec![(1720, 720)]
+            }
+        } else {
+            vec![(1920, 1080), (3440, 1440)]
+        } {
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let _window = Window(hwnd);
+            let mut r = Renderer::new(hwnd, w, h).unwrap();
+            for (id, data) in [
+                ("lighthouse", pack::LIGHTHOUSE),
+                ("meadow", pack::ALPINE_MEADOW),
+                ("legacy", pack::BUILTIN),
+            ] {
+                if video && id != "lighthouse" {
+                    continue;
+                }
+                r.layers = r.prepare_layers(data, |_, _, _, _| {}).unwrap();
+                let modes = if video {
+                    match video_mode.as_str() {
+                        "spring" => vec![(3, "spring")],
+                        "rain" => vec![(12, "rain")],
+                        "snow" => vec![(16, "snow")],
+                        _ => vec![(13, "autumn")],
+                    }
+                } else if id == "legacy" {
+                    vec![(13, "autumn")]
+                } else {
+                    vec![(3, "spring"), (13, "autumn"), (12, "rain"), (16, "snow")]
+                };
+                for (preset, mode) in modes {
+                    let mut legacy_frame = None;
+                    for spatial in [false, true] {
+                        r.qa_spatial_override = Some(spatial);
+                        r.qa_perceptual_override = Some(
+                            std::env::var("ATMOSPHERE_QA_DENSITY")
+                                .ok()
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(1),
+                        );
+                        r.qa_layer_filter = None;
+                        r.reset_weather_for_scene();
+                        r.weather.qa_seed(17);
+                        let scene = Scene::preset(preset);
+                        let mut sim = Simulation::default();
+                        let mut times = Vec::new();
+                        let mut sum_energy = [0u64; 3];
+                        let mut sum_pixels = [0u64; 3];
+                        let mut last_p = [0f32; 32];
+                        let steps = if video { 360 } else { 360 };
+                        for step in 0..steps {
+                            sim.tick(&scene, &cfg, if step == 0 { 0. } else { 1. / 30. });
+                            let mut p = sim.params;
+                            p[2] = sim.elapsed as f32;
+                            p[22] = -1.;
+                            last_p = p;
+                            if step % 24 == 0 {
+                                if let Some(ms) = r.draw_timed(p, false).unwrap().1 {
+                                    times.push(ms);
+                                }
+                            } else {
+                                r.draw(p, false).unwrap();
+                            }
+                            if video && step % video_step == 0 {
+                                let frame = r.capture_rgba8().unwrap();
+                                let frame = if native_crop {
+                                    // Actual native 3440x1440 backbuffer, unscaled
+                                    // 1:1 crop of the lighthouse/adjacent sky. This
+                                    // is only for clear viewing, not an emitter target.
+                                    let (x0, y0, cw, ch) = (128usize, 0usize, 1280usize, 960usize);
+                                    let mut crop = Vec::with_capacity(cw * ch * 4);
+                                    for y in y0..y0 + ch {
+                                        let offset = (y * w as usize + x0) * 4;
+                                        crop.extend_from_slice(&frame[offset..offset + cw * 4]);
+                                    }
+                                    crop
+                                } else {
+                                    frame
+                                };
+                                std::fs::write(
+                                    out.join(format!(
+                                        "video-{}-{:04}.rgba",
+                                        u8::from(spatial),
+                                        step / video_step
+                                    )),
+                                    frame,
+                                )
+                                .unwrap();
+                            }
+                            if !video && step % 120 == 119 && id != "legacy" {
+                                let full = r.capture_rgba8().unwrap();
+                                std::fs::write(
+                                    out.join(format!(
+                                        "ab-{id}-{w}x{h}-{mode}-{}-{step}.rgba",
+                                        u8::from(spatial)
+                                    )),
+                                    full,
+                                )
+                                .unwrap();
+                                r.qa_layer_filter = Some(-1);
+                                r.draw(p, false).unwrap();
+                                let blank = r.capture_rgba8().unwrap();
+                                for i in 0..3 {
+                                    r.qa_layer_filter = Some(i as i8);
+                                    r.draw(p, false).unwrap();
+                                    let frame = r.capture_rgba8().unwrap();
+                                    let (e, pixels) = delta(&frame, &blank);
+                                    sum_energy[i] += e;
+                                    sum_pixels[i] += pixels;
+                                }
+                                // Resume normal rendering; filtered constants never modify the simulation.
+                                r.qa_layer_filter = None;
+                                r.draw(p, false).unwrap();
+                            }
+                        }
+                        assert!(!times.is_empty());
+                        times.sort_by(f64::total_cmp);
+                        let last = r.capture_rgba8().unwrap();
+                        if id == "legacy" {
+                            assert!(!r.weather.spatial_distribution && r.weather.depths.is_empty());
+                            if let Some(old) = legacy_frame.take() {
+                                assert_eq!(last, old, "old 2D changed");
+                            } else {
+                                legacy_frame = Some(last);
+                            }
+                        } else {
+                            assert!(r.depth_stats().2 <= 32);
+                            assert!(r.weather.depths.iter().any(|&z| z > 0.));
+                        }
+                        // No draw or present while paused; don't clear the actual backbuffer.
+                        if !video && id != "legacy" && mode == "autumn" && spatial {
+                            let frozen = r.capture_rgba8().unwrap();
+                            std::thread::sleep(std::time::Duration::from_millis(250));
+                            assert_eq!(frozen, r.capture_rgba8().unwrap(), "frozen frame changed");
+                            r.draw(last_p, false).unwrap();
+                        }
+                        println!(
+                            "SPATIAL_GPU {id} {w}x{h} {mode} opt={} area_energy={sum_energy:?} pixel_count={sum_pixels:?} contacts={:?} p95_ms={:.4}",
+                            u8::from(spatial),
+                            r.depth_stats(),
+                            times[times.len() * 95 / 100]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "Runtime native D3D11 A/B uses external original shader bytecode"]
+fn runtime_exact_shader_ab() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let dir = std::path::PathBuf::from(std::env::var_os("ATMOSPHERE_PERF_BASELINE").unwrap());
+    let old_ps = std::fs::read(dir.join("ps")).unwrap();
+    let old_sprite = std::fs::read(dir.join("spritePS")).unwrap();
+    fn percentile(v: &mut [f64], p: f64) -> f64 {
+        v.sort_by(f64::total_cmp);
+        v[((v.len() as f64 * p).ceil() as usize).saturating_sub(1)]
+    }
+    unsafe {
+        for (w, h) in [(960u32, 540u32), (3440, 1440)] {
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let mut r = Renderer::new(hwnd, w, h).unwrap();
+            let new_ps = r.ps.clone();
+            let new_sprite = r.sprite_ps.clone();
+            let mut ps = None;
+            let mut sprite = None;
+            r.device
+                .CreatePixelShader(&old_ps, None, Some(&mut ps))
+                .unwrap();
+            r.device
+                .CreatePixelShader(&old_sprite, None, Some(&mut sprite))
+                .unwrap();
+            for (id, data) in [
+                ("mountain", pack::BUILTIN),
+                ("lighthouse", pack::LIGHTHOUSE),
+                ("alpine", pack::ALPINE_MEADOW),
+            ] {
+                r.reset_weather_for_scene();
+                r.layers = r.prepare_layers(data, |_, _, _, _| {}).unwrap();
+                for mode in [
+                    "clear",
+                    "spring",
+                    "autumn",
+                    "night",
+                    "mist",
+                    "rain",
+                    "snow",
+                    "transition",
+                ] {
+                    let mut states: [crate::particles::Weather; 2] =
+                        std::array::from_fn(|_| Default::default());
+                    let mut gpu: [Vec<f64>; 2] = Default::default();
+                    let mut submit: [Vec<f64>; 2] = Default::default();
+                    let mut max_diff = 0u8;
+                    let mut different = 0usize;
+                    let mut total = 0usize;
+                    let mut exact_frames = 0usize;
+                    let mut compared = 0usize;
+                    let mut sums = 0u64;
+                    for n in 0..48 {
+                        let t = n as f32 / 30.;
+                        let mut p = match mode {
+                            "spring" | "autumn" | "rain" | "snow" => {
+                                crate::depth_demo_params(mode, t)
+                            }
+                            _ => {
+                                let mut p = [0.; 32];
+                                p[4] = 1.;
+                                p[25] = 1.;
+                                p[13] = 2.;
+                                p[14] = 0.25;
+                                p
+                            }
+                        };
+                        match mode {
+                            "night" => {
+                                p[8] = 1.;
+                                p[20] = 0.65;
+                                p[18] = 0.25;
+                                p[19] = 0.3;
+                                p[30] = 1.;
+                                p[26] = 0.10;
+                            }
+                            "mist" => {
+                                p[9] = 0.8;
+                                p[12] = 4.;
+                                p[27] = 0.4;
+                            }
+                            "snow" => {
+                                p[11] = 0.5;
+                                p[12] = 13.;
+                                p[13] = 3.;
+                                p[7] = 1.;
+                            }
+                            "transition" => {
+                                p[4] = 0.;
+                                p[5] = 0.38;
+                                p[6] = 0.45;
+                                p[7] = 0.8;
+                                p[8] = 0.42;
+                                p[9] = 0.35;
+                                p[11] = 0.39;
+                                p[12] = 7.;
+                                p[13] = 2.;
+                                p[24] = 0.6;
+                                p[27] = 0.3;
+                                p[28] = 0.42;
+                                p[29] = 0.4;
+                            }
+                            "rain" => {
+                                p[28] = 0.65;
+                                p[29] = 0.30;
+                            }
+                            _ => {}
+                        }
+                        p[2] = t;
+                        p[22] = -1.;
+                        let capture = n == 0 || n == 24 || n == 47;
+                        let mut frames: [Option<Vec<u8>>; 2] = [None, None];
+                        for i in [n % 2, 1 - n % 2] {
+                            std::mem::swap(&mut r.weather, &mut states[i]);
+                            r.ps = if i == 0 {
+                                ps.as_ref().unwrap().clone()
+                            } else {
+                                new_ps.clone()
+                            };
+                            r.sprite_ps = if i == 0 {
+                                sprite.as_ref().unwrap().clone()
+                            } else {
+                                new_sprite.clone()
+                            };
+                            if n >= 8 && n % 2 == 0 {
+                                if let Some(ms) = r.draw_timed(p, false).unwrap().1 {
+                                    gpu[i].push(ms)
+                                }
+                            } else {
+                                let start = std::time::Instant::now();
+                                r.draw(p, false).unwrap();
+                                if n >= 8 {
+                                    submit[i].push(start.elapsed().as_secs_f64() * 1000.)
+                                }
+                            }
+                            if capture {
+                                frames[i] = Some(r.capture_rgba8().unwrap());
+                            }
+                            std::mem::swap(&mut r.weather, &mut states[i]);
+                        }
+                        if capture {
+                            let a = frames[0].take().unwrap();
+                            let b = frames[1].take().unwrap();
+                            compared += 1;
+                            if a == b {
+                                exact_frames += 1;
+                            }
+                            for (&x, &y) in a.iter().zip(&b) {
+                                let d = x.abs_diff(y);
+                                max_diff = max_diff.max(d);
+                                different += usize::from(d > 0);
+                                sums += d as u64;
+                                total += 1;
+                            }
+                        }
+                    }
+                    println!(
+                        "PERF_SHADER {id} {w}x{h} {mode} exact={exact_frames}/{compared} max={max_diff} changed={different}/{total} mae={:.7} gpu50={:.5}->{:.5} gpu95={:.5}->{:.5} submit95={:.5}->{:.5}",
+                        sums as f64 / total as f64,
+                        percentile(&mut gpu[0], 0.5),
+                        percentile(&mut gpu[1], 0.5),
+                        percentile(&mut gpu[0], 0.95),
+                        percentile(&mut gpu[1], 0.95),
+                        percentile(&mut submit[0], 0.95),
+                        percentile(&mut submit[1], 0.95)
+                    );
+                    assert!(max_diff == 0, "{id} {mode}: shader must match exactly");
+                }
+            }
+            drop(r);
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+#[test]
+#[ignore = "Native hidden D3D11 freeze/reclaim/resume with actual application restore"]
+fn runtime_freeze_reclaim_probe() {
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        for (grace, manual, system) in [(30, true, false), (60, false, true), (120, false, false)] {
+            let (w, h) = (3440u32, 1440u32);
+            let window = |w, h| {
+                CreateWindowExW(
+                    0,
+                    windows_sys::core::w!("STATIC"),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    w as i32,
+                    h as i32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            let hwnd = window(w, h);
+            assert!(!hwnd.is_null());
+            let r = Renderer::new(hwnd, w, h).unwrap();
+            let mut screen = crate::Screen {
+                h: hwnd,
+                mon: crate::Monitor {
+                    rect: windows_sys::Win32::Foundation::RECT {
+                        left: 0,
+                        top: 0,
+                        right: w as i32,
+                        bottom: h as i32,
+                    },
+                    id: "perf-hidden".into(),
+                },
+                gpu: r,
+                thumbs: std::rc::Rc::default(),
+                layers_changed: false,
+                frames: 90,
+                t: 1.5,
+                last: None,
+                quiet_since: None,
+                restore_retry: None,
+                reason: "QA".into(),
+                sim: crate::Simulation::default(),
+            };
+            screen.apply(crate::ui::prepare_scene(&screen.gpu, pack::LIGHTHOUSE).unwrap());
+            let sample = |r: &mut Renderer, n| {
+                let mut p = crate::depth_demo_params("autumn", n as f32 / 60.);
+                p[22] = -1.;
+                r.draw(p, false).unwrap();
+            };
+            for n in 0..=90 {
+                sample(&mut screen.gpu, n);
+            }
+            let expected = screen.gpu.capture_rgba8().unwrap();
+            screen.gpu.reset_weather_for_scene();
+            for n in 0..90 {
+                sample(&mut screen.gpu, n);
+            }
+            let saved = screen.gpu.capture_rgba8().unwrap();
+            let contact = screen.gpu.weather.qa_depth_binding();
+            let key = screen.gpu.layers.source_key;
+            assert!(screen.gpu.scene_resident() && key.0 > 0);
+            let phase = |what: &str| {
+                println!(
+                    "FREEZE_PHASE {what} epoch_ms={}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis()
+                )
+            };
+            phase("resident");
+            let paused_at = Instant::now();
+            let expires = paused_at + Duration::from_secs(grace);
+            assert_eq!(
+                screen.update_residency(paused_at, true, manual, system, true),
+                Some(expires)
+            );
+            // Actual elapsed seconds, not an artificially advanced Instant.
+            std::thread::sleep(
+                expires
+                    .saturating_duration_since(Instant::now())
+                    .saturating_sub(Duration::from_secs(1)),
+            );
+            assert!(screen.gpu.scene_resident());
+            assert_eq!(
+                screen.update_residency(Instant::now(), true, manual, system, true),
+                Some(expires)
+            );
+            assert_eq!(screen.gpu.capture_rgba8().unwrap(), saved);
+            std::thread::sleep(
+                expires.saturating_duration_since(Instant::now()) + Duration::from_millis(50),
+            );
+            // Active preview/load owner must prevent parking even after the deadline.
+            assert!(
+                screen
+                    .update_residency(Instant::now(), true, manual, system, false)
+                    .is_none()
+            );
+            assert!(screen.gpu.scene_resident());
+            assert!(
+                screen
+                    .update_residency(Instant::now(), true, manual, system, true)
+                    .is_none()
+            );
+            println!(
+                "FREEZE_GRACE {grace}s elapsed={:.3}s",
+                paused_at.elapsed().as_secs_f64()
+            );
+            assert!(!screen.gpu.scene_resident());
+            assert_eq!(screen.gpu.layers.source_key, key);
+            assert_eq!(screen.gpu.weather.qa_depth_binding(), contact);
+            assert_eq!(screen.gpu.capture_rgba8().unwrap(), saved);
+            phase("parked");
+            std::thread::sleep(Duration::from_secs(4));
+            let second = window(960, 540);
+            let mut secondary = Renderer::new(second, 960, 540).unwrap();
+            secondary.layers = secondary
+                .prepare_layers(pack::BUILTIN, |_, _, _, _| {})
+                .unwrap();
+            sample(&mut secondary, 0);
+            let sec_before = secondary.capture_rgba8().unwrap();
+            let worker = crate::scene_loader::Worker::new();
+            let now = Instant::now();
+            let mut wake = crate::WakeLoad {
+                index: 0,
+                monitor: screen.mon.id.clone(),
+                device: screen.gpu.device_key(),
+                id: "lighthouse-coast".into(),
+                session: worker.start(crate::scene_loader::Request::Package(
+                    "lighthouse-coast".into(),
+                )),
+                source: None,
+                builder: None,
+            };
+            assert!(wake.valid(&screen, "lighthouse-coast") && !wake.valid(&screen, ""));
+            let mut max_ms = 0.0f64;
+            let mut count = 0;
+            let mut frozen_checks = 0;
+            loop {
+                assert!(now.elapsed() < Duration::from_secs(20));
+                let start = Instant::now();
+                if let Some(scene) = wake.poll(&screen).unwrap() {
+                    assert_eq!(key, scene.0.source_key);
+                    screen.restore(scene);
+                    max_ms = max_ms.max(start.elapsed().as_secs_f64() * 1e3);
+                    break;
+                }
+                max_ms = max_ms.max(start.elapsed().as_secs_f64() * 1e3);
+                count += 1;
+                if (count == 1 || count == 10) && frozen_checks < 2 {
+                    assert_eq!(screen.gpu.capture_rgba8().unwrap(), saved);
+                    frozen_checks += 1;
+                }
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            assert!(screen.gpu.scene_resident() && secondary.scene_resident());
+            assert!(!wake.valid(&screen, "lighthouse-coast"));
+            assert_eq!(screen.gpu.capture_rgba8().unwrap(), saved);
+            assert_eq!(screen.gpu.weather.qa_depth_binding(), contact);
+            assert_eq!(screen.frames, 90);
+            assert_eq!(screen.t, 1.5);
+            assert_eq!(secondary.capture_rgba8().unwrap(), sec_before);
+            sample(&mut screen.gpu, 90);
+            let actual = screen.gpu.capture_rgba8().unwrap();
+            assert_eq!(
+                actual, expected,
+                "resumed frame differs from uninterrupted rendering"
+            );
+            sample(&mut secondary, 1);
+            assert_ne!(secondary.capture_rgba8().unwrap(), sec_before);
+            println!(
+                "FREEZE_RESULT still_crc={:08x} resumed_crc={:08x} expected_crc={:08x} async_ms={:.3} poll_max_ms={:.3} iterations={count} frozen_checks={frozen_checks} separate_device=pass",
+                crc32fast::hash(&saved),
+                crc32fast::hash(&actual),
+                crc32fast::hash(&expected),
+                now.elapsed().as_secs_f64() * 1e3,
+                max_ms
+            );
+            phase("restored");
+            std::thread::sleep(Duration::from_secs(3));
+            drop(secondary);
+            DestroyWindow(second);
+            drop(screen);
         }
     }
 }
