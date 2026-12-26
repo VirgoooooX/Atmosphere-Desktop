@@ -886,7 +886,7 @@ unsafe fn run(
                     for i in 0..shared.params.len() {
                         s.sim.params[i] += (shared.params[i] - s.sim.params[i]) * (dt * 5.).min(1.);
                     }
-                    for i in [3, 12, 13, 15, 20, 21, 23, 30, 31] {
+                    for i in [3, 11, 12, 13, 15, 20, 21, 23, 30, 31] {
                         s.sim.params[i] = shared.params[i];
                     }
                 }

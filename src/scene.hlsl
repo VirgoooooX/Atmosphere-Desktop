@@ -186,6 +186,8 @@ float3 richBackground(float2 uv){
  float cloud=authoredCloud();
  float3 c=0;
  [branch]if(pack>=1)c=authoredSnowStage(3,uv,cloud);
+ else if(pack==.5)c=authoredSnowStage(2,uv,cloud);
+ else if(pack==.25)c=authoredSnowStage(1,uv,cloud);
 #ifndef ATMOSPHERE_FULL_MIX
  else if(pack>.25)c=authoredSnow(c,uv,cloud);
 #endif

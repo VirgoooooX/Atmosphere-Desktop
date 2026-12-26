@@ -358,6 +358,9 @@ pub struct Simulation {
     pub initialized: bool,
     seed: u32,
     surface: f32,
+    snow_target: f32,
+    snow_from: f32,
+    snow_age: f32,
     residue: f32,
     fade_from: [f32; 32],
     fade_age: f32,
@@ -379,6 +382,33 @@ pub(crate) fn layer_ease(seconds: f32, duration: f32) -> f32 {
 }
 
 impl Simulation {
+    // Physical accumulation stays continuous. Only a change of stage starts a
+    // visual transition, independent of weather fades and time of day.
+    fn snow_cover(&mut self, dt: f32) -> f32 {
+        const DURATION: f32 = 2.;
+        let mut next = 0.;
+        for (threshold, level) in [(0.125, 0.25), (0.375, 0.5), (0.75, 1.)] {
+            let margin = if self.snow_target >= level { 0.05 } else { 0. };
+            if self.surface < threshold - margin {
+                break;
+            }
+            next = level;
+        }
+        if !self.initialized {
+            self.snow_age = DURATION;
+        } else if next != self.snow_target {
+            self.snow_from = self.params[11];
+            self.snow_age = 0.;
+        }
+        self.snow_target = next;
+        self.snow_age = (self.snow_age + dt).min(DURATION);
+        if self.snow_age >= DURATION {
+            next
+        } else {
+            self.snow_from + (next - self.snow_from) * layer_ease(self.snow_age, DURATION)
+        }
+    }
+
     pub fn tick(&mut self, scene: &Scene, cfg: &Config, dt: f32) {
         if !self.initialized {
             self.seed = Utc::now().timestamp_millis() as u32;
@@ -643,7 +673,6 @@ impl Simulation {
             if flow && index == 0 && !(9..=12).contains(&k) {
                 self.surface = self.surface.min((1. - part * 2.).max(0.));
             }
-            target[11] = self.surface;
             if !(5..=8).contains(&k) && k != 13 {
                 target[15] = self.residue;
             }
@@ -651,6 +680,7 @@ impl Simulation {
             self.surface = target[11];
             self.residue = target[15];
         }
+        target[11] = self.snow_cover(dt);
         target[16] = band(-60., -34., -6.);
         target[17] = band(-30., 0., 32.);
         if k == 0 && edge < -60. {
@@ -751,21 +781,13 @@ impl Simulation {
             self.fade_age = (self.fade_age + dt).min(1.8);
             let layer = layer_ease(self.fade_age, 1.8);
             let light = layer_ease(self.fade_age, 1.6);
-            for i in [
-                0, 1, 4, 5, 6, 7, 8, 9, 10, 11, 16, 17, 23, 24, 25, 27, 28, 29,
-            ] {
-                if self.fade_age < 1.8 && !flow && scene.day == 0 && !(live && i == 11) {
+            for i in [0, 1, 4, 5, 6, 7, 8, 9, 10, 16, 17, 23, 24, 25, 27, 28, 29] {
+                if self.fade_age < 1.8 && !flow && scene.day == 0 {
                     let weight = if (4..=9).contains(&i) { layer } else { light };
                     target[i] = self.fade_from[i] + (target[i] - self.fade_from[i]) * weight;
                     continue;
                 }
-                let rate = if i == 11 && live {
-                    0.035
-                } else if scene.day > 0 || flow {
-                    16.
-                } else {
-                    6.
-                };
+                let rate = if scene.day > 0 || flow { 16. } else { 6. };
                 target[i] = self.params[i] + (target[i] - self.params[i]) * (dt * rate).min(1.);
             }
         }
@@ -792,8 +814,48 @@ fn weather_transition() {
     sim.tick(&thaw, &cfg, 1.);
     assert_eq!(sim.params[0], 0.);
     assert_eq!(sim.params[9], 0.);
-    assert!((sim.params[11] - 0.048).abs() < 0.0001);
+    assert!((sim.surface - 0.048).abs() < 0.0001);
+    assert!(sim.params[11] > 0.);
+    sim.tick(&thaw, &cfg, 0.13);
+    assert_eq!(sim.params[11], 0.);
     assert!((layer_ease(0.9, 1.8) - 0.8024).abs() < 0.001);
+}
+
+#[test]
+fn staged_snow_thresholds_and_reversal() {
+    let mut sim = Simulation {
+        surface: 0.5,
+        ..Default::default()
+    };
+    sim.params[11] = sim.snow_cover(0.);
+    assert_eq!(sim.params[11], 0.5);
+    sim.initialized = true;
+    for (amount, expected) in [
+        (0.75, 1.),
+        (0.71, 1.),
+        (0.69, 0.5),
+        (0.34, 0.5),
+        (0.32, 0.25),
+        (0.10, 0.25),
+        (0.07, 0.),
+        (0.124, 0.),
+        (0.125, 0.25),
+        (0.374, 0.25),
+        (0.375, 0.5),
+    ] {
+        sim.surface = amount;
+        sim.params[11] = sim.snow_cover(2.);
+        assert_eq!(sim.params[11], expected);
+        let (a, b, _) = crate::pack::depth_anchor_mix(sim.params[11], true).unwrap();
+        assert_eq!(a, b);
+    }
+    sim.surface = 1.;
+    let mid = sim.snow_cover(1.);
+    assert!((0.5..1.).contains(&mid));
+    sim.params[11] = mid;
+    sim.surface = 0.6;
+    assert_eq!(sim.snow_cover(0.), mid);
+    assert_eq!(sim.snow_cover(2.), 0.5);
 }
 
 #[test]
@@ -927,7 +989,7 @@ fn four_clear_daylight_presets_and_full_snow() {
     }
 }
 #[test]
-fn depth_transition_needs_no_direction_state() {
+fn snow_transition_survives_time_change() {
     let cfg = Config::default();
     let mut sim = Simulation::default();
     let mut sc = Scene::preset(16);

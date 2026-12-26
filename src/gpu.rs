@@ -1365,6 +1365,29 @@ fn rendered_real_snow_anchor_presets() {
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
             assert!(!r.layers.any_depth() && r.layers.snow_depth_views.iter().all(Option::is_none));
+            // The 2D mountain has twelve authored winter backgrounds but no geometry.
+            let mut frames = std::collections::HashSet::new();
+            for light in ["day", "cloud", "night"] {
+                for (stage, amount) in [0., 0.25, 0.5, 1.].into_iter().enumerate() {
+                    let mut p = [0.; 32];
+                    p[0] = (light == "cloud") as u8 as f32;
+                    p[3] = 1.;
+                    p[7] = 1.;
+                    p[8] = (light == "night") as u8 as f32;
+                    p[11] = amount;
+                    p[22] = -1.;
+                    r.draw(p, false).unwrap();
+                    let pixels = r.capture_rgba8().unwrap();
+                    assert!(frames.insert(crc32fast::hash(&pixels)), "{light} {stage}");
+                    if let Some(dir) = &output {
+                        std::fs::write(
+                            dir.join(format!("mountain-{w}x{h}-{light}-{stage}.rgba")),
+                            pixels,
+                        )
+                        .unwrap();
+                    }
+                }
+            }
             r.draw(sim.params, false).unwrap();
             assert!(r.weather.depths.is_empty());
             r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));

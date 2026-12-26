@@ -15,7 +15,7 @@ pub static BUILTINS: [BuiltinScene; 3] = [
     BuiltinScene {
         id: "mountain",
         name: "山谷林海",
-        version: 4,
+        version: 5,
         bytes: BUILTIN,
     },
     BuiltinScene {
@@ -54,7 +54,7 @@ fn builtin_catalog_integrity() {
         );
         assert!(matches!(
             (entry.id, m.format),
-            ("mountain", 2) | ("lighthouse-coast", 5) | ("alpine-meadow", 5)
+            ("mountain", 3) | ("lighthouse-coast", 5) | ("alpine-meadow", 5)
         ));
         if m.format == 5 {
             let maps = depth_attachments(entry.bytes, &m);
@@ -409,15 +409,14 @@ fn integrity() {
     let (manifest, layers) = parse(BUILTIN).unwrap();
     assert_eq!(
         (manifest.format, manifest.id.as_str(), manifest.version),
-        (2, "mountain", 4)
+        (3, "mountain", 5)
     );
-    assert!(layers[FIELD].is_empty());
-    assert!(!layers[SKY].is_empty());
-    for (i, b) in layers.into_iter().enumerate() {
-        if !b.is_empty() {
-            decode(b, i == FIELD).unwrap();
-        }
-    }
+    // Full layer decoding is covered by builtin_catalog_integrity.
+    assert_eq!(
+        layers[SKY],
+        include_bytes!("../assets/scenes/mountain-sky.webp")
+    );
+    assert_eq!(layers[SNOW_SKY], layers[SKY]);
 }
 
 #[test]
