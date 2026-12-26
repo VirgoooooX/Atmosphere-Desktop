@@ -30,6 +30,8 @@ pub struct DepthMap {
     camera: [[f32; 4]; 3],
     lut: Vec<f32>,
     log_range: f32,
+    identity: (u32, u32),
+    particle_scale: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -171,9 +173,43 @@ impl DepthMap {
             return Err("invalid semantic or missing all valid depths".into());
         }
         let log_range = (far / near).ln();
-        let lut = (0..=65534)
+        let lut: Vec<f32> = (0..=65534)
             .map(|q| near * (log_range * q as f32 / 65534.).exp())
             .collect();
+        // Histogram median avoids sorting millions of samples and excludes
+        // sky, vegetation and water from the preferred local solid reference.
+        let mut histogram = vec![0u32; 65535];
+        let mut n = 0u64;
+        for (&q, &class) in codes.iter().zip(&semantic) {
+            if q != 65535 && matches!(class, GROUND | BUILDING | ROCK) {
+                histogram[q as usize] += 1;
+                n += 1;
+            }
+        }
+        if n < 16 {
+            histogram.fill(0);
+            n = 0;
+            for &q in &codes {
+                if q != 65535 && lut[q as usize] < 10000. {
+                    histogram[q as usize] += 1;
+                    n += 1;
+                }
+            }
+        }
+        let mut sum = 0u64;
+        let median = if n == 0 {
+            12.
+        } else {
+            let q = histogram
+                .iter()
+                .position(|&count| {
+                    sum += count as u64;
+                    sum * 2 >= n
+                })
+                .unwrap_or(0);
+            lut[q]
+        };
+        let particle_scale = (median / 12.).clamp(0.15, 40.);
         Ok(Self {
             width,
             height,
@@ -188,7 +224,32 @@ impl DepthMap {
             camera,
             lut,
             log_range,
+            identity: (scene_crc, uint(20)),
+            particle_scale,
         })
+    }
+
+    /// All authored depth anchors must use an identical calibration and code range.
+    pub fn identity(&self) -> (u32, u32) {
+        self.identity
+    }
+
+    /// Nominal particle distances are authored for a 12m reference scene; use
+    /// robust median visible solid depth to scale independently of image resolution.
+    pub fn particle_scale(&self) -> f32 {
+        self.particle_scale
+    }
+
+    pub fn same_calibration(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.near == other.near
+            && self.far == other.far
+            && self.fx == other.fx
+            && self.fy == other.fy
+            && self.cx == other.cx
+            && self.cy == other.cy
+            && self.camera == other.camera
     }
 
     pub fn encode_z(&self, z: f32) -> f32 {
@@ -360,6 +421,20 @@ impl DepthMap {
         }
         hit
     }
+    /// Verify the SAME visible local support in a second real anchor. This never
+    /// averages geometry or creates a contact where the other anchor has none.
+    pub fn confirm_support(&self, contact: &Contact, tolerance: f32) -> bool {
+        if !tolerance.is_finite() || tolerance <= 0. {
+            return false;
+        }
+        self.support(contact.position, contact)
+            .is_some_and(|other| {
+                other.class == contact.class
+                    && dot(other.normal, contact.normal) >= 0.8
+                    && length(sub(other.position, contact.position)) <= tolerance.min(0.22)
+            })
+    }
+
     fn support(&self, p: Vec3, old: &Contact) -> Option<Contact> {
         let (x0, x1, y0, y1) = self.bounds(p, p, 3)?;
         let mut best = 0.22;
@@ -463,6 +538,31 @@ impl DepthMap {
     }
 }
 
+/// Synthetic second-camera fixture for correctness only; not a production asset.
+#[cfg(test)]
+pub(crate) fn second_fixture_depth() -> DepthMap {
+    let (w, h) = (160u32, 90u32);
+    let mut b = Vec::new();
+    b.extend_from_slice(MAGIC);
+    for v in [w, h, 77, 0] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    // Looking downward from a different world location, yaw=90°, new intrinsics.
+    let (near, far) = (0.05f32, 100000f32);
+    for v in [
+        near, far, 110., 130., 80., 45., 0., -1., 0., 11., 1., 0., 0., -8., 0., 0., 1., 12.,
+    ] {
+        b.extend_from_slice(&v.to_le_bytes());
+    }
+    let q = ((10. / near).ln() / (far / near).ln() * 65534.).round() as u16;
+    for _ in 0..w * h {
+        b.extend_from_slice(&q.to_le_bytes());
+    }
+    b.extend(std::iter::repeat_n(WATER, (w * h) as usize));
+    let crc = crc32fast::hash(&b[24..]);
+    b[20..24].copy_from_slice(&crc.to_le_bytes());
+    DepthMap::parse(&b, 77).unwrap()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +626,37 @@ mod tests {
         let mut v = [1., 1., 1.];
         assert!(d.advance_contact(&mut c, &mut v, ContactKind::Leaf, 0.016));
         assert_eq!(v, [0., 0., 0.]);
+    }
+    #[test]
+    fn second_camera_depth_projection_and_surface() {
+        let d = second_fixture_depth();
+        assert!((d.particle_scale() - 10. / 12.).abs() < 0.001);
+        let mut distant = fixture(GROUND);
+        let q = ((120f32 / 0.05).ln() / (100000f32 / 0.05).ln() * 65534.).round() as u16;
+        let n = (160 * 90) as usize;
+        for v in distant[96..96 + n * 2].chunks_exact_mut(2) {
+            v.copy_from_slice(&q.to_le_bytes());
+        }
+        let crc = crc32fast::hash(&distant[24..]);
+        distant[20..24].copy_from_slice(&crc.to_le_bytes());
+        let distant = DepthMap::parse(&distant, 42).unwrap();
+        assert!((distant.particle_scale() - 10.).abs() < 0.002);
+        let first = DepthMap::parse(&fixture(GROUND), 42).unwrap();
+        assert!(!d.same_calibration(&first));
+        assert_ne!(d.identity(), first.identity());
+        for uv in [[0.23, 0.71], [0.5, 0.5], [0.83, 0.32]] {
+            let p = d.unproject(uv, 10.);
+            let q = d.project(p).unwrap();
+            assert!((q[0] - uv[0]).abs() < 1e-6 && (q[1] - uv[1]).abs() < 1e-6);
+        }
+        let c = d.swept([11., -8., 3.], [11., -8., 1.]).unwrap();
+        assert_eq!(c.class, WATER);
+        assert!((c.position[2] - 2.).abs() < 0.003);
+        assert!(d.swept([11., -8., 1.], [11., -8., 3.]).is_none());
+        let mut c = c;
+        let mut v = [0.; 3];
+        assert!(!d.advance_contact(&mut c, &mut v, ContactKind::Rain, 0.016));
+        assert!(d.advance_contact(&mut c, &mut v, ContactKind::Leaf, 0.016));
     }
     #[test]
     fn water_and_unknown_rules() {

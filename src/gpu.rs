@@ -21,6 +21,28 @@ pub struct Layers {
     pub name: String,
     pub depth: Option<std::sync::Arc<crate::depth::DepthMap>>,
     depth_view: Option<ID3D11ShaderResourceView>,
+    snow_depths: [Option<std::sync::Arc<crate::depth::DepthMap>>; 3],
+    snow_depth_views: [Option<ID3D11ShaderResourceView>; 3],
+    multi_depth: bool,
+}
+impl Layers {
+    fn depth_at(&self, index: usize) -> Option<std::sync::Arc<crate::depth::DepthMap>> {
+        if index == 0 {
+            self.depth.clone()
+        } else {
+            self.snow_depths.get(index - 1).and_then(Clone::clone)
+        }
+    }
+    fn depth_view_at(&self, index: usize) -> Option<ID3D11ShaderResourceView> {
+        if index == 0 {
+            self.depth_view.clone()
+        } else {
+            self.snow_depth_views.get(index - 1).and_then(Clone::clone)
+        }
+    }
+    fn any_depth(&self) -> bool {
+        self.depth.is_some() || self.snow_depths.iter().any(Option::is_some)
+    }
 }
 
 pub struct Renderer {
@@ -323,9 +345,26 @@ impl Renderer {
             .map_err(|e| e.to_string())?;
         // Optional attachment is authenticated by the geometry payload CRC and
         // its own checked manifest. A failed allocation must keep old visuals usable.
-        let depth = pack::depth_attachment(data, &m)
-            .and_then(|(blob, geometry_crc)| crate::depth::DepthMap::parse(blob, geometry_crc).ok())
-            .map(std::sync::Arc::new);
+        let mut maps = pack::depth_attachments(data, &m).map(|attachment| {
+            attachment
+                .and_then(|(blob, geometry_crc)| {
+                    crate::depth::DepthMap::parse(blob, geometry_crc).ok()
+                })
+                .map(std::sync::Arc::new)
+        });
+        // Same camera, dimensions and encoding required to share sprite depths.
+        // If the clear map is absent, the first valid snow anchor is the reference.
+        let reference = maps.iter().flatten().next().cloned();
+        if let Some(reference) = reference {
+            for map in &mut maps {
+                if map
+                    .as_ref()
+                    .is_some_and(|m| !m.same_calibration(&reference))
+                {
+                    *map = None;
+                }
+            }
+        }
         let upload_depth =
             |map: &crate::depth::DepthMap| -> Result<Option<ID3D11ShaderResourceView>> {
                 let mut tex = None;
@@ -359,13 +398,27 @@ impl Renderer {
                 )?;
                 Ok(view)
             };
-        let depth_view = depth
-            .as_deref()
-            .and_then(|map| upload_depth(map).ok().flatten());
-        let depth = if depth_view.is_some() { depth } else { None };
+        let mut depth_views = maps.each_ref().map(|map| {
+            map.as_deref()
+                .and_then(|map| upload_depth(map).ok().flatten())
+        });
+        for (map, view) in maps.iter_mut().zip(&depth_views) {
+            if view.is_none() {
+                *map = None;
+            }
+        }
+        let depth = maps[0].take();
+        let depth_view = depth_views[0].take();
         Ok(Layers {
             depth,
             depth_view,
+            snow_depths: [maps[1].take(), maps[2].take(), maps[3].take()],
+            snow_depth_views: [
+                depth_views[1].take(),
+                depth_views[2].take(),
+                depth_views[3].take(),
+            ],
+            multi_depth: m.format == 5,
             views,
             legacy: m.format == 1,
             rich_snow: m.format >= 3,
@@ -541,24 +594,35 @@ impl Renderer {
             ..Default::default()
         }]));
         self.ctx.PSSetShaderResources(0, Some(&self.layers.views));
-        let enable_depth = params[11] <= 0.0 && self.layers.depth_view.is_some();
+        let selection = pack::depth_anchor_mix(params[11], self.layers.multi_depth);
         #[cfg(test)]
-        let enable_depth = enable_depth && self.depth_enabled;
-        let enabled_depth = if enable_depth {
-            self.layers.depth.clone()
+        let selection = selection.filter(|_| self.depth_enabled);
+        let (a, b, mix) = selection.unwrap_or((0, 0, 0.));
+        let view_a = selection.and_then(|_| self.layers.depth_view_at(a));
+        let view_b = selection
+            .filter(|_| a != b)
+            .and_then(|_| self.layers.depth_view_at(b));
+        let has_a = view_a.is_some();
+        let has_b = view_b.is_some();
+        let enable_depth = has_a || has_b;
+        let (contact, secondary_index) = pack::depth_contact_pair(a, b, mix, has_a, has_b);
+        let secondary_depth = secondary_index.and_then(|i| self.layers.depth_at(i));
+        let enabled_depth = if let Some(index) = contact {
+            self.layers.depth_at(index)
+        } else if has_a {
+            self.layers.depth_at(a)
+        } else if has_b {
+            self.layers.depth_at(b)
         } else {
             None
         };
-        self.ctx.PSSetShaderResources(
-            22,
-            Some(&[if enable_depth {
-                self.layers.depth_view.clone()
-            } else {
-                None
-            }]),
-        );
+        let contact_anchor = contact.map(|index| index as u8);
+        self.ctx.PSSetShaderResources(22, Some(&[view_a, view_b]));
         let mut frame = [0f32; 48];
         frame[44] = enable_depth as u8 as f32;
+        frame[45] = mix;
+        frame[46] = has_a as u8 as f32;
+        frame[47] = has_b as u8 as f32;
         frame[39] = params[0]; // diffuse overcast light
         frame[40] = params[1]; // wet-weather exposure
         params[..2].copy_from_slice(&self.size);
@@ -567,13 +631,18 @@ impl Renderer {
         frame[37] = self.layers.views[pack::SKY].is_some() as u8 as f32;
         frame[38] = self.layers.legacy as u8 as f32;
         frame[..32].copy_from_slice(&params);
-        self.weather.distribution_v2 = self.layers.depth.is_some();
-        self.weather.leaf_size_v21 = self.layers.depth.is_some();
-        frame[32..36].copy_from_slice(&self.weather.update_with_scene_depth(
+        self.weather.distribution_v2 = self.layers.any_depth();
+        self.weather.leaf_size_v21 = self.layers.any_depth();
+        self.weather.scene_scale = (0..4)
+            .find_map(|i| self.layers.depth_at(i))
+            .map_or(1., |map| map.particle_scale());
+        frame[32..36].copy_from_slice(&self.weather.update_with_anchor_depth(
             &params,
             self.viewport,
             enabled_depth.as_deref(),
-            if self.layers.depth.is_some() && !enable_depth && params[11] > 0. {
+            contact_anchor,
+            secondary_depth.as_deref(),
+            if self.layers.any_depth() && !enable_depth && params[11] > 0. {
                 Some((params[11] / 0.05).clamp(0., 1.))
             } else {
                 None
@@ -650,7 +719,7 @@ impl Drop for Renderer {
             self.ctx.OMSetRenderTargets(None, None);
             self.layers.views.fill(None);
             self.ctx.PSSetShaderResources(0, Some(&self.layers.views));
-            self.ctx.PSSetShaderResources(22, Some(&[None]));
+            self.ctx.PSSetShaderResources(22, Some(&[None, None]));
         }
     }
 }
@@ -691,8 +760,9 @@ fn rendered_formal_depth_particles() {
             assert!(!hwnd.is_null());
             let _window = Window(hwnd);
             let mut r = Renderer::new(hwnd, w, h).unwrap();
+            let legacy_format4 = pack::legacy_lighthouse_format4();
             // An actual renderer created from the formal format4 built-in, no standalone shader.
-            r.layers = r.prepare_layers(pack::LIGHTHOUSE, |_, _, _, _| {}).unwrap();
+            r.layers = r.prepare_layers(&legacy_format4, |_, _, _, _| {}).unwrap();
             assert!(
                 r.layers.rich_snow && r.layers.depth.is_some() && r.layers.depth_view.is_some()
             );
@@ -781,7 +851,7 @@ fn rendered_formal_depth_particles() {
             println!("FORMAL_GPU {w}x{h} optical snow near={near}/{total}, depth/contact=disabled");
 
             // Clear actual bound SRVs and release the previous full scene before a second decode.
-            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 23]));
+            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -791,16 +861,258 @@ fn rendered_formal_depth_particles() {
             assert!(r.weather.depths.is_empty() && r.depth_stats() == (0, 0, 0));
             assert!(!r.weather.distribution_v2 && !r.weather.leaf_size_v21);
             // Returning to the format4 scene must not leave the previous contact state.
-            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 23]));
+            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
-            r.layers = r.prepare_layers(pack::LIGHTHOUSE, |_, _, _, _| {}).unwrap();
+            r.layers = r.prepare_layers(&legacy_format4, |_, _, _, _| {}).unwrap();
             assert_eq!(r.depth_stats(), (0, 0, 0));
             r.draw(crate::depth_demo_params("spring", 0.), false)
                 .unwrap();
             assert!(r.weather.depths.iter().any(|d| *d > 0.));
             println!("FORMAL_GPU {w}x{h} legacy fallback and scene return verified");
             drop(r);
+        }
+    }
+}
+
+#[test]
+#[ignore = "Actual format5 pack and local D3D11 test window required; never run by default"]
+fn rendered_real_snow_anchor_presets() {
+    use crate::model::{Config, Scene, Simulation};
+    use std::path::PathBuf;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    struct Window(windows_sys::Win32::Foundation::HWND);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+    let package =
+        std::fs::read(std::env::var_os("ATMOSPHERE_SNOW_DEPTH_PACK").expect("actual format5 path"))
+            .unwrap();
+    let output = std::env::var_os("ATMOSPHERE_DEPTH_QA_DIR").map(PathBuf::from);
+    if let Some(dir) = &output {
+        assert!(dir.is_dir());
+    }
+    let (manifest, _) = pack::parse(&package).unwrap();
+    assert_eq!(manifest.format, 5);
+    let cfg = Config::default();
+    unsafe {
+        for (w, h) in [(960, 540), (3440, 1440)] {
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let _window = Window(hwnd);
+            let mut r = Renderer::new(hwnd, w, h).unwrap();
+            r.layers = r.prepare_layers(&package, |_, _, _, _| {}).unwrap();
+            assert!(
+                r.layers.multi_depth
+                    && (0..4)
+                        .all(|i| r.layers.depth_at(i).is_some()
+                            && r.layers.depth_view_at(i).is_some())
+            );
+            let mut total_hits = 0;
+            for (preset, label) in [
+                (13, "autumn"),
+                (3, "spring"),
+                (2, "light-rain"),
+                (12, "rain"),
+                (16, "winter-blizzard-50"),
+            ] {
+                if std::env::var("ATMOSPHERE_QA_ONLY").is_ok_and(|v| v != label) {
+                    continue;
+                }
+                let scene = Scene::preset(preset);
+                let mut sim = Simulation::default();
+                r.reset_weather_for_scene();
+                let mut times = vec![];
+                let mut max_depth = 0;
+                let mut capture_at = None;
+                for step in 0..if std::env::var("ATMOSPHERE_QA_GROUND").is_ok() && preset == 3 {
+                    5400
+                } else if preset == 13 || preset == 3 {
+                    1800
+                } else {
+                    360
+                } {
+                    sim.tick(&scene, &cfg, if step == 0 { 0. } else { 1. / 30. });
+                    let mut p = sim.params;
+                    p[2] = sim.elapsed as f32;
+                    p[22] = -1.;
+                    if preset == 16 {
+                        assert_eq!(p[11], 0.5);
+                        assert_eq!(pack::depth_anchor_mix(p[11], true), Some((2, 2, 0.)));
+                    }
+                    if step % 6 == 0 {
+                        if let Some(ms) = r.draw_timed(p, false).unwrap().1 {
+                            times.push(ms);
+                        }
+                    } else {
+                        r.draw(p, false).unwrap();
+                    }
+                    assert!(r.weather.depths.len() == r.weather.batch.len());
+                    let expected = if preset == 16 { 2 } else { 0 };
+                    assert_eq!(
+                        r.weather.qa_depth_binding().0,
+                        Some(r.layers.depth_at(expected).unwrap().identity())
+                    );
+                    assert_eq!(r.weather.qa_depth_binding().1, Some(expected as u8));
+                    max_depth = max_depth.max(r.weather.depths.iter().filter(|&&z| z > 0.).count());
+                    assert!(r.depth_stats().2 <= 32);
+                    if capture_at.is_none()
+                        && (if std::env::var("ATMOSPHERE_QA_GROUND").is_ok()
+                            && (preset == 3 || preset == 13)
+                        {
+                            r.weather.depth_contact_samples().iter().any(|c| c.2 == 2)
+                        } else {
+                            r.depth_stats().0 > 0
+                        })
+                    {
+                        capture_at = Some(step);
+                    }
+                    if let Some(first) = capture_at
+                        && (step == first || step == first + 8 || step == first + 20)
+                        && let Some(dir) = &output
+                    {
+                        std::fs::write(
+                            dir.join(format!("snow-anchors-{w}x{h}-{label}-contact-{step}.rgba")),
+                            r.capture_rgba8().unwrap(),
+                        )
+                        .unwrap();
+                        let contacts = r.weather.depth_contact_samples();
+                        let map = r.layers.depth_at(expected).unwrap();
+                        let projected = contacts
+                            .into_iter()
+                            .filter_map(|(g, i, c, age, pos)| {
+                                map.project(pos).map(|v| {
+                                    (
+                                        g,
+                                        i,
+                                        c,
+                                        age,
+                                        crate::depth::DepthMap::uv_to_screen(
+                                            [v[0], v[1]],
+                                            [w as f32, h as f32],
+                                        ),
+                                        v[2],
+                                    )
+                                })
+                            })
+                            .collect::<Vec<_>>();
+                        println!("CAPTURE {w}x{h} {label} {step} {:?}", projected);
+                    }
+                }
+                assert!(max_depth > 0);
+                assert!(!times.is_empty());
+                times.sort_by(f64::total_cmp);
+                total_hits += r.depth_stats().0;
+                println!(
+                    "HIT_CLASSES {w}x{h} {label} {:?}",
+                    r.weather.depth_hit_classes()
+                );
+                println!(
+                    "SNOW_ANCHOR_GPU {w}x{h} {label} snow={} depth_sprites={max_depth} contact={:?} GPU p50={:.4} p95={:.4} ms",
+                    sim.params[11],
+                    r.depth_stats(),
+                    times[times.len() / 2],
+                    times[times.len() * 95 / 100]
+                );
+                if let Some(dir) = &output {
+                    std::fs::write(
+                        dir.join(format!("snow-anchors-{w}x{h}-{label}.rgba")),
+                        r.capture_rgba8().unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+            assert!(total_hits > 0);
+            // Real model-driven transition: snow cover blend keeps actual visibility,
+            // while the primary real contact must be confirmed by the other actual map.
+            r.reset_weather_for_scene();
+            let mut sim = Simulation::default();
+            let mut mixed = 0;
+            let mut seen_pair = [false; 4];
+            for step in 0..120 {
+                sim.tick(
+                    &Scene::preset(if step < 10 { 13 } else { 16 }),
+                    &cfg,
+                    1. / 30.,
+                );
+                let mut p = sim.params;
+                p[2] = sim.elapsed as f32;
+                p[22] = -1.;
+                let (a, b, mix) = pack::depth_anchor_mix(p[11], true).unwrap();
+                r.draw(p, false).unwrap();
+                if a != b && mix > 0.000001 && mix < 1. - 0.000001 {
+                    mixed += 1;
+                    seen_pair[a] = true;
+                    let (primary, secondary) = pack::depth_contact_pair(a, b, mix, true, true);
+                    assert_eq!(r.weather.qa_depth_binding().1, primary.map(|x| x as u8));
+                    assert_eq!(
+                        r.weather.qa_depth_binding().2,
+                        secondary
+                            .and_then(|x| r.layers.depth_at(x))
+                            .map(|map| map.identity())
+                    );
+                    assert!(r.depth_stats().2 <= 32);
+                    assert!(r.weather.depths.iter().any(|&z| z > 0.));
+                }
+                if [30, 60, 119].contains(&step)
+                    && let Some(dir) = &output
+                {
+                    std::fs::write(
+                        dir.join(format!("snow-anchors-{w}x{h}-transition-{step}.rgba")),
+                        r.capture_rgba8().unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
+            assert!(mixed > 0 && seen_pair[0] && seen_pair[1]);
+            println!(
+                "SNOW_ANCHOR_TRANSITION {w}x{h} mixed_frames={mixed} pair_starts={seen_pair:?} end_snow={}",
+                sim.params[11]
+            );
+            // No old depth resource/physics may survive a true scene switch.
+            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.layers = Layers::default();
+            r.reset_weather_for_scene();
+            r.layers = r
+                .prepare_layers(&pack::legacy_lighthouse_format4(), |_, _, _, _| {})
+                .unwrap();
+            assert!(!r.layers.multi_depth && r.layers.snow_depth_views.iter().all(Option::is_none));
+            let mut sim = Simulation::default();
+            sim.tick(&Scene::preset(16), &cfg, 0.);
+            r.draw(sim.params, false).unwrap();
+            assert!(r.weather.depths.is_empty() && r.depth_stats() == (0, 0, 0));
+            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.layers = Layers::default();
+            r.reset_weather_for_scene();
+            r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
+            assert!(!r.layers.any_depth() && r.layers.snow_depth_views.iter().all(Option::is_none));
+            r.draw(sim.params, false).unwrap();
+            assert!(r.weather.depths.is_empty());
+            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.layers = Layers::default();
+            r.reset_weather_for_scene();
+            r.layers = r.prepare_layers(&package, |_, _, _, _| {}).unwrap();
+            r.draw(sim.params, false).unwrap();
+            assert!(r.weather.depths.iter().any(|&z| z > 0.));
+            assert_eq!(r.weather.qa_depth_binding().1, Some(2));
+            assert_eq!(r.depth_stats(), (0, 0, 0));
         }
     }
 }

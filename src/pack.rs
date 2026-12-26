@@ -20,7 +20,7 @@ pub static BUILTINS: [BuiltinScene; 2] = [
     BuiltinScene {
         id: "lighthouse-coast",
         name: "灯塔海岸",
-        version: 3,
+        version: 4,
         bytes: LIGHTHOUSE,
     },
 ];
@@ -47,10 +47,12 @@ fn builtin_catalog_integrity() {
         );
         assert!(matches!(
             (entry.id, m.format),
-            ("mountain", 2) | ("lighthouse-coast", 4)
+            ("mountain", 2) | ("lighthouse-coast", 5)
         ));
         if entry.id == "lighthouse-coast" {
-            let (raw, crc) = depth_attachment(entry.bytes, &m).unwrap();
+            let maps = depth_attachments(entry.bytes, &m);
+            assert!(maps.iter().all(Option::is_some));
+            let (raw, crc) = maps[0].unwrap();
             let map = crate::depth::DepthMap::parse(raw, crc).unwrap();
             assert_eq!((map.width, map.height), (960, 540));
             assert_eq!(map.codes.iter().filter(|&&q| q < 65535).count(), 262933);
@@ -129,7 +131,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
         .ok_or(bad)?
         .0;
     let m: Manifest = serde_json::from_slice(&bytes[4..end]).map_err(|_| bad)?;
-    if !matches!(m.format, 1..=4)
+    if !matches!(m.format, 1..=5)
         || (m.format < 4 && m.depth.is_some())
         || m.version == 0
         || m.id.is_empty()
@@ -149,7 +151,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
     match m.format {
         1 if m.layers.len() == 8 && m.layers[7] == "snowfield" && m.masks.is_empty() => (),
         2 if m.layers.len() == 7 => (),
-        3 | 4
+        3 | 4 | 5
             if m.layers.len() == 7 + RICH_LAYERS.len()
                 && m.layers.iter().skip(7).map(String::as_str).eq(RICH_LAYERS)
                 && m.masks.len() == 3
@@ -180,7 +182,8 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
         }
         (parts[slot], rest) = rest.split_at_checked(len).ok_or(bad)?;
     }
-    if (m.format < 4 && !rest.is_empty()) || rest.len() > MAX_DEPTH_BLOB {
+    // Per-anchor bounds are checked below; format5 still has the strict overall 64MiB cap.
+    if (m.format < 4 && !rest.is_empty()) || (m.format == 4 && rest.len() > MAX_DEPTH_BLOB) {
         return Err(bad.into());
     }
     Ok((m, parts))
@@ -225,6 +228,136 @@ pub fn depth_attachment<'a>(bytes: &'a [u8], m: &Manifest) -> Option<(&'a [u8], 
         return None;
     }
     Some((attachment, crc32fast::hash(image_data)))
+}
+/// Format4 compatibility: one clear map. Format5: strict ordered descriptor table,
+/// each ATDP1 blob independently CRC-bound to its snow anchor and shared ordered
+/// image/mask payload. Malformed lengths invalidate all offsets; an individual
+/// bad blob CRC invalidates only its own anchor. Missing anchors remain None.
+pub fn depth_attachments<'a>(bytes: &'a [u8], m: &Manifest) -> [Option<(&'a [u8], u32)>; 4] {
+    if m.format == 4 {
+        return [depth_attachment(bytes, m), None, None, None];
+    }
+    fn parse_many<'a>(bytes: &'a [u8], m: &Manifest) -> Option<[Option<(&'a [u8], u32)>; 4]> {
+        if m.format != 5 {
+            return None;
+        }
+        let obj = m.depth.as_ref()?.as_object()?;
+        if obj.len() != 2 || obj.get("encoding")?.as_str()? != "ATDP1-Anchors" {
+            return None;
+        }
+        let desc = obj.get("anchors")?.as_array()?;
+        if desc.is_empty() || desc.len() > 4 {
+            return None;
+        }
+        let start = bytes
+            .iter()
+            .take(4096)
+            .enumerate()
+            .skip(4)
+            .find(|(_, b)| **b == 10)?
+            .0
+            + 1;
+        let image_len = m
+            .lengths
+            .iter()
+            .try_fold(0usize, |a, &n| a.checked_add(n))?;
+        let end = start.checked_add(image_len)?;
+        let crc = crc32fast::hash(bytes.get(start..end)?);
+        let mut rest = bytes.get(end..)?;
+        let mut prev = None;
+        let mut out = [None; 4];
+        for entry in desc {
+            let d = entry.as_object()?;
+            if d.len() != 3 {
+                return None;
+            }
+            let snow = u8::try_from(d.get("snow")?.as_u64()?).ok()?;
+            let index = match snow {
+                0 => 0,
+                25 => 1,
+                50 => 2,
+                100 => 3,
+                _ => return None,
+            };
+            if prev.is_some_and(|i| i >= index) {
+                return None;
+            }
+            prev = Some(index);
+            let len = usize::try_from(d.get("length")?.as_u64()?).ok()?;
+            if !(96..=MAX_DEPTH_BLOB).contains(&len) {
+                return None;
+            }
+            let anchor_crc = u32::try_from(d.get("crc32")?.as_u64()?).ok()?;
+            let (blob, tail) = rest.split_at_checked(len)?;
+            rest = tail;
+            let mut bound = crc32fast::Hasher::new();
+            bound.update(&[snow]);
+            bound.update(blob);
+            if bound.finalize() == anchor_crc {
+                out[index] = Some((blob, crc));
+            }
+        }
+        if !rest.is_empty() {
+            return None;
+        }
+        Some(out)
+    }
+    parse_many(bytes, m).unwrap_or([None; 4])
+}
+
+/// Weights exactly match scene.hlsl authoredSnow(), independent of weather kind.
+/// Format4 must retain the old clear-only policy (no true depth when snow >0).
+pub fn depth_anchor_mix(amount: f32, multi: bool) -> Option<(usize, usize, f32)> {
+    if !amount.is_finite() {
+        return None;
+    }
+    let a = amount.clamp(0., 1.);
+    if a == 0. {
+        return Some((0, 0, 0.));
+    }
+    if !multi {
+        return None;
+    }
+    if a == 0.25 {
+        return Some((1, 1, 0.));
+    }
+    if a == 0.5 {
+        return Some((2, 2, 0.));
+    }
+    if a == 1. {
+        return Some((3, 3, 0.));
+    }
+    if a < 0.25 {
+        Some((0, 1, a / 0.25))
+    } else if a < 0.5 {
+        Some((1, 2, (a - 0.25) / 0.25))
+    } else {
+        Some((2, 3, (a - 0.5) / 0.5))
+    }
+}
+/// Return a primary actual support and optional secondary evidence. Both
+/// visible anchors are required for an interior blend; no contact if either is
+/// missing. At a negligible residual weight use the dominant endpoint alone.
+pub fn depth_contact_pair(
+    a: usize,
+    b: usize,
+    mix: f32,
+    has_a: bool,
+    has_b: bool,
+) -> (Option<usize>, Option<usize>) {
+    if has_a && mix <= 0.000001 {
+        (Some(a), None)
+    } else if has_b && mix >= 1. - 0.000001 {
+        (Some(b), None)
+    } else if has_a && has_b && a != b {
+        if mix <= 0.5 {
+            (Some(a), Some(b))
+        } else {
+            (Some(b), Some(a))
+        }
+    } else {
+        (None, None)
+    }
 }
 pub fn decode(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
     let mut dec = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
@@ -346,9 +479,30 @@ fn rich_weather_scene_contract() {
     assert!(parse(&corrupt).is_err());
 }
 
+#[cfg(test)]
+pub fn legacy_lighthouse_format4() -> Vec<u8> {
+    let (m, _) = parse(LIGHTHOUSE).unwrap();
+    let (clear, _) = depth_attachments(LIGHTHOUSE, &m)[0].unwrap();
+    let split = LIGHTHOUSE[4..].iter().position(|&x| x == 10).unwrap() + 4;
+    let mut header: serde_json::Value = serde_json::from_slice(&LIGHTHOUSE[4..split]).unwrap();
+    header["format"] = serde_json::json!(4);
+    header["version"] = serde_json::json!(3);
+    header["depth"] =
+        serde_json::json!({"encoding":"ATDP1","geometry":"clear-no-snow","length":clear.len()});
+    let n = m.lengths.iter().sum::<usize>();
+    let mut bytes = vec![0; 4];
+    bytes.extend(header.to_string().as_bytes());
+    bytes.push(b'\n');
+    bytes.extend(&LIGHTHOUSE[split + 1..split + 1 + n]);
+    bytes.extend(clear);
+    let crc = crc32fast::hash(&bytes[4..]);
+    bytes[..4].copy_from_slice(&crc.to_le_bytes());
+    bytes
+}
 #[test]
 fn optional_depth_attachment_contract() {
-    let good = LIGHTHOUSE;
+    let fixture = legacy_lighthouse_format4();
+    let good = fixture.as_slice();
     let (m, _) = parse(good).unwrap();
     let (raw, crc) = depth_attachment(good, &m).unwrap();
     assert!(crate::depth::DepthMap::parse(raw, crc).is_ok());
@@ -402,4 +556,184 @@ fn optional_depth_attachment_contract() {
     assert!(parse(&make(&wrong, images, raw)).is_err());
     let bytes = make(&wrong, images, &[]);
     assert!(parse(&bytes).is_ok());
+}
+
+#[test]
+fn depth_anchor_contract_and_weights() {
+    assert_eq!(depth_anchor_mix(0., false), Some((0, 0, 0.)));
+    assert_eq!(depth_anchor_mix(0.01, false), None);
+    for (a, expected) in [
+        (0., (0, 0, 0.)),
+        (0.125, (0, 1, 0.5)),
+        (0.25, (1, 1, 0.)),
+        (0.375, (1, 2, 0.5)),
+        (0.5, (2, 2, 0.)),
+        (0.75, (2, 3, 0.5)),
+        (1., (3, 3, 0.)),
+    ] {
+        assert_eq!(depth_anchor_mix(a, true), Some(expected));
+    }
+    assert_eq!(depth_anchor_mix(f32::NAN, true), None);
+    let (m, _) = parse(LIGHTHOUSE).unwrap();
+    let maps = depth_attachments(LIGHTHOUSE, &m);
+    assert!(maps[0].is_some());
+    assert!(maps[1..].iter().all(Option::is_some));
+    let fixture = legacy_lighthouse_format4();
+    let (m, _) = parse(&fixture).unwrap();
+    let legacy = depth_attachments(&fixture, &m);
+    assert!(legacy[0].is_some() && legacy[1..].iter().all(Option::is_none));
+    let (m, _) = parse(BUILTIN).unwrap();
+    assert!(depth_attachments(BUILTIN, &m).iter().all(Option::is_none));
+    // Deliberately synthetic descriptor payload tests only; never claim these
+    // tiny byte strings are real geometry. The ATDP parser remains separate.
+    let layers: Vec<_> = [
+        "clear", "spring", "autumn", "winter", "snow", "mist", "night",
+    ]
+    .into_iter()
+    .chain(RICH_LAYERS)
+    .collect();
+    let blobs = [
+        (0u8, vec![1u8; 96]),
+        (50u8, vec![2u8; 96]),
+        (100u8, vec![3u8; 96]),
+    ];
+    let mut descriptors = Vec::new();
+    let mut attachment = Vec::new();
+    for (snow, b) in &blobs {
+        let mut h = crc32fast::Hasher::new();
+        h.update(&[*snow]);
+        h.update(b);
+        descriptors.push(serde_json::json!({"snow":snow,"length":b.len(),"crc32":h.finalize()}));
+        attachment.extend(b);
+    }
+    let mut header = serde_json::json!({"format":5,"id":"synthetic-test","name":"test","version":1,"exposure":1.0,
+        "layers":layers,"masks":["snowfield","sky","snow-sky"],"lengths":vec![1;21],
+        "depth":{"encoding":"ATDP1-Anchors","anchors":descriptors}});
+    let pack = |header: &serde_json::Value, tail: &[u8]| {
+        let mut bytes = vec![0; 4];
+        bytes.extend(header.to_string().bytes());
+        bytes.push(b'\n');
+        bytes.extend(0..21u8);
+        bytes.extend(tail);
+        let checksum = crc32fast::hash(&bytes[4..]);
+        bytes[..4].copy_from_slice(&checksum.to_le_bytes());
+        bytes
+    };
+    let bytes = pack(&header, &attachment);
+    let (m, _) = parse(&bytes).unwrap();
+    let maps = depth_attachments(&bytes, &m);
+    assert!(maps[0].is_some() && maps[1].is_none() && maps[2].is_some() && maps[3].is_some());
+    assert_eq!(maps[2].unwrap().0, blobs[1].1);
+    let mut corrupt = attachment.clone();
+    corrupt[100] ^= 1;
+    let bytes = pack(&header, &corrupt);
+    let (m, _) = parse(&bytes).unwrap();
+    let maps = depth_attachments(&bytes, &m);
+    assert!(maps[0].is_some() && maps[2].is_none() && maps[3].is_some());
+    header["depth"]["anchors"][1]["length"] = serde_json::json!(1);
+    let bytes = pack(&header, &attachment);
+    let (m, _) = parse(&bytes).unwrap();
+    assert!(depth_attachments(&bytes, &m).iter().all(Option::is_none));
+}
+
+#[test]
+#[ignore = "Explicit path to actual format5 candidate required; CPU only"]
+fn real_snow_anchor_package() {
+    let path = std::env::var_os("ATMOSPHERE_SNOW_DEPTH_PACK").expect("actual format5 pack path");
+    let data = std::fs::read(path).unwrap();
+    let (m, layers) = parse(&data).unwrap();
+    assert_eq!(
+        (m.format, m.version, m.id.as_str()),
+        (5, 4, "lighthouse-coast")
+    );
+    let (_, old_layers) = parse(LIGHTHOUSE).unwrap();
+    assert!(layers.iter().zip(old_layers).all(|(a, b)| *a == b));
+    let maps = depth_attachments(&data, &m).map(|d| {
+        let (b, crc) = d.unwrap();
+        crate::depth::DepthMap::parse(b, crc).unwrap()
+    });
+    for i in 0..4 {
+        assert!(maps[0].same_calibration(&maps[i]));
+        let valid = maps[i].codes.iter().filter(|&&x| x < 65535).count();
+        println!(
+            "REAL_ANCHOR {i} valid={valid} identity={:?} particle_scale={:.5}",
+            maps[i].identity(),
+            maps[i].particle_scale()
+        );
+        if i > 0 {
+            assert_ne!(maps[i].identity(), maps[0].identity());
+        }
+    }
+    assert_eq!(
+        depth_contact_pair(1, 2, 0.5, true, true),
+        (Some(1), Some(2))
+    );
+    assert_eq!(
+        depth_contact_pair(1, 2, 0.9999999, true, true),
+        (Some(2), None)
+    );
+    assert_eq!(
+        depth_contact_pair(1, 2, 0.9999999, true, false),
+        (None, None)
+    );
+    // Real maps differ at genuine snow geometry; use compare-first blending.
+    let [a, b] = [&maps[0], &maps[3]];
+    let index = a
+        .codes
+        .iter()
+        .zip(&b.codes)
+        .position(|(&a, &b)| a < 65535 && b < 65535 && a.abs_diff(b) > 80)
+        .expect("actual depth difference");
+    let z = (a.codes[index] as f32 + b.codes[index] as f32) / 2. / 65535.;
+    let visible = |map: &crate::depth::DepthMap| {
+        if z <= map.codes[index] as f32 / 65535. + 0.0003 {
+            1.
+        } else {
+            0.
+        }
+    };
+    assert_ne!(visible(a), visible(b));
+    assert_eq!((visible(a) + visible(b)) * 0.5, 0.5);
+    println!(
+        "REAL_COMPARE_FIRST pixel={index} codes={}/{} half visibility=0.5 (CPU scalar regression)",
+        a.codes[index], b.codes[index]
+    );
+    for pair in 0..3 {
+        let (a, b) = (&maps[pair], &maps[pair + 1]);
+        let mut counts = [[0u32; 2]; 7];
+        for y in (2..a.height as usize - 2).step_by(11) {
+            for x in (2..a.width as usize - 2).step_by(11) {
+                let i = y * a.width as usize + x;
+                let class = a.semantic[i] as usize;
+                if !matches!(class, 2 | 3 | 4 | 5) {
+                    continue;
+                }
+                let Some(z) = a.decode(a.codes[i]) else {
+                    continue;
+                };
+                let p = a.unproject(
+                    [
+                        (x as f32 + 0.5) / a.width as f32,
+                        (y as f32 + 0.5) / a.height as f32,
+                    ],
+                    z,
+                );
+                let Some(c) = a.swept([p[0], p[1], p[2] + 0.06], [p[0], p[1], p[2] - 0.06]) else {
+                    continue;
+                };
+                if c.class as usize != class {
+                    continue;
+                }
+                counts[class][0] += 1;
+                if b.confirm_support(&c, 0.12) {
+                    counts[class][1] += 1;
+                }
+            }
+        }
+        assert!(counts.iter().map(|x| x[1]).sum::<u32>() > 0);
+        println!(
+            "REAL_COMMON_SUPPORT {pair}->{} tested/confirmed per class={counts:?}; targeted visible samples, not natural event rate",
+            pair + 1
+        );
+    }
 }

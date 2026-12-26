@@ -345,7 +345,7 @@ impl Distribution<'_> {
                         s[2] *= 0.72;
                         s[3] *= 0.72;
                     }
-                    2.8 + 2.8 * j
+                    if petal { 3.6 + 1.9 * j } else { 2.8 + 2.8 * j }
                 } else if layer == 1 && petal && mid_ordinal + 1 == self.leaf_mid {
                     32. + 13. * j
                 } else {
@@ -369,7 +369,7 @@ impl Distribution<'_> {
                                 s[2] *= 0.85;
                                 s[3] *= 0.85;
                             }
-                            2.5 + 2.8 * j
+                            if petal { 3.5 + 1.9 * j } else { 2.5 + 2.8 * j }
                         }
                     }
                 }
@@ -395,6 +395,7 @@ impl Distribution<'_> {
 #[derive(Default)]
 struct ContactTrack {
     last: Option<([f32; 2], f32)>,
+    flight: Option<[f32; 3]>,
     contact: Option<crate::depth::Contact>,
     velocity: [f32; 3],
     age: f32,
@@ -405,12 +406,33 @@ struct ContactTrack {
 #[derive(Default)]
 struct SurfaceParticles {
     tracks: [Vec<ContactTrack>; 3],
+    flight_time: f32,
     hits: u64,
+    #[cfg(test)]
+    hit_classes: [[u64; 7]; 3],
+    #[cfg(test)]
+    ended: [[u64; 7]; 3],
     slides: u64,
     peak: usize,
 }
 
 impl SurfaceParticles {
+    fn clear_contact_state(&mut self) {
+        for track in self.tracks.iter_mut().flatten() {
+            track.contact = None;
+            track.released = None;
+            track.age = 0.;
+            track.expired = false;
+        }
+        self.hits = 0;
+        self.slides = 0;
+        self.peak = 0;
+        #[cfg(test)]
+        {
+            self.hit_classes = [[0; 7]; 3];
+            self.ended = [[0; 7]; 3];
+        }
+    }
     fn apply(
         &mut self,
         map: &crate::depth::DepthMap,
@@ -419,8 +441,12 @@ impl SurfaceParticles {
         viewport: [f32; 2],
         dt: f32,
         distribution: Option<&Distribution>,
+        allow_contact: bool,
+        secondary: Option<&crate::depth::DepthMap>,
+        scene_scale: f32,
     ) {
         use crate::depth::{ContactKind, DepthMap};
+        self.flight_time += dt;
         depths.resize(batch.len(), -1.);
         let mut counts = [0usize; 3];
         let mut occupied = self
@@ -454,40 +480,120 @@ impl SurfaceParticles {
                 }
                 _ => [55., 12., 18., 1.5, 38., 9., 24.][i % 7],
             };
-            let z = distribution
+            let nominal_ref = distribution
                 .and_then(|d| d.assigned(group, i, s))
                 .unwrap_or(legacy_z);
-            depths[index] = map.encode_z(z);
-            if z <= 1.5 {
-                continue;
-            }
-            // Finite, sparse interaction pool. All other particles are visibility-only.
-            if (group == 0 && i % 12 != 0) || (group == 1 && i % 8 != 0) {
-                continue;
+            let scale = if scene_scale.is_finite() && scene_scale > 0. {
+                scene_scale
+            } else {
+                map.particle_scale()
+            };
+            let nominal = nominal_ref * scale;
+            if distribution.is_none() {
+                depths[index] = map.encode_z(nominal);
             }
             if self.tracks[group].len() <= i {
                 self.tracks[group].resize_with(i + 1, ContactTrack::default);
             }
             let track = &mut self.tracks[group][i];
-            let tip = if group == 0 {
-                [
-                    s[0] - s[4].sin() * s[3] * 0.5,
-                    s[1] + s[4].cos() * s[3] * 0.5,
-                ]
-            } else {
-                [s[0], s[1]]
-            };
+            // The original emitter still owns identity, size, opacity, rotation, wind and
+            // lifetime. Its screen velocity is a calibrated wind/terminal fall input;
+            // integrate physical world positions and a small independent optical-axis
+            // component, then project, rather than assigning a fixed screen-plane depth.
+            let tip = [s[0], s[1]];
             let uv = DepthMap::screen_to_uv(tip, viewport);
+            let phase =
+                i as f32 * 1.618_034 + self.flight_time * (0.23 + 0.17 * depth_jitter(i, group));
+            let fraction = match group {
+                0 => 0.10,
+                1 => 0.18,
+                _ => 0.28,
+            };
+            let (lo, hi) = if nominal_ref < 6. {
+                (0.5 * scale, 5.999 * scale)
+            } else if nominal_ref <= 30. {
+                (6.001 * scale, 29.999 * scale)
+            } else {
+                (30.001 * scale, 150. * scale)
+            };
+            let amplitude = (nominal * fraction)
+                .min((nominal - lo).max(0.))
+                .min((hi - nominal).max(0.));
+            let z = if distribution.is_some() {
+                nominal + amplitude * phase.sin()
+            } else {
+                nominal
+            };
             let previous = track.last.replace((uv, z));
-            let wrapped = previous.is_some_and(|(p, z0)| {
-                (p[0] - uv[0]).abs() > 0.15 || (p[1] - uv[1]).abs() > 0.18 || z0 != z
+            let mut wrapped = previous.is_some_and(|(p, z0)| {
+                (p[0] - uv[0]).abs() > 0.15
+                    || (p[1] - uv[1]).abs() > 0.18
+                    || (z0 - z).abs() > z * 0.15
             });
+            let old_world = track.flight;
+            let mut world = if !wrapped
+                && let Some((prev, z0)) = previous
+                && let Some(position) = old_world
+            {
+                let a = map.unproject(prev, nominal);
+                let b = map.unproject(uv, nominal);
+                let u = map.unproject([0.5, 0.5], z0);
+                let v = map.unproject([0.5, 0.5], z);
+                std::array::from_fn(|q| position[q] + b[q] - a[q] + v[q] - u[q])
+            } else {
+                map.unproject(uv, z)
+            };
+            // Recycle only after the actual projected flight leaves the viewport.
+            // Spawn just outside a natural upstream edge, with no target/geometry bias.
+            if distribution.is_some()
+                && track.contact.is_none()
+                && track.released.is_none()
+                && let Some([u, v, _]) = map.project(world)
+            {
+                let sc = DepthMap::uv_to_screen([u, v], viewport);
+                let margin = 45.;
+                let rnd = (depth_jitter(i, group) + 0.618_034 * self.flight_time).fract();
+                let spawn = if sc[1] > viewport[1] + margin {
+                    Some([rnd * viewport[0] * 0.85, -margin])
+                } else if sc[0] > viewport[0] + margin {
+                    Some([-margin, rnd * viewport[1] * 0.85])
+                } else {
+                    None
+                };
+                if let Some(pos) = spawn {
+                    world = map.unproject(DepthMap::screen_to_uv(pos, viewport), z);
+                    wrapped = true;
+                }
+            }
+            track.flight = Some(world);
+            if let Some([u, v, cz]) = map.project(world) {
+                let screen = DepthMap::uv_to_screen([u, v], viewport);
+                s[0] = screen[0];
+                s[1] = screen[1];
+                let ratio = (nominal / cz).powf(0.45).clamp(0.86, 1.16);
+                if group != 0 {
+                    s[2] *= ratio;
+                    s[3] *= ratio;
+                }
+                depths[index] = map.encode_z(cz);
+            } else {
+                depths[index] = map.encode_z(nominal);
+            }
             if wrapped || previous.is_none() {
                 if track.contact.take().is_some() || track.released.take().is_some() {
                     occupied = occupied.saturating_sub(1);
                 }
                 track.expired = false;
                 track.age = 0.;
+            }
+            // A finite contact subset keeps weather costs bounded; every particle shares
+            // the same world projection and independent per-pixel depth occlusion.
+            if !allow_contact
+                || nominal_ref <= 1.5
+                || (group == 0 && i % 8 != 0)
+                || (group == 1 && i % 6 != 0)
+            {
+                continue;
             }
             if track.expired {
                 s[6] = 0.;
@@ -526,12 +632,13 @@ impl SurfaceParticles {
                 let life = if group == 0 {
                     0.75
                 } else if contact.class == 4 {
-                    1.5
+                    2.2
                 } else {
-                    2.6
+                    4.2
                 };
                 let good = track.age < life
-                    && map.advance_contact(&mut contact, &mut track.velocity, kind, dt);
+                    && map.advance_contact(&mut contact, &mut track.velocity, kind, dt)
+                    && secondary.is_none_or(|m| m.confirm_support(&contact, 0.16));
                 if good && let Some([u, v, cz]) = map.project(contact.position) {
                     let screen = DepthMap::uv_to_screen([u, v], viewport);
                     s[0] = screen[0];
@@ -566,14 +673,42 @@ impl SurfaceParticles {
                 continue;
             }
             if !wrapped
-                && let Some((p, z0)) = previous
+                && let Some(a) = old_world
                 && occupied < 32
             {
-                let a = map.unproject(p, z0);
-                let b = map.unproject(uv, z);
-                if let Some(contact) = map.swept(a, b) {
+                let (a, b) = if group == 0 {
+                    let offset = [-s[4].sin() * s[3] * 0.5, s[4].cos() * s[3] * 0.5];
+                    let tip = |point| {
+                        if let Some([u, v, z]) = map.project(point) {
+                            let sc = DepthMap::uv_to_screen([u, v], viewport);
+                            map.unproject(
+                                DepthMap::screen_to_uv(
+                                    [sc[0] + offset[0], sc[1] + offset[1]],
+                                    viewport,
+                                ),
+                                z,
+                            )
+                        } else {
+                            point
+                        }
+                    };
+                    (tip(a), tip(world))
+                } else {
+                    (a, world)
+                };
+                if let Some(contact) = map.swept(a, b)
+                    && secondary.is_none_or(|m| m.confirm_support(&contact, 0.16))
+                {
                     self.hits += 1;
+                    #[cfg(test)]
+                    {
+                        self.hit_classes[group][contact.class as usize] += 1;
+                    }
                     if group == 1 || (group == 0 && contact.class == 4) {
+                        #[cfg(test)]
+                        {
+                            self.ended[group][contact.class as usize] += 1;
+                        }
                         track.expired = true;
                         s[6] = 0.;
                         continue;
@@ -608,6 +743,8 @@ impl SurfaceParticles {
 pub struct Weather {
     key: Option<(usize, usize, usize, bool, bool)>,
     rng: Random,
+    #[cfg(test)]
+    seed_override: u32,
     previous: f32,
     drops: Vec<Drop>,
     children: Vec<Drop>,
@@ -629,6 +766,10 @@ pub struct Weather {
     pub depths: Vec<f32>,
     surface: SurfaceParticles,
     depth_enabled: bool,
+    contact_anchor: Option<u8>,
+    depth_identity: Option<(u32, u32)>,
+    secondary_identity: Option<(u32, u32)>,
+    pub scene_scale: f32,
     pub distribution_v2: bool,
     pub leaf_size_v21: bool,
     rain_rank: Vec<f32>,
@@ -650,6 +791,7 @@ impl Weather {
     ) -> [f32; 4] {
         self.update_with_scene_depth(p, viewport, map, None)
     }
+    #[cfg(test)]
     pub fn update_with_scene_depth(
         &mut self,
         p: &[f32; 32],
@@ -657,8 +799,46 @@ impl Weather {
         map: Option<&crate::depth::DepthMap>,
         optical_snow: Option<f32>,
     ) -> [f32; 4] {
+        self.update_with_anchor_depth(p, viewport, map, map.map(|_| 0), None, optical_snow)
+    }
+    /// Encode all selected particles for visibility. Contacts are only permitted
+    /// on one exact authored geometry; mixed or missing anchors must not invent
+    /// a surface between visibly blended original pictures.
+    pub fn update_with_anchor_depth(
+        &mut self,
+        p: &[f32; 32],
+        viewport: [f32; 2],
+        map: Option<&crate::depth::DepthMap>,
+        contact_anchor: Option<u8>,
+        secondary: Option<&crate::depth::DepthMap>,
+        optical_snow: Option<f32>,
+    ) -> [f32; 4] {
         let old_time = self.previous;
         let mode = map.is_some();
+        let contact_anchor = contact_anchor.filter(|_| mode);
+        let depth_identity = map.map(crate::depth::DepthMap::identity);
+        let secondary_identity = secondary.map(crate::depth::DepthMap::identity);
+        self.secondary_identity = secondary_identity;
+        if self.contact_anchor != contact_anchor || self.depth_identity != depth_identity {
+            // Shared pack/camera keeps the native airborne weather pool stable across snow
+            // weights. Revoke old contacts at anchor changes, but do not pop the batch.
+            let scene_changed = self.depth_identity.map(|id| id.0) != depth_identity.map(|id| id.0);
+            if scene_changed {
+                self.surface = Default::default();
+            } else {
+                self.surface.clear_contact_state();
+            }
+            self.contact_anchor = contact_anchor;
+            self.depth_identity = depth_identity;
+            if scene_changed {
+                // No transformed previous sprite may survive a different scene.
+                self.depths.clear();
+                self.batch.clear();
+                self.active_count = 0;
+                self.previous_depths.clear();
+                self.previous_sprites.clear();
+            }
+        }
         if self.depth_enabled != mode {
             self.surface = Default::default();
             self.depth_enabled = mode;
@@ -688,6 +868,9 @@ impl Weather {
                 viewport,
                 dt,
                 distribution.as_ref(),
+                contact_anchor.is_some(),
+                secondary,
+                self.scene_scale,
             );
             self.depths.resize(self.batch.len(), -1.);
             for (d, old) in self
@@ -713,8 +896,33 @@ impl Weather {
         frame
     }
     #[cfg(test)]
+    pub(crate) fn qa_depth_binding(&self) -> (Option<(u32, u32)>, Option<u8>, Option<(u32, u32)>) {
+        (
+            self.depth_identity,
+            self.contact_anchor,
+            self.secondary_identity,
+        )
+    }
+    #[cfg(test)]
     pub fn depth_stats(&self) -> (u64, u64, usize) {
         (self.surface.hits, self.surface.slides, self.surface.peak)
+    }
+    #[cfg(test)]
+    pub fn depth_hit_classes(&self) -> ([[u64; 7]; 3], [[u64; 7]; 3]) {
+        (self.surface.hit_classes, self.surface.ended)
+    }
+    #[cfg(test)]
+    pub fn depth_contact_samples(&self) -> Vec<(usize, usize, u8, f32, [f32; 3])> {
+        self.surface
+            .tracks
+            .iter()
+            .enumerate()
+            .flat_map(|(g, tr)| {
+                tr.iter()
+                    .enumerate()
+                    .filter_map(move |(i, t)| t.contact.map(|c| (g, i, c.class, t.age, c.position)))
+            })
+            .collect()
     }
     pub fn update(&mut self, p: &[f32; 32], [w, h]: [f32; 2]) -> [f32; 4] {
         let (t, night, k, l, wind, residue) = (
@@ -763,11 +971,19 @@ impl Weather {
                 Vec::new()
             };
             *self = Self {
+                #[cfg(test)]
+                rng: Random(self.seed_override),
+                #[cfg(test)]
+                seed_override: self.seed_override,
                 drops,
                 children,
                 distribution_v2: self.distribution_v2,
                 leaf_size_v21: self.leaf_size_v21,
                 depth_enabled: self.depth_enabled,
+                contact_anchor: self.contact_anchor,
+                depth_identity: self.depth_identity,
+                secondary_identity: self.secondary_identity,
+                scene_scale: self.scene_scale,
                 previous_sprites,
                 previous_depths,
                 fade_start: if self.key.is_some() { t } else { t - 0.95 },
@@ -1374,9 +1590,22 @@ impl Weather {
         for (i, b) in self.leaves.iter_mut().enumerate() {
             b[11] += (b[3] * (0.65 + gust * 1.45) * (0.24 + 0.76 * wind) - b[11])
                 * (1. - 0.965f32.powf(step));
-            b[0] += (b[11] + (t * 1.1 + b[9]).sin() * 0.42) * step;
-            b[1] +=
-                (b[4] + (t * 1.4 + b[9]).cos() * 0.34 - if gust > 0.8 { 0.32 } else { 0. }) * step;
+            let petal = key.2 == 4;
+            let horizontal = if self.depth_enabled && petal {
+                0.83
+            } else {
+                1.
+            };
+            b[0] += (b[11] + (t * 1.1 + b[9]).sin() * 0.42) * step * horizontal;
+            b[1] += (b[4]
+                * if self.depth_enabled {
+                    if petal { 2.35 } else { 1.55 }
+                } else {
+                    1.
+                }
+                + (t * 1.4 + b[9]).cos() * 0.34
+                - if gust > 0.8 { 0.32 } else { 0. })
+                * step;
             b[5] += b[6] * (0.32 + wind * 0.53 + gust * 0.85) * step;
             b[7] += b[8] * step;
             if b[0] > w + 38. {
@@ -1745,4 +1974,478 @@ fn formal_depth_legacy_depth_does_not_reuse_old_contacts() {
         (0, 0, 0),
         "first depth frame may not reuse stale sweeps or contacts"
     );
+}
+
+#[test]
+fn mixed_anchor_visibility_never_uses_phantom_contact() {
+    let (m, _) = crate::pack::parse(crate::pack::LIGHTHOUSE).unwrap();
+    let (raw, crc) = crate::pack::depth_attachments(crate::pack::LIGHTHOUSE, &m)[0].unwrap();
+    let map = crate::depth::DepthMap::parse(raw, crc).unwrap();
+    let mut w = Weather {
+        distribution_v2: true,
+        leaf_size_v21: true,
+        ..Default::default()
+    };
+    for step in 0..360 {
+        let p = crate::depth_demo_params("rain", step as f32 / 30.);
+        w.update_with_anchor_depth(&p, [960., 540.], Some(&map), Some(0), None, None);
+    }
+    assert!(w.depth_stats().0 > 0);
+    let mut p = crate::depth_demo_params("rain", 12.);
+    p[11] = 0.125;
+    // Shared code range allows per-particle depth for both geometry textures,
+    // but CPU must not use either surface in an intermediate blend.
+    for i in 0..30 {
+        p[2] = 12. + i as f32 / 30.;
+        w.update_with_anchor_depth(&p, [960., 540.], Some(&map), None, None, None);
+        assert!(w.depths.iter().any(|d| *d > 0.));
+        assert_eq!(w.depth_stats(), (0, 0, 0));
+    }
+    // The following uses the SAME clear map solely to test track reset,
+    // not to assert that snow geometry exists or is equivalent to clear.
+    p[2] = 13.;
+    p[11] = 0.25;
+    w.update_with_anchor_depth(&p, [960., 540.], Some(&map), Some(1), None, None);
+    assert_eq!(w.depth_stats(), (0, 0, 0));
+}
+
+#[test]
+fn depth_scene_switch_resets_contact_identity() {
+    let map = crate::real_lighthouse_depth();
+    let other = crate::depth::second_fixture_depth();
+    let mut w = Weather {
+        distribution_v2: true,
+        leaf_size_v21: true,
+        ..Default::default()
+    };
+    for step in 0..360 {
+        let p = crate::depth_demo_params("rain", step as f32 / 30.);
+        w.update_with_anchor_depth(&p, [960., 540.], Some(&map), Some(0), None, None);
+    }
+    assert!(w.depth_stats().0 > 0);
+    let p = crate::depth_demo_params("rain", 12.);
+    w.update_with_anchor_depth(&p, [3440., 1440.], Some(&other), Some(0), None, None);
+    assert_eq!(w.depth_stats(), (0, 0, 0));
+    assert_eq!(w.depth_identity, Some(other.identity()));
+    assert!(w.depths.iter().any(|d| *d > 0.));
+    let p = crate::depth_demo_params("rain", 12.1);
+    w.update_with_anchor_depth(&p, [3440., 1440.], None, None, None, None);
+    assert!(w.depths.is_empty());
+    assert!(w.depth_identity.is_none());
+    let p = crate::depth_demo_params("rain", 12.2);
+    w.update_with_anchor_depth(&p, [960., 540.], Some(&map), Some(0), None, None);
+    assert_eq!(w.depth_stats(), (0, 0, 0));
+    assert_eq!(w.depth_identity, Some(map.identity()));
+    assert!(w.depths.iter().any(|d| *d > 0.));
+}
+
+#[test]
+fn diagnostic_natural_autumn_180s() {
+    let map = crate::real_lighthouse_depth();
+    for (name, preset, tile) in [("autumn", 13, -10.), ("spring", 3, -9.)] {
+        let mut scene = crate::model::Scene::preset(preset);
+        scene.package = "lighthouse-coast".into();
+        let cfg = crate::model::Config::default();
+        let vis = |s: &Sprite, z: f32, size: [f32; 2]| -> f32 {
+            let uv = crate::depth::DepthMap::screen_to_uv([s[0], s[1]], size);
+            let px = uv[0] * map.width as f32 - 0.5;
+            let py = uv[1] * map.height as f32 - 0.5;
+            let x = px.floor() as i32;
+            let y = py.floor() as i32;
+            let mut out = 0.;
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let i = (y + dy).clamp(0, map.height as i32 - 1) as usize * map.width as usize
+                        + (x + dx).clamp(0, map.width as i32 - 1) as usize;
+                    let code = map.codes[i];
+                    let visible = code == 65535 || z <= code as f32 / 65535. + 0.0003;
+                    let fx = px - px.floor();
+                    let fy = py - py.floor();
+                    out += if visible {
+                        (if dx == 0 { 1. - fx } else { fx }) * (if dy == 0 { 1. - fy } else { fy })
+                    } else {
+                        0.
+                    };
+                }
+            }
+            out
+        };
+        let mut sem_counts = [0usize; 7];
+        for &c in &map.semantic {
+            sem_counts[c as usize] += 1;
+        }
+        println!("SEM {:?}", sem_counts);
+        for (size, fps) in [
+            ([1920., 1080.], 60),
+            ([3440., 1440.], 60),
+            ([3440., 1440.], 30),
+            ([3440., 1440.], 15),
+        ] {
+            let mut sim = crate::model::Simulation::default();
+            let mut w = Weather {
+                distribution_v2: true,
+                leaf_size_v21: true,
+                ..Default::default()
+            };
+            let dt = 1. / fps as f32;
+            let mut active =
+                std::collections::BTreeMap::<usize, (f32, u8, f32, f32, f32, u32, u32)>::new();
+            let mut hit_class = [0usize; 7];
+            let mut completed = Vec::new();
+            let mut frames = 0;
+            let mut visible = 0;
+            let mut hidden = 0;
+            let mut screen = 0;
+            let mut active_frames = 0;
+            let mut n_contact = 0;
+            let mut visible_contact = 0;
+            let mut last_hits = 0;
+            let mut max_count = 0;
+            let mut n_depth = [0usize; 3];
+            for _ in 0..(180 * fps) {
+                sim.tick(&scene, &cfg, dt);
+                let mut p = sim.params;
+                p[2] = sim.elapsed as f32;
+                if frames == 0 {
+                    println!(
+                        "PARAM {name} size={size:?} fps={fps} snow={} wind={} weather={} seasonAutumn={} pick={}",
+                        p[11], p[14], p[12], p[6], p[31]
+                    );
+                }
+                w.update_with_scene_depth(&p, size, Some(&map), None);
+                frames += 1;
+                max_count = max_count.max(w.leaves.len());
+                let leaf_batch: Vec<_> = w
+                    .batch
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s[5] == tile)
+                    .collect();
+                let mut frame_visible_contacts = 0;
+                let mut seen = std::collections::BTreeSet::new();
+                for (i, (index, s)) in leaf_batch.iter().enumerate() {
+                    let z = w.depths[*index];
+                    let ons = s[0] >= 0. && s[1] >= 0. && s[0] < size[0] && s[1] < size[1];
+                    let raw_vis = vis(s, z, size);
+                    let cv = ons && s[6] * raw_vis > 0.05;
+                    if ons && s[6] > 0.05 {
+                        screen += 1;
+                        if cv {
+                            visible += 1;
+                        } else {
+                            hidden += 1;
+                        }
+                    }
+                    if frames == 1 {
+                        let metric = map.decode((z * 65535.).round() as u16).unwrap();
+                        let d = if metric < 6. {
+                            0
+                        } else if metric <= 30. {
+                            1
+                        } else {
+                            2
+                        };
+                        n_depth[d] += 1;
+                    }
+                    let c = w.surface.tracks[2].get(i).and_then(|tr| tr.contact);
+                    if let Some(contact) = c {
+                        seen.insert(i);
+                        let entry=active.entry(i).or_insert_with(||{
+                        hit_class[contact.class as usize]+=1;
+                        println!("START {:?} {} i={} t={:.3} class={} xy={:.2},{:.2} z={:.3} size={:.2} alpha={:.3} centerVis={:.3}",size,fps,i,p[2],contact.class,s[0],s[1],map.project(contact.position).unwrap()[2],s[2],s[6],raw_vis);
+                        (p[2],contact.class,s[0],s[1],s[2],0,0)
+                    });
+                        entry.5 += 1;
+                        n_contact += 1;
+                        if cv {
+                            entry.6 += 1;
+                            visible_contact += 1;
+                            frame_visible_contacts += 1;
+                        }
+                    }
+                }
+                for i in active
+                    .keys()
+                    .filter(|k| !seen.contains(*k))
+                    .copied()
+                    .collect::<Vec<_>>()
+                {
+                    let e = active.remove(&i).unwrap();
+                    completed.push((e.5 as f32 * dt, e.6 as f32 * dt, e.1));
+                    println!(
+                        "END {:?} {} i={} t0={:.3} class={} duration={:.3} visible={:.3}",
+                        size,
+                        fps,
+                        i,
+                        e.0,
+                        e.1,
+                        e.5 as f32 * dt,
+                        e.6 as f32 * dt
+                    );
+                }
+                if frame_visible_contacts > 0 {
+                    active_frames += 1;
+                }
+                let h = w.surface.hits;
+                if h != last_hits {
+                    last_hits = h;
+                }
+            }
+            println!(
+                "SUMMARY {name} {:?} fps={} frames={} leaves={} depths={:?} hits={} attachments={} peak={} class={:?} center_on_screen={} visible_center={} hidden_center={} contact_leaf_frames={} visible_contact_leaf_frames={} frames_with_visible_contact={} unfinished={} completed={:?}",
+                size,
+                fps,
+                frames,
+                max_count,
+                n_depth,
+                w.surface.hits,
+                w.surface.slides,
+                w.surface.peak,
+                hit_class,
+                screen,
+                visible,
+                hidden,
+                n_contact,
+                visible_contact,
+                active_frames,
+                active.len(),
+                completed
+            );
+        }
+    }
+}
+
+#[test]
+fn actual_world_particle_presets_and_modes() {
+    use crate::model::{Config, Scene, Simulation};
+    let (m, _) = crate::pack::parse(crate::pack::LIGHTHOUSE).unwrap();
+    let raw = crate::pack::depth_attachments(crate::pack::LIGHTHOUSE, &m);
+    let maps = raw.map(|v| v.map(|(b, c)| crate::depth::DepthMap::parse(b, c).unwrap()));
+    assert!(maps.iter().all(Option::is_some));
+    let scale = maps[0].as_ref().unwrap().particle_scale();
+    let cfg = Config::default();
+    let select = |p: &[f32; 32]| {
+        let (a, b, mix) = crate::pack::depth_anchor_mix(p[11], true).unwrap();
+        let (primary, secondary) = crate::pack::depth_contact_pair(a, b, mix, true, true);
+        (primary.unwrap(), secondary)
+    };
+    for viewport in [[960., 540.], [3440., 1440.]] {
+        for (n, name) in [
+            (2, "rain"),
+            (12, "moderate-rain"),
+            (16, "winter-blizzard"),
+            (3, "spring"),
+            (13, "autumn"),
+        ] {
+            let scene = Scene::preset(n);
+            let mut sim = Simulation::default();
+            let mut w = Weather {
+                distribution_v2: true,
+                leaf_size_v21: true,
+                scene_scale: scale,
+                ..Default::default()
+            };
+            let mut times = Vec::new();
+            let mut active_frames = 0u32;
+            let mut near_counts = [0usize; 3];
+            for k in 0..2700 {
+                sim.tick(&scene, &cfg, if k == 0 { 0. } else { 1. / 30. });
+                let mut p = sim.params;
+                p[2] = sim.elapsed as f32;
+                let (i, j) = select(&p);
+                let t = std::time::Instant::now();
+                w.update_with_anchor_depth(
+                    &p,
+                    viewport,
+                    maps[i].as_ref(),
+                    Some(i as u8),
+                    j.and_then(|j| maps[j].as_ref()),
+                    None,
+                );
+                times.push(t.elapsed().as_secs_f64() * 1000.);
+                assert!(w.batch.iter().flatten().all(|x| x.is_finite()));
+                assert_eq!(w.depths.len(), w.batch.len());
+                assert!(w.depth_stats().2 <= 32);
+                if !w.depth_contact_samples().is_empty() {
+                    active_frames += 1;
+                }
+                if k == 900 {
+                    for &z in &w.depths {
+                        if z <= 0. {
+                            continue;
+                        }
+                        let d = maps[i]
+                            .as_ref()
+                            .unwrap()
+                            .decode((z * 65535.).round() as u16)
+                            .unwrap()
+                            / scale;
+                        near_counts[if d < 6. {
+                            0
+                        } else if d <= 30. {
+                            1
+                        } else {
+                            2
+                        }] += 1;
+                    }
+                }
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "ACTUAL_PRESET {name} {viewport:?} snow={} scale={scale:.4} hits={:?} class={:?} active_contact_frames={active_frames}/2700 approx_depth_counts={near_counts:?} cpu_p95_ms={:.4}",
+                sim.params[11],
+                w.depth_stats(),
+                w.depth_hit_classes(),
+                times[2565]
+            );
+            if n == 16 {
+                assert_eq!(sim.params[11], 0.5);
+                assert_eq!(w.qa_depth_binding().1, Some(2));
+                assert!(w.depth_stats().0 > 0);
+            }
+        }
+    }
+    for mode in 0..=3 {
+        let mut scene = Scene::preset(16);
+        scene.mode = mode;
+        if mode != 2 {
+            scene.pick = 0;
+            scene.season = 4;
+            scene.kind = 13;
+        }
+        let mut sim = Simulation::default();
+        let mut w = Weather {
+            distribution_v2: true,
+            leaf_size_v21: true,
+            scene_scale: scale,
+            ..Default::default()
+        };
+        let mut pairs = std::collections::BTreeSet::new();
+        for k in 0..180 {
+            sim.tick(&scene, &cfg, if k == 0 { 0. } else { 1. / 30. });
+            let mut p = sim.params;
+            p[2] = sim.elapsed as f32;
+            let (a, b) = select(&p);
+            pairs.insert((a, b));
+            w.update_with_anchor_depth(
+                &p,
+                [3440., 1440.],
+                maps[a].as_ref(),
+                Some(a as u8),
+                b.and_then(|b| maps[b].as_ref()),
+                None,
+            );
+            assert_eq!(
+                w.qa_depth_binding().0,
+                Some(maps[a].as_ref().unwrap().identity())
+            );
+            assert_eq!(w.depths.len(), w.batch.len());
+        }
+        println!(
+            "MODE {mode}: bindings={pairs:?} snow={} weather={} particles={}",
+            sim.params[11],
+            sim.params[12],
+            w.depths.iter().filter(|z| **z > 0.).count()
+        );
+    }
+}
+
+#[test]
+fn actual_spring_petals_three_seeds() {
+    let map = crate::real_lighthouse_depth();
+    let scale = map.particle_scale();
+    let scene = crate::model::Scene::preset(3);
+    let cfg = crate::model::Config::default();
+    for viewport in [[1920., 1080.], [3440., 1440.]] {
+        for seed in [0, 17, 1337] {
+            let mut sim = crate::model::Simulation::default();
+            let mut w = Weather {
+                distribution_v2: true,
+                leaf_size_v21: true,
+                scene_scale: scale,
+                seed_override: seed,
+                ..Default::default()
+            };
+            let mut frames_visible = 0;
+            let mut ground_visible = 0;
+            let mut water_visible = 0;
+            let mut bins = [0.; 3];
+            let mut alpha_counts = [0usize; 3];
+            let mut seed_class = [0usize; 7];
+            let mut seen = std::collections::BTreeSet::new();
+            for step in 0..10800 {
+                sim.tick(&scene, &cfg, 1. / 60.);
+                let mut p = sim.params;
+                p[2] = sim.elapsed as f32;
+                w.update_with_anchor_depth(&p, viewport, Some(&map), Some(0), None, None);
+                let mut has = false;
+                let mut ground = false;
+                let mut water = false;
+                let mut track_now = std::collections::BTreeSet::new();
+                let mut indices = 0;
+                for (idx, s) in w.batch.iter().enumerate() {
+                    if s[5] != -9. {
+                        continue;
+                    }
+                    let i = indices;
+                    indices += 1;
+                    let uv = crate::depth::DepthMap::screen_to_uv([s[0], s[1]], viewport);
+                    let x = (uv[0] * map.width as f32)
+                        .floor()
+                        .clamp(0., map.width as f32 - 1.) as usize;
+                    let y = (uv[1] * map.height as f32)
+                        .floor()
+                        .clamp(0., map.height as f32 - 1.) as usize;
+                    let q = map.codes[y * map.width as usize + x];
+                    let visible = s[0] >= 0.
+                        && s[1] >= 0.
+                        && s[0] < viewport[0]
+                        && s[1] < viewport[1]
+                        && s[6] > 0.05
+                        && (q == 65535 || w.depths[idx] <= q as f32 / 65535. + 0.0003);
+                    if visible {
+                        let z =
+                            map.decode((w.depths[idx] * 65535.).round() as u16).unwrap() / scale;
+                        bins[if z < 6. {
+                            0
+                        } else if z <= 30. {
+                            1
+                        } else {
+                            2
+                        }] += 1.;
+                    }
+                    if let Some(c) = w.surface.tracks[2].get(i).and_then(|t| t.contact) {
+                        track_now.insert(i);
+                        if !seen.contains(&i) {
+                            seed_class[c.class as usize] += 1;
+                        }
+                        if visible {
+                            has = true;
+                            ground |= c.class == 2;
+                            water |= c.class == 4
+                        }
+                    }
+                    if step == 0 {
+                        alpha_counts[if s[6] == 1. {
+                            0
+                        } else if s[6] > 0.6 {
+                            1
+                        } else {
+                            2
+                        }] += 1;
+                    }
+                }
+                seen = track_now;
+                frames_visible += u32::from(has);
+                ground_visible += u32::from(ground);
+                water_visible += u32::from(water);
+            }
+            println!(
+                "PETAL_SEED {viewport:?} seed={seed} hit={:?} actual_class={:?} visible_frames={frames_visible}/10800 ground_frames={ground_visible} water_frames={water_visible} mean_visible={:?} original_alpha_counts={alpha_counts:?}",
+                w.depth_stats(),
+                seed_class,
+                bins.map(|x| x / 10800.)
+            );
+        }
+    }
 }

@@ -1041,7 +1041,7 @@ fn depth_demo_params(mode: &str, t: f32) -> [f32; 32] {
 fn real_lighthouse_depth() -> depth::DepthMap {
     let (m, _) = pack::parse(pack::LIGHTHOUSE).unwrap();
     let (blob, crc) =
-        pack::depth_attachment(pack::LIGHTHOUSE, &m).expect("built-in has true no-snow depth");
+        pack::depth_attachments(pack::LIGHTHOUSE, &m)[0].expect("built-in has true no-snow depth");
     depth::DepthMap::parse(blob, crc).unwrap()
 }
 
