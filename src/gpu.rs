@@ -45,6 +45,139 @@ impl Layers {
     }
 }
 
+// CPU-only layer transforms. D3D11 device is intentionally SINGLETHREADED;
+// decoding/depth processing may run off-thread, but every upload stays here.
+pub fn prepare_pixels(i: usize, format: u32, w: u32, h: u32, p: &mut Vec<u8>) {
+    if i == pack::FIELD && format == 1 {
+        for x in 0..w as usize {
+            let mut depth = 0;
+            for px in p.chunks_exact_mut(w as usize * 4) {
+                px[x * 4 + 3] = 0;
+                if px[x * 4] != 0 || depth > 0 {
+                    px[x * 4 + 3] = (depth * 255 / h) as u8;
+                    depth += 1;
+                }
+            }
+        }
+    }
+    if i == pack::SKY || i == pack::SNOW_SKY {
+        let n = p.len() / 4;
+        for j in 0..n {
+            p[j] = p[j * 4];
+        }
+        p.truncate(n);
+    }
+}
+pub type DepthMaps = [Option<std::sync::Arc<crate::depth::DepthMap>>; 4];
+pub fn prepare_depth(data: &[u8], m: &pack::Manifest) -> DepthMaps {
+    let mut maps = pack::depth_attachments(data, m).map(|a| {
+        a.and_then(|(blob, crc)| crate::depth::DepthMap::parse(blob, crc).ok())
+            .map(std::sync::Arc::new)
+    });
+    if let Some(reference) = maps.iter().flatten().next().cloned() {
+        for map in &mut maps {
+            if map
+                .as_ref()
+                .is_some_and(|m| !m.same_calibration(&reference))
+            {
+                *map = None;
+            }
+        }
+    }
+    maps
+}
+pub struct SceneUpload {
+    format: u32,
+    exposure: f32,
+    name: String,
+    views: Vec<Option<ID3D11ShaderResourceView>>,
+}
+impl SceneUpload {
+    pub fn new(format: u32, exposure: f32, name: String) -> Self {
+        Self {
+            format,
+            exposure,
+            name,
+            views: vec![None; pack::PARTS],
+        }
+    }
+    pub unsafe fn layer(
+        &mut self,
+        r: &Renderer,
+        i: usize,
+        w: u32,
+        h: u32,
+        p: &[u8],
+    ) -> std::result::Result<(), String> {
+        let sky = i == pack::SKY || i == pack::SNOW_SKY;
+        self.views[i] = r.texture(w, h, p, sky, sky).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub unsafe fn finish(
+        mut self,
+        r: &Renderer,
+        mut maps: DepthMaps,
+    ) -> std::result::Result<Layers, String> {
+        self.views[pack::ATLAS] = r
+            .texture(1024, 1024, crate::particles::atlas(), true, false)
+            .map_err(|e| e.to_string())?;
+        let upload_depth =
+            |map: &crate::depth::DepthMap| -> Result<Option<ID3D11ShaderResourceView>> {
+                let mut tex = None;
+                let mut view = None;
+                r.device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: map.width,
+                        Height: map.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_R16_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_IMMUTABLE,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
+                        ..Default::default()
+                    },
+                    Some(&D3D11_SUBRESOURCE_DATA {
+                        pSysMem: map.codes.as_ptr().cast(),
+                        SysMemPitch: map.width * 2,
+                        SysMemSlicePitch: 0,
+                    }),
+                    Some(&mut tex),
+                )?;
+                r.device
+                    .CreateShaderResourceView(tex.as_ref().unwrap(), None, Some(&mut view))?;
+                Ok(view)
+            };
+        let mut depth_views = maps.each_ref().map(|map| {
+            map.as_deref()
+                .and_then(|map| upload_depth(map).ok().flatten())
+        });
+        for (map, view) in maps.iter_mut().zip(&depth_views) {
+            if view.is_none() {
+                *map = None
+            }
+        }
+        Ok(Layers {
+            depth: maps[0].take(),
+            depth_view: depth_views[0].take(),
+            snow_depths: [maps[1].take(), maps[2].take(), maps[3].take()],
+            snow_depth_views: [
+                depth_views[1].take(),
+                depth_views[2].take(),
+                depth_views[3].take(),
+            ],
+            multi_depth: self.format == 5,
+            views: self.views,
+            legacy: self.format == 1,
+            rich_snow: self.format >= 3,
+            exposure: self.exposure,
+            name: self.name,
+        })
+    }
+}
 pub struct Renderer {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -209,6 +342,20 @@ impl Renderer {
     // Scene contacts are tied to geometry; never carry them to a different scene.
     pub fn reset_weather_for_scene(&mut self) {
         self.weather = Default::default();
+        // Bound old SRVs otherwise retain full prior scenes indefinitely when a
+        // monitor is frozen. Unbinding changes only pipeline state, not its last
+        // presented buffer; every draw binds its own layers again.
+        unsafe {
+            self.ctx
+                .PSSetShaderResources(0, Some(&[const { None }; 25]));
+        }
+    }
+    #[cfg(test)]
+    pub fn texture_key(&self) -> usize {
+        use windows::core::Interface;
+        self.layers.views[0]
+            .as_ref()
+            .map_or(0, |v| v.as_raw() as usize)
     }
     // The settings preview runs on the desktop render thread. Share the device and
     // immutable scene textures, but keep a separate back buffer and particle state.
@@ -322,6 +469,11 @@ impl Renderer {
     ) -> Result<Option<ID3D11ShaderResourceView>> {
         let mut tex = None;
         let mut view = None;
+        let initial = D3D11_SUBRESOURCE_DATA {
+            pSysMem: data.as_ptr().cast(),
+            SysMemPitch: if sky { w } else { w * 4 },
+            SysMemSlicePitch: 0,
+        };
         self.device.CreateTexture2D(
             &D3D11_TEXTURE2D_DESC {
                 Width: w,
@@ -337,7 +489,11 @@ impl Renderer {
                     Count: 1,
                     Quality: 0,
                 },
-                Usage: D3D11_USAGE_DEFAULT,
+                Usage: if mips {
+                    D3D11_USAGE_DEFAULT
+                } else {
+                    D3D11_USAGE_IMMUTABLE
+                },
                 BindFlags: (D3D11_BIND_SHADER_RESOURCE.0
                     | if mips { D3D11_BIND_RENDER_TARGET.0 } else { 0 })
                     as _,
@@ -348,18 +504,14 @@ impl Renderer {
                 },
                 ..Default::default()
             },
-            None,
+            if mips { None } else { Some(&initial) },
             Some(&mut tex),
         )?;
         let tex = tex.unwrap();
-        self.ctx.UpdateSubresource(
-            &tex,
-            0,
-            None,
-            data.as_ptr().cast(),
-            if sky { w } else { w * 4 },
-            0,
-        );
+        if mips {
+            self.ctx
+                .UpdateSubresource(&tex, 0, None, initial.pSysMem, initial.SysMemPitch, 0);
+        }
         self.device
             .CreateShaderResourceView(&tex, None, Some(&mut view))?;
         if mips {
@@ -367,130 +519,29 @@ impl Renderer {
         }
         Ok(view)
     }
-    // Reuse decoded pixels for the settings thumbnails before uploading each layer.
+    // Synchronous startup/legacy maintenance path uses the same transforms and upload
+    // as the responsive settings loader; no separate quality or depth policy.
     pub unsafe fn prepare_layers(
         &self,
         data: &[u8],
         mut on_layer: impl FnMut(usize, u32, u32, &[u8]),
     ) -> std::result::Result<Layers, String> {
         let (m, layers) = pack::parse(data)?;
-        let mut views = Vec::with_capacity(pack::PARTS);
-        for (i, layer) in layers.into_iter().enumerate() {
-            if layer.is_empty() {
-                views.push(None);
+        let mut building = SceneUpload::new(m.format, m.exposure, m.name.clone());
+        for (i, b) in layers.into_iter().enumerate() {
+            if b.is_empty() {
                 continue;
             }
-            let (w, h, mut p) = pack::decode(layer, i == pack::FIELD)?;
+            let (w, h, mut p) = pack::decode(b, i == pack::FIELD)?;
             on_layer(i, w, h, &p);
-            if i == pack::FIELD && m.format == 1 {
-                // Preserve the snowfield RGB. Alpha stores distance below the first terrain row.
-                for x in 0..w as usize {
-                    let mut depth = 0;
-                    for px in p.chunks_exact_mut(w as usize * 4) {
-                        px[x * 4 + 3] = 0;
-                        if px[x * 4] != 0 || depth > 0 {
-                            px[x * 4 + 3] = (depth * 255 / h) as u8;
-                            depth += 1;
-                        }
-                    }
-                }
-            }
-            let sky = i == pack::SKY || i == pack::SNOW_SKY;
-            if sky {
-                for j in 0..p.len() / 4 {
-                    p[j] = p[j * 4];
-                }
-            }
-            views.push(
-                self.texture(w, h, &p, sky, sky)
-                    .map_err(|e| e.to_string())?,
-            );
+            prepare_pixels(i, m.format, w, h, &mut p);
+            building.layer(self, i, w, h, &p)?;
         }
-        views[pack::ATLAS] = self
-            .texture(1024, 1024, crate::particles::atlas(), true, false)
-            .map_err(|e| e.to_string())?;
-        // Optional attachment is authenticated by the geometry payload CRC and
-        // its own checked manifest. A failed allocation must keep old visuals usable.
-        let mut maps = pack::depth_attachments(data, &m).map(|attachment| {
-            attachment
-                .and_then(|(blob, geometry_crc)| {
-                    crate::depth::DepthMap::parse(blob, geometry_crc).ok()
-                })
-                .map(std::sync::Arc::new)
-        });
-        // Same camera, dimensions and encoding required to share sprite depths.
-        // If the clear map is absent, the first valid snow anchor is the reference.
-        let reference = maps.iter().flatten().next().cloned();
-        if let Some(reference) = reference {
-            for map in &mut maps {
-                if map
-                    .as_ref()
-                    .is_some_and(|m| !m.same_calibration(&reference))
-                {
-                    *map = None;
-                }
-            }
-        }
-        let upload_depth =
-            |map: &crate::depth::DepthMap| -> Result<Option<ID3D11ShaderResourceView>> {
-                let mut tex = None;
-                let mut view = None;
-                self.device.CreateTexture2D(
-                    &D3D11_TEXTURE2D_DESC {
-                        Width: map.width,
-                        Height: map.height,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: DXGI_FORMAT_R16_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Usage: D3D11_USAGE_IMMUTABLE,
-                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
-                        ..Default::default()
-                    },
-                    Some(&D3D11_SUBRESOURCE_DATA {
-                        pSysMem: map.codes.as_ptr().cast(),
-                        SysMemPitch: map.width * 2,
-                        SysMemSlicePitch: 0,
-                    }),
-                    Some(&mut tex),
-                )?;
-                self.device.CreateShaderResourceView(
-                    tex.as_ref().unwrap(),
-                    None,
-                    Some(&mut view),
-                )?;
-                Ok(view)
-            };
-        let mut depth_views = maps.each_ref().map(|map| {
-            map.as_deref()
-                .and_then(|map| upload_depth(map).ok().flatten())
-        });
-        for (map, view) in maps.iter_mut().zip(&depth_views) {
-            if view.is_none() {
-                *map = None;
-            }
-        }
-        let depth = maps[0].take();
-        let depth_view = depth_views[0].take();
-        Ok(Layers {
-            depth,
-            depth_view,
-            snow_depths: [maps[1].take(), maps[2].take(), maps[3].take()],
-            snow_depth_views: [
-                depth_views[1].take(),
-                depth_views[2].take(),
-                depth_views[3].take(),
-            ],
-            multi_depth: m.format == 5,
-            views,
-            legacy: m.format == 1,
-            rich_snow: m.format >= 3,
-            exposure: m.exposure,
-            name: m.name,
-        })
+        building.finish(self, prepare_depth(data, &m))
+    }
+    pub fn device_key(&self) -> usize {
+        use windows::core::Interface;
+        self.device.as_raw() as usize
     }
     // Candidate QA only. Read the actual post-particle RGBA8 back buffer; no call on regular draws.
     #[cfg(test)]

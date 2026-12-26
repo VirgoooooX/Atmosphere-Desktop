@@ -1,5 +1,6 @@
 use super::*;
 use crate::model::*;
+use crate::scene_loader as loader;
 use crate::ui_draw::*;
 use crate::weather::*;
 use windows_sys::Win32::{Graphics::Dwm::*, System::Registry::*, UI::Controls::Dialogs::*};
@@ -66,6 +67,8 @@ struct Snapshot {
     scene: Scene,
     package_name: String,
     has_candidate: bool,
+    loading: bool,
+    applying: bool,
     city: Option<City>,
     weather_tag: String,
     net_status: String,
@@ -327,7 +330,172 @@ pub struct Draft {
     pub scene: Scene,
     screen: String,
     name: String,
-    import: Option<Vec<u8>>,
+    device: usize,
+    import: Option<std::sync::Arc<[u8]>>,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LoadKind {
+    Preview,
+    Apply,
+}
+struct LoadTarget {
+    index: usize,
+    monitor: String,
+    device: usize,
+    builder: Option<gpu::SceneUpload>,
+    ready: Option<PreparedScene>,
+}
+impl LoadTarget {
+    fn new(index: usize, s: &Screen) -> Self {
+        Self {
+            index,
+            monitor: s.mon.id.clone(),
+            device: s.gpu.device_key(),
+            builder: None,
+            ready: None,
+        }
+    }
+    fn valid(&self, list: &[Screen]) -> bool {
+        list.get(self.index)
+            .is_some_and(|s| s.mon.id == self.monitor && s.gpu.device_key() == self.device)
+    }
+}
+enum UploadPacket {
+    Layer {
+        index: usize,
+        w: u32,
+        h: u32,
+        pixels: Vec<u8>,
+        next: usize,
+    },
+    Finish {
+        depth: gpu::DepthMaps,
+        thumbs: Rc<[Thumbnail]>,
+        next: usize,
+    },
+}
+struct ActiveLoad {
+    kind: LoadKind,
+    session: loader::Session,
+    targets: Vec<LoadTarget>,
+    source: Option<loader::Source>,
+    packet: Option<UploadPacket>,
+}
+struct LoadResult {
+    source: loader::Source,
+    scenes: Vec<(usize, PreparedScene)>,
+}
+impl ActiveLoad {
+    fn new(
+        worker: &loader::Worker,
+        kind: LoadKind,
+        request: loader::Request,
+        targets: Vec<LoadTarget>,
+    ) -> Self {
+        Self {
+            kind,
+            session: worker.start(request),
+            targets,
+            source: None,
+            packet: None,
+        }
+    }
+    // One target texture upload per event-loop iteration, never wait for CPU.
+    unsafe fn poll(&mut self, list: &[Screen]) -> Result<Option<LoadResult>, String> {
+        if self.targets.iter().any(|t| !t.valid(list)) {
+            return Err("显示器已变更，请重新选择壁纸".into());
+        }
+        if self.packet.is_none() {
+            match self.session.poll() {
+                Ok(loader::Event::Begin {
+                    format,
+                    exposure,
+                    name,
+                    source,
+                }) => {
+                    for t in &mut self.targets {
+                        t.builder = Some(gpu::SceneUpload::new(format, exposure, name.clone()));
+                        t.ready = None
+                    }
+                    self.source = Some(source);
+                    return Ok(None);
+                }
+                Ok(loader::Event::Layer {
+                    index,
+                    w,
+                    h,
+                    pixels,
+                }) => {
+                    self.packet = Some(UploadPacket::Layer {
+                        index,
+                        w,
+                        h,
+                        pixels,
+                        next: 0,
+                    })
+                }
+                Ok(loader::Event::Done { depth, thumbs }) => {
+                    self.packet = Some(UploadPacket::Finish {
+                        depth,
+                        thumbs: thumbs.into(),
+                        next: 0,
+                    })
+                }
+                Ok(loader::Event::Failed(e)) => return Err(e),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err("场景加载意外中断".into());
+                }
+            }
+        }
+        let packet = self.packet.as_mut().unwrap();
+        match packet {
+            UploadPacket::Layer {
+                index,
+                w,
+                h,
+                pixels,
+                next,
+            } => {
+                let t = &mut self.targets[*next];
+                t.builder.as_mut().ok_or("场景图层顺序错误")?.layer(
+                    &list[t.index].gpu,
+                    *index,
+                    *w,
+                    *h,
+                    pixels,
+                )?;
+                *next += 1;
+                if *next == self.targets.len() {
+                    self.packet = None
+                }
+            }
+            UploadPacket::Finish {
+                depth,
+                thumbs,
+                next,
+            } => {
+                let t = &mut self.targets[*next];
+                let layers = t
+                    .builder
+                    .take()
+                    .ok_or("场景组装未开始")?
+                    .finish(&list[t.index].gpu, depth.clone())?;
+                t.ready = Some((layers, thumbs.clone()));
+                *next += 1;
+                if *next == self.targets.len() {
+                    let source = self.source.take().ok_or("场景来源缺失")?;
+                    let scenes = self
+                        .targets
+                        .iter_mut()
+                        .map(|t| (t.index, t.ready.take().unwrap()))
+                        .collect();
+                    return Ok(Some(LoadResult { source, scenes }));
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 struct Wallpaper {
     id: String,
@@ -380,6 +548,10 @@ pub struct Panel {
     pub index: usize,
     pub preview: Option<gpu::Renderer>,
     pub candidate: Option<Draft>,
+    worker: loader::Worker,
+    pending_load: Option<ActiveLoad>,
+    prepared_preview: Option<PreparedScene>,
+    preview_source: Option<loader::Source>,
     library: Vec<Wallpaper>,
     covers: Option<std::sync::mpsc::Receiver<(usize, Thumbnail)>>,
     expanded: bool,
@@ -504,6 +676,10 @@ impl Panel {
             index: 0,
             preview: None,
             candidate: None,
+            worker: loader::Worker::new(),
+            pending_load: None,
+            prepared_preview: None,
+            preview_source: None,
             library: Vec::new(),
             covers: None,
             expanded: false,
@@ -795,6 +971,8 @@ impl Panel {
             scene: sc,
             package_name,
             has_candidate: self.candidate.is_some(),
+            loading: self.load_pending(),
+            applying: self.is_applying(),
             city: cfg.city.clone(),
             weather_tag,
             net_status: self.net.status.clone(),
@@ -813,9 +991,9 @@ impl Panel {
         if self
             .candidate
             .as_ref()
-            .is_some_and(|d| d.screen != screen.mon.id)
+            .is_some_and(|d| d.screen != screen.mon.id || d.device != screen.gpu.device_key())
         {
-            self.candidate = None;
+            self.cancel_draft();
             self.notify("目标显示器已更改，已取消预览");
         }
         self.preview = None;
@@ -852,12 +1030,11 @@ impl Panel {
             .gpu
             .preview(target, rect.right.max(1) as _, rect.bottom.max(1) as _)
             .map_err(|e| e.to_string())?;
-        if let Some(draft) = &self.candidate {
-            (preview.layers, self.thumbs) = if let Some(data) = &draft.import {
-                prepare_scene(&preview, data)?
-            } else {
-                screen.prepare(&draft.scene.package)?
-            };
+        if let Some((layers, thumbs)) = &self.prepared_preview {
+            preview.layers = layers.clone();
+            self.thumbs = thumbs.clone();
+        } else {
+            self.thumbs = screen.thumbs.clone();
         }
         self.preview = Some(preview);
         self.last = Instant::now();
@@ -916,38 +1093,133 @@ impl Panel {
         Ok(())
     }
 
+    // OS-driven minimization/lock can bypass our custom titlebar actions.
+    pub unsafe fn cancel_hidden_load(&mut self, screen: &Screen) {
+        if self.load_pending() {
+            self.cancel_draft();
+            self.refresh(screen);
+        }
+    }
+    pub fn load_pending(&self) -> bool {
+        self.pending_load.is_some()
+    }
+    fn is_applying(&self) -> bool {
+        self.pending_load
+            .as_ref()
+            .is_some_and(|x| x.kind == LoadKind::Apply)
+    }
+    pub fn preview_waiting(&self) -> bool {
+        self.candidate.is_some() && self.prepared_preview.is_none()
+    }
+    fn cancel_draft(&mut self) {
+        self.pending_load = None;
+        self.prepared_preview = None;
+        self.preview_source = None;
+        self.candidate = None;
+    }
+    // The selected monitor's preview is on its own immediate context. Retain the
+    // live texture set until the complete new set is ready.
     unsafe fn stage(
         &mut self,
         screen: &Screen,
         scene: Scene,
         import: Option<Vec<u8>>,
     ) -> Result<(), String> {
+        self.cancel_draft();
+        let imported = import.map(std::sync::Arc::<[u8]>::from);
+        let name = if let Some(data) = &imported {
+            pack::parse(data)?.0.name
+        } else {
+            self.library
+                .iter()
+                .find(|x| pack::same_scene(&x.id, &scene.package))
+                .map(|x| x.name.clone())
+                .or_else(|| pack::builtin(&scene.package).map(|b| b.name.to_owned()))
+                .unwrap_or_else(|| scene.package.clone())
+        };
+        let req = if let Some(data) = &imported {
+            loader::Request::Exact(loader::Source::imported(data.clone()))
+        } else {
+            loader::Request::Package(scene.package.clone())
+        };
         if self.preview.is_none() {
             self.preview_pending = true;
             self.prepare_preview(screen)?
         }
-        let preview = self.preview.as_mut().ok_or("预览不可用")?;
-        (preview.layers, self.thumbs) = if let Some(data) = &import {
-            prepare_scene(preview, data)?
-        } else {
-            screen.prepare(&scene.package)?
-        };
-        preview.reset_weather_for_scene();
+        if let Some(preview) = &mut self.preview {
+            preview.layers = screen.gpu.layers.clone();
+            preview.reset_weather_for_scene();
+        }
+        self.thumbs = screen.thumbs.clone();
         set_text(
             self.h,
             85,
             &scene.date.map(|d| d.to_string()).unwrap_or_default(),
         );
-        self.transition = Some(Instant::now());
         self.candidate = Some(Draft {
             scene,
-            import,
             screen: screen.mon.id.clone(),
-            name: preview.layers.name.clone(),
+            device: screen.gpu.device_key(),
+            name,
+            import: imported,
         });
+        self.pending_load = Some(ActiveLoad::new(
+            &self.worker,
+            LoadKind::Preview,
+            req,
+            vec![LoadTarget::new(self.index, screen)],
+        ));
+        self.transition = None;
         self.sim = Simulation::default();
         self.invalidate();
         Ok(())
+    }
+    // Called from the Win32 loop, after input and desktop draw. Returns immediately
+    // when the bounded CPU channel has no ready data.
+    pub unsafe fn poll_scene_load(&mut self, cfg: &mut Config, list: &mut [Screen]) -> bool {
+        let Some(mut load) = self.pending_load.take() else {
+            return false;
+        };
+        let kind = load.kind;
+        match load.poll(list) {
+            Ok(None) => {
+                self.pending_load = Some(load);
+                false
+            }
+            Ok(Some(result)) => {
+                if kind == LoadKind::Preview {
+                    if let Some((_, prepared)) = result.scenes.into_iter().next() {
+                        let name = prepared.0.name.clone();
+                        if let Some(draft) = &mut self.candidate {
+                            draft.name = name
+                        }
+                        self.preview_source = Some(result.source);
+                        self.prepared_preview = Some(prepared.clone());
+                        self.thumbs = prepared.1.clone();
+                        if let Some(preview) = &mut self.preview {
+                            preview.layers = prepared.0;
+                            preview.reset_weather_for_scene();
+                        } else {
+                            self.preview_pending = true
+                        }
+                        self.transition = Some(Instant::now());
+                        self.sim = Simulation::default();
+                        self.invalidate();
+                    }
+                } else if let Err(e) = self.commit_draft(cfg, list, result.scenes) {
+                    self.notify(&format!("应用失败：{e}"));
+                }
+                true
+            }
+            Err(e) => {
+                if kind == LoadKind::Preview {
+                    self.cancel_draft();
+                    self.refresh(&list[self.index.min(list.len() - 1)]);
+                }
+                self.notify(&format!("加载失败：{e}"));
+                true
+            }
+        }
     }
 
     unsafe fn import(&mut self, screen: &Screen, mut sc: Scene) -> Result<(), String> {
@@ -2343,7 +2615,13 @@ impl Panel {
             .screens
             .get(self.index)
             .map_or("播放中", |sc| sc.reason.as_str());
-        let label = if r.w < s(300.) {
+        let label = if self.snap.loading {
+            if self.snap.applying {
+                "正在应用".into()
+            } else {
+                "正在加载".into()
+            }
+        } else if r.w < s(300.) {
             if draft {
                 "仅预览".into()
             } else {
@@ -2460,7 +2738,30 @@ impl Panel {
             0xffffff,
             DT_LEFT,
         );
-        if draft {
+        if draft && self.snap.loading {
+            self.glass(
+                cv,
+                BoxF::new(right - s(76.), bottom - size, s(76.), size),
+                HitId::Cmd(32),
+                None,
+                "取消",
+                false,
+            );
+            cv.text_single(
+                if self.snap.applying {
+                    "准备显示器…"
+                } else {
+                    "准备高清场景…"
+                },
+                right - s(224.),
+                bottom - size,
+                s(140.),
+                size,
+                self.fonts.small,
+                0xffffff,
+                DT_RIGHT,
+            );
+        } else if draft {
             let apply_w = s(129.).min(right - left - s(77.));
             self.glass(
                 cv,
@@ -3863,15 +4164,134 @@ impl Panel {
         top + row * 2. + s(44.)
     }
 
+    unsafe fn start_apply(&mut self, cfg: &mut Config, list: &mut [Screen]) -> Result<(), String> {
+        if self.load_pending() {
+            self.notify("场景资源仍在加载，请稍候");
+            return Ok(());
+        }
+        let draft = self.candidate.as_ref().ok_or("请先预览")?;
+        let source = self.preview_source.clone().ok_or("场景资源尚未加载")?;
+        if !source.current() {
+            return Err("场景文件已更新，请取消后重新选择".into());
+        }
+        let selected = self.index;
+        if draft.screen != list[selected].mon.id || draft.device != list[selected].gpu.device_key()
+        {
+            return Err("目标显示器已更改，请重新预览".into());
+        }
+        let mut next = cfg.clone();
+        *next.edit(&list[selected].mon.id) = draft.scene.clone();
+        let targets = list
+            .iter()
+            .enumerate()
+            .filter(|(i, screen)| {
+                *i != selected
+                    && pack::same_scene(&next.scene(&screen.mon.id).package, &draft.scene.package)
+                    && (draft.import.is_some()
+                        || next.scene(&screen.mon.id).package != cfg.scene(&screen.mon.id).package)
+            })
+            .map(|(i, s)| LoadTarget::new(i, s))
+            .collect::<Vec<_>>();
+        if targets.is_empty() {
+            self.commit_draft(cfg, list, Vec::new())
+        } else {
+            self.pending_load = Some(ActiveLoad::new(
+                &self.worker,
+                LoadKind::Apply,
+                loader::Request::Exact(source),
+                targets,
+            ));
+            self.invalidate();
+            Ok(())
+        }
+    }
+    unsafe fn commit_draft(
+        &mut self,
+        cfg: &mut Config,
+        list: &mut [Screen],
+        mut prepared: Vec<(usize, PreparedScene)>,
+    ) -> Result<(), String> {
+        let selected = self.index;
+        let draft = self.candidate.as_ref().ok_or("请先预览")?;
+        if draft.screen != list[selected].mon.id || draft.device != list[selected].gpu.device_key()
+        {
+            return Err("显示器已更改，请重新预览".into());
+        }
+        if !self
+            .preview_source
+            .as_ref()
+            .is_some_and(loader::Source::current)
+        {
+            return Err("场景文件已更新，请重新选择".into());
+        }
+        let current = self.prepared_preview.clone().ok_or("场景资源尚未准备")?;
+        let mut next = cfg.clone();
+        *next.edit(&list[selected].mon.id) = draft.scene.clone();
+        prepared.push((selected, current));
+        for (i, screen) in list.iter().enumerate() {
+            let key = &next.scene(&screen.mon.id).package;
+            if (key != &cfg.scene(&screen.mon.id).package
+                || draft.import.is_some() && pack::same_scene(key, &draft.scene.package))
+                && !prepared.iter().any(|(j, _)| *j == i)
+            {
+                return Err("显示器配置已更改，请重新预览".into());
+            }
+        }
+        let install = if let Some(data) = draft.import.as_deref() {
+            let m = pack::parse(data)?.0;
+            validate_import(&m)?;
+            Some((
+                pack::builtin(&m.id).map_or(m.id.clone(), |b| b.id.to_owned()),
+                data,
+            ))
+        } else {
+            None
+        };
+        next.store()?;
+        let imported = install.is_some();
+        if let Some((key, bytes)) = install
+            && let Err(e) = save(&format!("scene-{key}.atmos"), bytes)
+        {
+            cfg.store()
+                .map_err(|restore| format!("场景保存失败：{e}。配置恢复失败：{restore}"))?;
+            return Err(format!("场景文件保存失败：{e}"));
+        }
+        for (i, scene) in prepared {
+            list[i].apply(scene)
+        }
+        *cfg = next;
+        self.cancel_draft();
+        self.expanded = false;
+        set_text(
+            self.h,
+            85,
+            &cfg.scene(&list[selected].mon.id)
+                .date
+                .map(|d| d.to_string())
+                .unwrap_or_default(),
+        );
+        self.set_page(0);
+        self.notify("壁纸与环境已应用");
+        if imported {
+            self.library.clear();
+            if let Err(e) = self.reload_library() {
+                eprintln!("刷新壁纸库：{e}")
+            }
+        }
+        self.refresh(&list[selected]);
+        Ok(())
+    }
     unsafe fn change_scene(
         &mut self,
         a: usize,
         cfg: &mut Config,
         list: &mut [Screen],
     ) -> Result<(), String> {
+        if a == 23 {
+            return self.start_apply(cfg, list);
+        }
         let id = &list[self.index].mon.id;
         let mut next = cfg.clone();
-        let mut install = None;
         let mut remove = None;
         match a {
             11 => {
@@ -3900,20 +4320,6 @@ impl Panel {
                     }
                 }
                 next.independent = !cfg.independent;
-            }
-            23 => {
-                let draft = self.candidate.as_ref().ok_or("请先预览")?;
-                if draft.screen != *id {
-                    return Err("目标显示器已更改，请重新预览".into());
-                }
-                *next.edit(id) = draft.scene.clone();
-                if let Some(data) = draft.import.as_deref() {
-                    let m = pack::parse(data)?.0;
-                    validate_import(&m)?;
-                    let key =
-                        pack::builtin(&m.id).map_or_else(|| m.id.clone(), |b| b.id.to_owned());
-                    install = Some((key, data));
-                }
             }
             31 => {
                 let items = removable()?;
@@ -3965,11 +4371,7 @@ impl Panel {
         let mut prepared = Vec::new();
         for (i, screen) in list.iter().enumerate() {
             let key = &next.scene(&screen.mon.id).package;
-            let scene = if let Some((install_id, data)) = &install
-                && pack::same_scene(key, install_id)
-            {
-                prepare_scene(&screen.gpu, data)?
-            } else if let Some(remove_id) = &remove
+            let scene = if let Some(remove_id) = &remove
                 && pack::same_scene(key, remove_id)
                 && let Some(b) = pack::builtin(remove_id)
             {
@@ -3982,10 +4384,7 @@ impl Panel {
             prepared.push((i, scene));
         }
         next.store()?;
-        let imported = install.is_some();
-        let result = if let Some((key, data)) = install {
-            save(&format!("scene-{key}.atmos"), data)
-        } else if let Some(key) = remove {
+        let result = if let Some(key) = remove {
             std::fs::remove_file(path(&format!("scene-{key}.atmos")))
         } else {
             Ok(())
@@ -3999,7 +4398,7 @@ impl Panel {
             list[i].apply(scene);
         }
         *cfg = next;
-        self.candidate = None;
+        self.cancel_draft();
 
         self.expanded = false;
         set_text(
@@ -4010,18 +4409,12 @@ impl Panel {
                 .map(|d| d.to_string())
                 .unwrap_or_default(),
         );
-        if matches!(a, 23 | 31) {
-            self.set_page(if a == 31 { 1 } else { 0 });
-            self.notify(if a == 23 {
-                "壁纸与环境已应用"
-            } else {
-                "已移除本地场景包"
-            });
-            if a == 31 || imported {
-                self.library.clear();
-                if let Err(e) = self.reload_library() {
-                    eprintln!("刷新壁纸库：{e}")
-                }
+        if a == 31 {
+            self.set_page(1);
+            self.notify("已移除本地场景包");
+            self.library.clear();
+            if let Err(e) = self.reload_library() {
+                eprintln!("刷新壁纸库：{e}")
             }
         }
 
@@ -4249,6 +4642,10 @@ impl Panel {
         }
         if matches!(a,6|7|26|200..=203|210..=229|240..=254|260..=264|270..=294|300..=308|320..=324)
         {
+            if self.is_applying() {
+                self.notify("正在应用，稍候调整环境或取消");
+                return Ok(false);
+            }
             if (200..=203).contains(&a) && a == 200 + sc.mode as usize {
                 return Ok(false);
             }
@@ -4314,13 +4711,17 @@ impl Panel {
                 self.preview_pending = false;
                 self.first_frame = None;
                 self.thumbs = Rc::default();
-                self.candidate = None;
+                self.cancel_draft();
 
                 self.expanded = false;
                 self.keyboard = None;
                 return Ok(false);
             }
             9 => {
+                if self.load_pending() {
+                    self.cancel_draft();
+                    self.refresh(&list[self.index]);
+                }
                 KillTimer(h, RESTORE_TIMER);
                 ShowWindow(h, SW_MINIMIZE);
                 return Ok(false);
@@ -4382,7 +4783,7 @@ impl Panel {
                 }
             }
             32 => {
-                self.candidate = None;
+                self.cancel_draft();
 
                 set_text(
                     h,
@@ -4665,39 +5066,318 @@ mod tests {
             std::fs::write(out.join("native-three-library.ppm"), buf).unwrap();
             drop(cv);
             let mut paused = false;
-            for i in [1, 2, 0] {
+            let rounds = if std::env::var_os("ATMOSPHERE_SWITCH_PERF").is_some() {
+                9
+            } else {
+                3
+            };
+            for i in [1, 2, 0].into_iter().cycle().take(rounds) {
                 let expected = &pack::BUILTINS[i];
+                let old = list[0].gpu.layers.name.clone();
+                let t = Instant::now();
                 panel
                     .command(LIBRARY_BASE + i, &mut cfg, &mut list, &mut paused)
                     .unwrap();
+                let stage_ms = t.elapsed().as_secs_f64() * 1000.;
+                assert!(panel.load_pending() && panel.preview_waiting());
+                panel.status(&cfg, &list, false);
+                drop(panel.render(hdc).unwrap());
+                let response_ms = t.elapsed().as_secs_f64() * 1000.;
+                let mut polls = Vec::new();
+                let mut prev = Instant::now();
+                let mut sim = Simulation::default();
+                while panel.load_pending() {
+                    let q = Instant::now();
+                    panel.poll_scene_load(&mut cfg, &mut list);
+                    polls.push(q.elapsed().as_secs_f64() * 1000.);
+                    assert_eq!(list[0].gpu.layers.name, old);
+                    assert!(t.elapsed() < Duration::from_secs(30));
+                    if prev.elapsed() >= Duration::from_millis(33) && panel.preview_waiting() {
+                        sim.tick(&cfg.common, &cfg, 0.033);
+                        let mut params = sim.params;
+                        params[22] = -1.;
+                        panel.preview.as_mut().unwrap().draw(params, false).unwrap();
+                        prev = Instant::now();
+                    }
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+                let ready_ms = t.elapsed().as_secs_f64() * 1000.;
                 assert_eq!(panel.candidate.as_ref().unwrap().name, expected.name);
                 assert_eq!(panel.preview.as_ref().unwrap().layers.name, expected.name);
-                // Render the real native controls into the live preview texture, then run the real shader.
                 panel.status(&cfg, &list, false);
-                let cv = panel.render(hdc).unwrap();
-                drop(cv);
+                drop(panel.render(hdc).unwrap());
                 let mut simulation = Simulation::default();
                 simulation.tick(&panel.candidate.as_ref().unwrap().scene, &cfg, 0.);
                 let mut params = simulation.params;
                 params[22] = -1.;
                 let p = panel.preview.as_mut().unwrap();
+                let key = p.texture_key();
                 p.draw(params, false).unwrap();
-                assert!(!p.capture_rgba8().unwrap().is_empty());
+                let frame = p.capture_rgba8().unwrap();
+                assert!(frame.iter().any(|&x| x > 10));
+                let first_ms = t.elapsed().as_secs_f64() * 1000.;
+                let a = Instant::now();
                 panel.command(23, &mut cfg, &mut list, &mut paused).unwrap();
+                let apply_ms = a.elapsed().as_secs_f64() * 1000.;
                 assert!(panel.candidate.is_none());
                 assert_eq!(list[0].gpu.layers.name, expected.name);
+                assert_eq!(
+                    list[0].gpu.texture_key(),
+                    key,
+                    "selected screen reuses exact prepared preview texture"
+                );
                 assert_eq!(list[0].gpu.layers.depth.is_some(), i != 0);
                 assert_eq!(
                     Config::load().common.package,
                     pack::selection_id(expected.id)
                 );
                 assert_eq!(cfg.common.pick, 2);
+                let mut uploads: Vec<f64> = polls.iter().copied().filter(|&x| x >= 0.15).collect();
+                uploads.sort_by(f64::total_cmp);
+                polls.sort_by(f64::total_cmp);
+                eprintln!(
+                    "SWITCH_ASYNC_UI {} stage_ms={stage_ms:.3} first_response_ms={response_ms:.3} ready_ms={ready_ms:.3} first_ms={first_ms:.3} apply_ms={apply_ms:.3} poll_p95={:.3} poll_max={:.3} upload_p95={:.3} uploads={}",
+                    expected.id,
+                    polls[(polls.len() - 1) * 95 / 100],
+                    polls.last().unwrap(),
+                    uploads
+                        .get(uploads.len().saturating_sub(1) * 95 / 100)
+                        .copied()
+                        .unwrap_or(0.),
+                    uploads.len()
+                );
             }
+            // Fast alternation: only latest accepted draft may publish, with no
+            // mutation of active wallpaper or settings until explicit Apply.
+            let live = cfg.common.package.clone();
+            for i in [1, 2, 1] {
+                panel
+                    .command(LIBRARY_BASE + i, &mut cfg, &mut list, &mut paused)
+                    .unwrap();
+                assert!(panel.load_pending());
+                panel.poll_scene_load(&mut cfg, &mut list);
+            }
+            let start = Instant::now();
+            while panel.load_pending() {
+                panel.poll_scene_load(&mut cfg, &mut list);
+                assert!(start.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(8))
+            }
+            assert_eq!(
+                panel.candidate.as_ref().unwrap().name,
+                pack::BUILTINS[1].name
+            );
+            assert_eq!(cfg.common.package, live);
+            panel.command(32, &mut cfg, &mut list, &mut paused).unwrap();
+            assert!(panel.candidate.is_none() && !panel.load_pending());
+            panel
+                .command(LIBRARY_BASE + 2, &mut cfg, &mut list, &mut paused)
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            panel.poll_scene_load(&mut cfg, &mut list);
+            panel.command(8, &mut cfg, &mut list, &mut paused).unwrap();
+            assert!(panel.candidate.is_none() && !panel.load_pending());
+            assert_eq!(cfg.common.package, live);
+            println!("latest request wins; cancel and close leave old settings/textures unchanged");
+            // OS-driven hide/lock cancels bounded pending work as well.
+            panel
+                .command(LIBRARY_BASE + 2, &mut cfg, &mut list, &mut paused)
+                .unwrap();
+            panel.cancel_hidden_load(&list[0]);
+            assert!(panel.candidate.is_none() && !panel.load_pending());
+            // A local newer version may have a valid CRC and manifest but invalid WebP.
+            // The original builtin must be used without committing partially decoded layers.
+            let base = pack::LIGHTHOUSE;
+            let e = base[4..].iter().position(|&x| x == 10).unwrap() + 4;
+            let mut manifest: serde_json::Value = serde_json::from_slice(&base[4..e]).unwrap();
+            manifest["version"] = 5.into();
+            let mut broken = vec![0; 4];
+            broken.extend(serde_json::to_vec(&manifest).unwrap());
+            broken.push(10);
+            let data_start = broken.len();
+            broken.extend(&base[e + 1..]);
+            broken[data_start] = b'X';
+            let crc = crc32fast::hash(&broken[4..]);
+            broken[..4].copy_from_slice(&crc.to_le_bytes());
+            assert_eq!(pack::parse(&broken).unwrap().0.version, 5);
+            save("scene-lighthouse-coast.atmos", &broken).unwrap();
+            let mut scene = cfg.common.clone();
+            scene.package = "lighthouse-coast".into();
+            panel.stage(&list[0], scene, None).unwrap();
+            let started = Instant::now();
+            while panel.load_pending() {
+                panel.poll_scene_load(&mut cfg, &mut list);
+                assert!(started.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(8))
+            }
+            assert_eq!(panel.preview.as_ref().unwrap().layers.name, "灯塔海岸");
+            assert_eq!(
+                panel.preview_source.as_ref().unwrap().bytes(),
+                pack::LIGHTHOUSE
+            );
+            panel.command(32, &mut cfg, &mut list, &mut paused).unwrap();
+            std::fs::remove_file(path("scene-lighthouse-coast.atmos")).unwrap();
+            // Same corrupt payload as explicit new import: fail closed rather than silently substituting.
+            manifest["id"] = "qa-bad-import".into();
+            manifest["name"] = "bad fixture".into();
+            let mut imported = vec![0; 4];
+            imported.extend(serde_json::to_vec(&manifest).unwrap());
+            imported.push(10);
+            imported.extend(&broken[data_start..]);
+            let crc = crc32fast::hash(&imported[4..]);
+            imported[..4].copy_from_slice(&crc.to_le_bytes());
+            assert!(validate_import(&pack::parse(&imported).unwrap().0).is_ok());
+            let mut scene = cfg.common.clone();
+            scene.package = "qa-bad-import".into();
+            panel.stage(&list[0], scene, Some(imported)).unwrap();
+            let started = Instant::now();
+            while panel.load_pending() {
+                panel.poll_scene_load(&mut cfg, &mut list);
+                assert!(started.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(8))
+            }
+            assert!(panel.candidate.is_none());
+            assert_eq!(cfg.common.package, live);
+            assert!(!path("scene-qa-bad-import.atmos").exists());
+            println!(
+                "bad local override resets staged data to builtin; explicit malformed import leaves old wallpaper intact"
+            );
+
             assert!(installed().unwrap().is_empty());
             println!(
                 "3 BUILTINS native library + preview + apply + storage + depth/legacy transitions passed"
             );
             ReleaseDC(hwnd, hdc);
+            drop(panel);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    #[ignore = "Actual hidden two-device D3D windows and isolated settings required"]
+    fn async_copy_mode_and_frozen_last_frame() {
+        let root = std::env::var_os("ATMOSPHERE_QA_BUILTINS_ROOT").unwrap();
+        assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
+        assert!(std::path::PathBuf::from(root).ends_with("switch-two-devices-sandbox"));
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let cls = w("AtmosphereLayer");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: cls.as_ptr(),
+                ..Default::default()
+            });
+            let window = |width, height| {
+                CreateWindowExW(
+                    0,
+                    w("STATIC").as_ptr(),
+                    null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    width,
+                    height,
+                    null_mut(),
+                    null_mut(),
+                    instance,
+                    null(),
+                )
+            };
+            let hwnd = window(1096, 674);
+            let mut list: Vec<Screen> = [(960, 540), (1720, 720)]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (w, h))| {
+                    let hwnd = window(w, h);
+                    assert!(!hwnd.is_null());
+                    let mut screen = Screen {
+                        h: hwnd,
+                        mon: Monitor {
+                            rect: RECT {
+                                left: 0,
+                                top: 0,
+                                right: w,
+                                bottom: h,
+                            },
+                            id: format!("qa-{i}"),
+                        },
+                        gpu: gpu::Renderer::new(hwnd, w as _, h as _).unwrap(),
+                        thumbs: Rc::default(),
+                        layers_changed: false,
+                        frames: 0,
+                        t: 0.,
+                        last: None,
+                        reason: "QA frozen".into(),
+                        sim: Simulation::default(),
+                    };
+                    let s = screen.prepare("").unwrap();
+                    screen.apply(s);
+                    screen
+                })
+                .collect();
+            let mut cfg = Config {
+                fps: 60,
+                scale: 100,
+                disable_accent_sync: true,
+                disable_update_check: true,
+                ..Default::default()
+            };
+            cfg.common = Scene::preset(1);
+            let mut sim = Simulation::default();
+            sim.tick(&cfg.common, &cfg, 0.);
+            let mut params = sim.params;
+            params[22] = -1.;
+            list[1].gpu.draw(params, false).unwrap();
+            let old_frame = list[1].gpu.capture_rgba8().unwrap();
+            assert_ne!(list[0].gpu.device_key(), list[1].gpu.device_key());
+            let mut panel = Panel::new(hwnd);
+            panel.refresh(&list[0]);
+            panel.reload_library().unwrap();
+            let mut paused = true;
+            panel
+                .command(LIBRARY_BASE + 2, &mut cfg, &mut list, &mut paused)
+                .unwrap();
+            let timer = Instant::now();
+            while panel.load_pending() {
+                panel.poll_scene_load(&mut cfg, &mut list);
+                assert!(timer.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(8))
+            }
+            let key = panel.preview.as_ref().unwrap().texture_key();
+            panel.command(23, &mut cfg, &mut list, &mut paused).unwrap();
+            assert!(panel.is_applying());
+            let start = Instant::now();
+            let mut max = 0.0f64;
+            while panel.load_pending() {
+                let t = Instant::now();
+                panel.poll_scene_load(&mut cfg, &mut list);
+                max = max.max(t.elapsed().as_secs_f64() * 1000.);
+                if panel.load_pending() {
+                    assert!(cfg.common.package.is_empty());
+                    assert!(
+                        list.iter()
+                            .all(|s| s.gpu.layers.name == pack::BUILTINS[0].name)
+                    )
+                }
+                assert!(start.elapsed() < Duration::from_secs(30));
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            assert_eq!(cfg.common.package, "alpine-meadow");
+            assert!(
+                list.iter()
+                    .all(|s| s.gpu.layers.name == "雪山草甸" && s.gpu.layers.depth.is_some())
+            );
+            assert_eq!(list[0].gpu.texture_key(), key);
+            assert_ne!(list[0].gpu.texture_key(), list[1].gpu.texture_key());
+            // Applying the new scene did not draw/present on the frozen viewport.
+            assert_eq!(list[1].gpu.capture_rgba8().unwrap(), old_frame);
+            list[1].gpu.draw(params, false).unwrap();
+            assert_ne!(list[1].gpu.capture_rgba8().unwrap(), old_frame);
+            println!(
+                "two independent devices atomic apply {:.2}ms max UI poll {max:.3}ms, frozen backbuffer exactly retained",
+                start.elapsed().as_secs_f64() * 1000.
+            );
             drop(panel);
             DestroyWindow(hwnd);
         }

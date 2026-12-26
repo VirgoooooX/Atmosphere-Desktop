@@ -8,6 +8,7 @@ mod distribution_qa;
 mod model;
 mod moon;
 mod particles;
+mod scene_loader;
 mod ui;
 mod ui_draw;
 mod update;
@@ -773,15 +774,52 @@ unsafe fn run(
             playing = None;
         }
         // Process the preview only after servicing input and the settings window's first paint.
+        // Advance a single GPU upload only after input and existing desktop draw.
+        // Never wait for a decoder or submit uploads to an intentionally frozen desktop.
+        if panel.load_pending()
+            && (IsWindowVisible(h) == 0 || IsIconic(h) != 0 || FLAGS.load(Relaxed) != 0)
+        {
+            panel.cancel_hidden_load(&list[panel.index]);
+            changed = true;
+        }
+        if panel.load_pending()
+            && IsWindowVisible(h) != 0
+            && IsIconic(h) == 0
+            && FLAGS.load(Relaxed) == 0
+        {
+            let before = cfg.scene(&list[panel.index].mon.id).clone();
+            if panel.poll_scene_load(&mut cfg, &mut list) {
+                changed = true;
+                let after = cfg.scene(&list[panel.index].mon.id);
+                if before.day != after.day || before.mode != after.mode {
+                    if cfg.independent {
+                        list[panel.index].sim.elapsed = 0.;
+                    } else {
+                        shared.elapsed = 0.;
+                        for screen in &mut list {
+                            screen.sim.elapsed = 0.;
+                        }
+                    }
+                }
+            }
+            if panel.load_pending() {
+                next = next.min(Instant::now() + Duration::from_millis(8));
+            }
+        }
         let preview_active = panel.preview_active() && FLAGS.load(Relaxed) == 0;
         if preview_active && let Err(e) = panel.prepare_preview(&list[panel.index]) {
             alert(&e);
         }
+        let waiting = panel.preview_waiting();
         if preview_active && let Some(preview) = &mut panel.preview {
-            let sc = panel
-                .candidate
-                .as_ref()
-                .map_or_else(|| cfg.scene(&list[panel.index].mon.id), |d| &d.scene);
+            let sc = if waiting {
+                cfg.scene(&list[panel.index].mon.id)
+            } else {
+                panel
+                    .candidate
+                    .as_ref()
+                    .map_or_else(|| cfg.scene(&list[panel.index].mon.id), |d| &d.scene)
+            };
             weather_needed |= sc.kind == 0 && sc.mode == 0;
             if now >= panel.last + Duration::from_millis(33) || !panel.sim.initialized {
                 panel.sim.tick(sc, &cfg, frame_step(now, Some(panel.last)));
