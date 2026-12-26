@@ -1116,3 +1116,158 @@ fn rendered_real_snow_anchor_presets() {
         }
     }
 }
+
+#[test]
+#[ignore = "Actual D3D11 window required; hidden QA only, no desktop/config changes"]
+fn rendered_ambient_sky_and_ripple() {
+    use std::path::PathBuf;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    struct Window(windows_sys::Win32::Foundation::HWND);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+    unsafe {
+        let out = std::env::var_os("ATMOSPHERE_DEPTH_QA_DIR").map(PathBuf::from);
+        for (w, h) in [(960, 540), (3440, 1440)] {
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let _window = Window(hwnd);
+            let mut r = Renderer::new(hwnd, w, h).unwrap();
+            r.layers = r.prepare_layers(pack::LIGHTHOUSE, |_, _, _, _| {}).unwrap();
+            assert!(r.layers.multi_depth);
+            for mode in ["summer-night", "daylight", "rainbow", "snow-moon"] {
+                r.reset_weather_for_scene();
+                let mut p = [0.; 32];
+                p[3] = 1.;
+                p[4] = 1.;
+                p[14] = 0.25;
+                p[25] = 1.;
+                p[22] = -1.;
+                match mode {
+                    "summer-night" | "snow-moon" => {
+                        p[8] = 1.;
+                        p[18] = 0.65;
+                        p[19] = 0.20;
+                        p[20] = 0.76;
+                        if mode == "summer-night" {
+                            p[30] = 1.;
+                        } else {
+                            p[11] = 1.;
+                            p[7] = 1.;
+                        }
+                    }
+                    "rainbow" => {
+                        p[23] = 0.92;
+                        p[28] = 0.2;
+                    }
+                    _ => {
+                        p[28] = 0.18;
+                    }
+                }
+                let mut times = Vec::new();
+                let mut max_air = 0;
+                for n in 0..48 {
+                    p[2] = n as f32 / 30.;
+                    if let Some(ms) = r.draw_timed(p, false).unwrap().1 {
+                        times.push(ms);
+                    }
+                    assert_eq!(r.weather.batch.len(), r.weather.depths.len());
+                    let mut count = 0;
+                    for (s, z) in r.weather.batch.iter().zip(&r.weather.depths) {
+                        if matches!(s[5] as i32, -7 | -8) && s[6] > 0.001 {
+                            assert!(*z > 0.);
+                            count += 1;
+                        }
+                        if matches!(s[5] as i32, -6 | -11 | -12) {
+                            assert_eq!(*z, -1.);
+                        }
+                    }
+                    max_air = max_air.max(count);
+                }
+                if matches!(mode, "summer-night" | "daylight") {
+                    assert!(max_air > 0);
+                }
+                assert_eq!(r.depth_stats(), (0, 0, 0));
+                assert!(!times.is_empty());
+                times.sort_by(f64::total_cmp);
+                let data = r.capture_rgba8().unwrap();
+                assert_eq!(data.len(), w as usize * h as usize * 4);
+                if let Some(ref dir) = out {
+                    std::fs::write(dir.join(format!("{mode}-{w}x{h}.rgba")), data).unwrap();
+                }
+                println!(
+                    "AMBIENT_GPU {mode} {w}x{h} max_air={max_air} p50={:.4} p95={:.4}ms",
+                    times[times.len() / 2],
+                    times[(times.len() * 95 / 100).min(times.len() - 1)]
+                );
+            }
+            // Natural rainfall through the same format5 renderer, not target coordinates.
+            r.reset_weather_for_scene();
+            let mut ring_frames = 0;
+            for n in 0..300 {
+                let p = crate::depth_demo_params("rain", n as f32 / 30.);
+                r.draw(p, false).unwrap();
+                let rings = r
+                    .weather
+                    .batch
+                    .iter()
+                    .zip(&r.weather.depths)
+                    .filter(|(s, _)| s[5] == -5. && s[6] > 0.)
+                    .collect::<Vec<_>>();
+                assert!(rings.iter().all(|(_, z)| **z > 0.));
+                if !rings.is_empty() {
+                    ring_frames += 1;
+                    if ring_frames == 1
+                        && let Some(ref dir) = out
+                    {
+                        std::fs::write(
+                            dir.join(format!("rain-ripple-{w}x{h}.rgba")),
+                            r.capture_rgba8().unwrap(),
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+            println!(
+                "AMBIENT_GPU rain {w}x{h} true ring frames={ring_frames} contacts={:?}",
+                r.depth_stats()
+            );
+            // Old 2-D package still renders original ambient effects without fake depth.
+            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.layers = Layers::default();
+            r.reset_weather_for_scene();
+            r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
+            let mut p = [0.; 32];
+            p[8] = 1.;
+            p[30] = 1.;
+            p[22] = -1.;
+            r.draw(p, false).unwrap();
+            assert!(r.weather.depths.is_empty());
+            assert!(r.weather.batch.iter().any(|s| s[5] == -7.));
+            if let Some(ref dir) = out {
+                std::fs::write(
+                    dir.join(format!("legacy-night-{w}x{h}.rgba")),
+                    r.capture_rgba8().unwrap(),
+                )
+                .unwrap();
+            }
+        }
+    }
+}

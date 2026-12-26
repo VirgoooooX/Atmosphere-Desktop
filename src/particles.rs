@@ -404,8 +404,15 @@ struct ContactTrack {
 }
 
 #[derive(Default)]
+struct RainRipple {
+    position: [f32; 3],
+    age: f32,
+}
+
+#[derive(Default)]
 struct SurfaceParticles {
     tracks: [Vec<ContactTrack>; 3],
+    ripples: Vec<RainRipple>,
     flight_time: f32,
     hits: u64,
     #[cfg(test)]
@@ -424,6 +431,7 @@ impl SurfaceParticles {
             track.age = 0.;
             track.expired = false;
         }
+        self.ripples.clear();
         self.hits = 0;
         self.slides = 0;
         self.peak = 0;
@@ -705,6 +713,13 @@ impl SurfaceParticles {
                         self.hit_classes[group][contact.class as usize] += 1;
                     }
                     if group == 1 || (group == 0 && contact.class == 4) {
+                        // Only an actual visible water surface can receive a world ripple.
+                        if group == 0 && self.ripples.len() < 16 {
+                            self.ripples.push(RainRipple {
+                                position: contact.position,
+                                age: 0.,
+                            });
+                        }
                         #[cfg(test)]
                         {
                             self.ended[group][contact.class as usize] += 1;
@@ -737,6 +752,195 @@ impl SurfaceParticles {
             }
         }
     }
+
+    fn draw_ripples(
+        &mut self,
+        map: &crate::depth::DepthMap,
+        viewport: [f32; 2],
+        dt: f32,
+        batch: &mut Vec<Sprite>,
+        depths: &mut Vec<f32>,
+    ) {
+        self.ripples.retain_mut(|r| {
+            r.age += dt;
+            if r.age >= 0.55 {
+                return false;
+            }
+            let mut center = r.position;
+            center[2] += 0.008;
+            let Some([u, v, z]) = map.project(center) else {
+                return false;
+            };
+            let pos = crate::depth::DepthMap::uv_to_screen([u, v], viewport);
+            // A small true horizontal ring, projected rather than painted at screen bottom.
+            let radius = 0.025 + 0.19 * r.age / 0.55;
+            let offset = |axis: usize| {
+                let mut p = center;
+                p[axis] += radius;
+                let [u, v, _] = map.project(p)?;
+                let q = crate::depth::DepthMap::uv_to_screen([u, v], viewport);
+                Some([q[0] - pos[0], q[1] - pos[1]])
+            };
+            let (Some(a), Some(b)) = (offset(0), offset(1)) else {
+                return false;
+            };
+            let (xx, xy, yy) = (
+                a[0] * a[0] + b[0] * b[0],
+                a[0] * a[1] + b[0] * b[1],
+                a[1] * a[1] + b[1] * b[1],
+            );
+            let spread = ((xx - yy).powi(2) + 4. * xy * xy).sqrt();
+            let major = ((xx + yy + spread) * 0.5).max(0.).sqrt() * 2.;
+            let minor = ((xx + yy - spread) * 0.5).max(0.).sqrt() * 2.;
+            if major >= 1.
+                && minor >= 0.20
+                && pos[0] >= -major
+                && pos[0] <= viewport[0] + major
+                && pos[1] >= -major
+                && pos[1] <= viewport[1] + major
+            {
+                // Keep the original thin-ring appearance. All fragments use scene depth.
+                batch.push([
+                    pos[0],
+                    pos[1],
+                    major.min(60.),
+                    minor.clamp(0.8, 40.),
+                    0.5 * (2. * xy).atan2(xx - yy),
+                    -5.,
+                    0.22 * (1. - r.age / 0.55),
+                    0.,
+                ]);
+                depths.push(map.encode_z(z * 0.995));
+            }
+            true
+        });
+    }
+}
+
+#[derive(Default)]
+struct AmbientTrack {
+    position: Option<[f32; 3]>,
+    last_uv: Option<[f32; 2]>,
+    last_z: f32,
+    habitat: Option<[f32; 3]>,
+}
+
+#[derive(Default)]
+struct AmbientParticles {
+    tracks: Vec<AmbientTrack>,
+    habitat: Vec<[f32; 3]>,
+    identity: Option<(u32, u32)>,
+}
+
+impl AmbientParticles {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn prepare(&mut self, map: &crate::depth::DepthMap) {
+        // Keep flight state across compatible snow anchors; the fixed summer habitat
+        // is recomputed only if the actual scene changes. This is not a navigation mesh.
+        if self.identity.map(|i| i.0) == Some(map.identity().0) {
+            return;
+        }
+        self.clear();
+        self.identity = Some(map.identity());
+        self.habitat = map.ambient_habitat();
+    }
+
+    fn apply(
+        &mut self,
+        map: &crate::depth::DepthMap,
+        batch: &mut [Sprite],
+        depths: &mut [f32],
+        slots: &[(usize, usize)],
+        viewport: [f32; 2],
+        frame: (f32, f32),
+    ) {
+        use crate::depth::DepthMap;
+        let (animation_time, scene_scale) = frame;
+        self.prepare(map);
+        for &(index, id) in slots {
+            let s = &mut batch[index];
+            if self.tracks.len() <= id {
+                self.tracks.resize_with(id + 1, AmbientTrack::default);
+            }
+            let track = &mut self.tracks[id];
+            let j = depth_jitter(id, 3);
+            let phase = TAU * j;
+            let old = track.position;
+            let world = if s[5] == -7. {
+                // Low, independent 3-D flight around visible vegetation/ground.
+                // No gravity, sticking, or artificial contacts with an occluding silhouette.
+                if self.habitat.is_empty() {
+                    s[6] = 0.;
+                    continue;
+                }
+                let origin = *track.habitat.get_or_insert_with(|| {
+                    self.habitat
+                        [(j * self.habitat.len() as f32).floor() as usize % self.habitat.len()]
+                });
+                let a = animation_time * (0.33 + 0.17 * j) + phase;
+                let radius = 0.22 + 0.58 * j;
+                let candidate = [
+                    origin[0] + radius * a.sin(),
+                    origin[1] + radius * 0.7 * (a * 0.87 + phase).cos(),
+                    origin[2] + 0.28 + 0.62 * j + 0.18 * (a * 0.72 + phase).sin(),
+                ];
+                // Conservative avoidance of actual visible upward-facing surfaces only.
+                // Unknown/hidden obstacles are not inferred from screen-depth crossing.
+                if let Some(prev) = old
+                    && let Some(c) = map.swept(prev, candidate)
+                {
+                    [
+                        c.position[0] + c.normal[0] * 0.14,
+                        c.position[1] + c.normal[1] * 0.14,
+                        c.position[2] + c.normal[2] * 0.14 + 0.12,
+                    ]
+                } else {
+                    candidate
+                }
+            } else {
+                // Airborne pollen/motes: maintain a free world trajectory from the legacy
+                // gentle wind, including a slowly changing optical-axis component.
+                let uv = DepthMap::screen_to_uv([s[0], s[1]], viewport);
+                let nominal = ((2.8 + 17. * j) * scene_scale).clamp(map.near, map.far);
+                let z = (nominal * (1. + 0.12 * (animation_time * 0.31 + phase).sin()))
+                    .clamp(map.near, map.far);
+                let next = if let (Some(prev), Some(last)) = (old, track.last_uv)
+                    && (last[0] - uv[0]).abs() < 0.16
+                    && (last[1] - uv[1]).abs() < 0.16
+                {
+                    let a = map.unproject(last, nominal);
+                    let b = map.unproject(uv, nominal);
+                    let c = map.unproject([0.5, 0.5], track.last_z);
+                    let d = map.unproject([0.5, 0.5], z);
+                    std::array::from_fn(|i| prev[i] + b[i] - a[i] + d[i] - c[i])
+                } else {
+                    map.unproject(uv, z)
+                };
+                track.last_uv = Some(uv);
+                track.last_z = z;
+                next
+            };
+            track.position = Some(world);
+            if let Some([u, v, z]) = map.project(world) {
+                let pos = DepthMap::uv_to_screen([u, v], viewport);
+                s[0] = pos[0];
+                s[1] = pos[1];
+                // Small freely floating highlights soften with distance; keep the
+                // existing authored blinking and optical glow rather than increasing alpha.
+                if s[5] == -7. {
+                    let factor = (6. * scene_scale / z).sqrt().clamp(0.35, 1.15);
+                    s[2] *= factor;
+                    s[3] *= factor;
+                }
+                depths[index] = map.encode_z(z);
+            } else {
+                s[6] = 0.;
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -765,6 +969,8 @@ pub struct Weather {
     previous_depths: Vec<f32>,
     pub depths: Vec<f32>,
     surface: SurfaceParticles,
+    ambient: AmbientParticles,
+    ambient_slots: Vec<(usize, usize)>,
     depth_enabled: bool,
     contact_anchor: Option<u8>,
     depth_identity: Option<(u32, u32)>,
@@ -825,6 +1031,7 @@ impl Weather {
             let scene_changed = self.depth_identity.map(|id| id.0) != depth_identity.map(|id| id.0);
             if scene_changed {
                 self.surface = Default::default();
+                self.ambient.clear();
             } else {
                 self.surface.clear_contact_state();
             }
@@ -841,6 +1048,7 @@ impl Weather {
         }
         if self.depth_enabled != mode {
             self.surface = Default::default();
+            self.ambient.clear();
             self.depth_enabled = mode;
             self.depths.clear();
             self.previous_depths.clear();
@@ -881,6 +1089,23 @@ impl Weather {
             {
                 *d = *old;
             }
+            self.ambient.apply(
+                map,
+                &mut self.batch[..self.active_count],
+                &mut self.depths[..self.active_count],
+                &self.ambient_slots,
+                viewport,
+                (
+                    p[2],
+                    if self.scene_scale.is_finite() && self.scene_scale > 0. {
+                        self.scene_scale
+                    } else {
+                        map.particle_scale()
+                    },
+                ),
+            );
+            self.surface
+                .draw_ripples(map, viewport, dt, &mut self.batch, &mut self.depths);
             self.depth_enabled = true;
         } else if let (Some(mix), Some(d)) = (optical_snow, distribution.as_ref()) {
             for (i, s) in self
@@ -1006,6 +1231,7 @@ impl Weather {
         let rng = &mut self.rng;
         let out = &mut self.batch;
         out.clear();
+        self.ambient_slots.clear();
         if init && self.drops.is_empty() && (rain || residue > 0.06) {
             for (g, count) in [
                 [
@@ -1424,7 +1650,7 @@ impl Weather {
                 ])
             }
         }
-        for m in &mut self.lights {
+        for (id, m) in self.lights.iter_mut().enumerate() {
             let alpha = match m[5] as i32 {
                 -6 => m[6] * (0.45 + 0.55 * (t * m[3] + m[4]).sin()) * stars,
                 -7 => {
@@ -1459,7 +1685,11 @@ impl Weather {
                     m[6] * (0.5 + 0.5 * (t * 1.1 + m[4]).sin()) * sun
                 }
             };
-            if alpha > 0.001 {
+            let airborne = self.depth_enabled && matches!(m[5] as i32, -7 | -8);
+            if alpha > 0.001 || airborne {
+                if airborne {
+                    self.ambient_slots.push((out.len(), id));
+                }
                 out.push([m[0], m[1], m[2] * 2., m[2] * 2., 0., m[5], alpha, 0.])
             }
         }
@@ -1550,7 +1780,9 @@ impl Weather {
             if d[2] >= d[7] || d[6] < 0.015 {
                 return false;
             }
-            out.push([d[0], d[1], 2. * d[2], 0.64 * d[2], 0., -5., d[6], 0.]);
+            if !self.depth_enabled {
+                out.push([d[0], d[1], 2. * d[2], 0.64 * d[2], 0., -5., d[6], 0.]);
+            }
             true
         });
         let gust = ((t * 0.32).sin() * 0.7 + (t * 0.83).sin() * 0.3) * [0., 0.32, 0.62, 1.35][l];
@@ -1796,7 +2028,14 @@ fn depth_candidate_natural_batch_and_legacy_regression() {
             depth.update_with_depth(&p, [960., 540.], Some(&map));
             timings[1].push(start.elapsed().as_secs_f64() * 1000.);
             assert_eq!(depth.depths.len(), depth.batch.len());
-            assert_eq!(depth.batch.len(), legacy.batch.len());
+            // Ambient lights now keep stable slots even between blinks; water
+            // rings are generated only by real contacts, not by screen wrap.
+            let primary = |b: &[Sprite]| {
+                b.iter()
+                    .filter(|v| matches!(v[5] as i32, -1 | -2 | -3 | -9 | -10))
+                    .count()
+            };
+            assert_eq!(primary(&depth.batch), primary(&legacy.batch));
             assert!(depth.batch.iter().flatten().all(|v| v.is_finite()));
             assert!(depth.depth_stats().2 <= 32);
         }
@@ -2448,4 +2687,125 @@ fn actual_spring_petals_three_seeds() {
             );
         }
     }
+}
+
+#[test]
+fn ambient_lights_use_world_depth_and_legacy_fallback() {
+    let map = crate::real_lighthouse_depth();
+    let habitats = map.ambient_habitat();
+    assert!(!habitats.is_empty());
+    for viewport in [[1920., 1080.], [3440., 1440.]] {
+        let mut w = Weather {
+            distribution_v2: true,
+            scene_scale: map.particle_scale(),
+            ..Default::default()
+        };
+        let mut timings = Vec::new();
+        let mut maximum = 0;
+        let mut flying = 0;
+        let mut motion = 0f32;
+        let mut initial = None;
+        for n in 0..900 {
+            let mut p = [0.; 32];
+            p[2] = n as f32 / 30.;
+            p[8] = 1.;
+            p[30] = 1.;
+            p[14] = 0.15;
+            let start = std::time::Instant::now();
+            w.update_with_depth(&p, viewport, Some(&map));
+            timings.push(start.elapsed().as_secs_f64() * 1000.);
+            assert_eq!(w.batch.len(), w.depths.len());
+            let mut count = 0;
+            for (s, z) in w.batch.iter().zip(&w.depths) {
+                if s[5] == -7. && s[6] > 0.001 {
+                    assert!(*z > 0.);
+                    count += 1;
+                    if s[0] >= 0. && s[0] < viewport[0] && s[1] >= 0. && s[1] < viewport[1] {
+                        flying += 1;
+                    }
+                } else if matches!(s[5] as i32, -6 | -11) {
+                    assert_eq!(*z, -1., "sky is not terrestrial geometry");
+                }
+                assert!(s.iter().all(|v| v.is_finite()));
+            }
+            maximum = maximum.max(count);
+            let flight = w
+                .ambient
+                .tracks
+                .iter()
+                .find_map(|t| t.habitat.zip(t.position));
+            if let Some((h, x)) = flight {
+                assert!(x[2] > h[2] - 0.1 && x[2] < h[2] + 2., "bounded low flight");
+                if let Some(old) = initial {
+                    let old: [f32; 3] = old;
+                    motion = motion.max((x[0] - old[0]).abs() + (x[1] - old[1]).abs());
+                } else {
+                    initial = Some(x);
+                }
+            }
+            assert_eq!(
+                w.depth_stats(),
+                (0, 0, 0),
+                "insects are not gravity/contact particles"
+            );
+        }
+        timings.sort_by(f64::total_cmp);
+        assert!(maximum >= 8 && flying > 100 && motion > 0.1);
+        println!(
+            "AMBIENT {:?} habitat={} max={} flying={} motion={:.3} CPU p95={:.4} ms",
+            viewport,
+            habitats.len(),
+            maximum,
+            flying,
+            motion,
+            timings[855]
+        );
+        // Daylight motes also share real depth and remain independent of glass/sun.
+        let mut p = [0.; 32];
+        p[2] = 31.;
+        p[25] = 1.;
+        p[14] = 0.4;
+        w.update_with_depth(&p, viewport, Some(&map));
+        assert!(
+            w.batch
+                .iter()
+                .zip(&w.depths)
+                .any(|(s, z)| s[5] == -8. && s[6] > 0.001 && *z > 0.)
+        );
+        w.update_with_depth(&p, viewport, None);
+        assert!(w.depths.is_empty() && w.ambient.tracks.is_empty());
+        let mut legacy = Weather::default();
+        legacy.update(&p, viewport);
+        assert!(legacy.batch.iter().any(|s| s[5] == -8.));
+    }
+}
+
+#[test]
+fn true_water_ripples_only_on_real_contacts() {
+    let map = crate::real_lighthouse_depth();
+    let viewport = [1920., 1080.];
+    let mut w = Weather {
+        distribution_v2: true,
+        scene_scale: map.particle_scale(),
+        ..Default::default()
+    };
+    let mut count = 0;
+    let mut frames = 0;
+    for n in 0..900 {
+        let p = crate::depth_demo_params("rain", n as f32 / 30.);
+        w.update_with_depth(&p, viewport, Some(&map));
+        for (s, z) in w.batch.iter().zip(&w.depths) {
+            if s[5] == -5. && s[6] > 0. {
+                assert!(*z > 0., "no old screen-bottom rings in a depth scene");
+                count += 1;
+            }
+        }
+        assert!(w.surface.ripples.len() <= 16);
+        if !w.surface.ripples.is_empty() {
+            frames += 1;
+        }
+    }
+    println!("RIPPLE natural water hit frames={frames}, visible-size ring sprites={count}");
+    // Far open water may legitimately be too remote for a resolvable ring.
+    assert!(frames > 0);
 }

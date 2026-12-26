@@ -240,6 +240,49 @@ impl DepthMap {
         self.particle_scale
     }
 
+    /// A bounded, deterministic set of visible ground/vegetation anchors for
+    /// ambient insects. Prefer low vegetation near land, never sky/water/building.
+    /// This is strictly sample-based, not a claim of full hidden geometry.
+    pub fn ambient_habitat(&self) -> Vec<Vec3> {
+        let step_x = (self.width as usize / 40).max(1);
+        let step_y = (self.height as usize / 24).max(1);
+        let max_z = (24. * self.particle_scale).clamp(12., 80.).min(self.far);
+        let mut ground = Vec::new();
+        let mut green = Vec::new();
+        for y in (step_y / 2..self.height as usize).step_by(step_y) {
+            for x in (step_x / 2..self.width as usize).step_by(step_x) {
+                let Some((p, z, class)) = self.sample(x, y) else {
+                    continue;
+                };
+                if z > max_z || z < self.near * 2. {
+                    continue;
+                }
+                if class == GROUND {
+                    ground.push(p);
+                } else if class == 1 {
+                    green.push(p);
+                }
+            }
+        }
+        // Trees alone do not imply a grass surface. Restrict vegetation
+        // anchors to genuine nearby land at a similar physical elevation.
+        let mut near_green = Vec::new();
+        for p in green {
+            if ground
+                .iter()
+                .any(|g| (g[2] - p[2]).abs() < 0.7 && (g[0] - p[0]).hypot(g[1] - p[1]) < 1.6)
+            {
+                near_green.push(p);
+            }
+        }
+        if near_green.len() >= 8 {
+            near_green
+        } else {
+            near_green.extend(ground);
+            near_green
+        }
+    }
+
     pub fn same_calibration(&self, other: &Self) -> bool {
         self.width == other.width
             && self.height == other.height
