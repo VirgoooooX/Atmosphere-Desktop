@@ -2,13 +2,13 @@
 
 Windows x64 动态桌面壁纸。一个 EXE 内置山谷林海、灯塔海岸和雪山草甸。固定机位的 4K 场景随季节、昼夜和天气变化。默认按显示器暂停，窗口挡住桌面时保留最后一帧。
 
-**[下载 v0.5.2](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/v0.5.2)**（私有仓库，需要读取权限） · [版本变化](CHANGELOG.md) · [验收与限制](docs/validation.md) · [内部开发指南](docs/development.md)
+**[下载 v0.5.3](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/v0.5.3)**（私有仓库，需要读取权限） · [版本变化](CHANGELOG.md) · [验收与限制](docs/validation.md) · [内部开发指南](docs/development.md)
 
 目标平台为 Windows 10 / 11 x64，使用 Direct3D 11。主要实测环境为 Windows 11 单屏。Windows 10、物理多屏、混合 DPI 和系统休眠恢复仍待实机验收。
 
 ## 第一次使用
 
-1. 从同一发布页下载 `Atmosphere-v0.5.2-windows-x64.exe` 和 `.exe.sha256`。用 PowerShell 执行 `Get-FileHash .\Atmosphere-v0.5.2-windows-x64.exe -Algorithm SHA256`，与校验文件及[发布记录](docs/validation.md#正式发布核对)比对。程序尚未做 Authenticode 签名。
+1. 从同一发布页下载 `Atmosphere-v0.5.3-windows-x64.exe` 和 `.exe.sha256`。用 PowerShell 执行 `Get-FileHash .\Atmosphere-v0.5.3-windows-x64.exe -Algorithm SHA256`，与校验文件及[发布记录](docs/validation.md#正式发布核对)比对。程序尚未做 Authenticode 签名。
 2. 将 EXE 放在当前用户可写的固定目录，双击启动。默认显示山谷林海，使用本地时间和离线模拟天气。无需安装 Blender 或下载场景。
 3. 左键单击托盘图标或再次运行程序打开设置。关闭窗口会停止预览，壁纸继续运行。右键托盘可暂停、继续、切换播放策略或退出。
 
