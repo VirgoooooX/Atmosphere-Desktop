@@ -433,8 +433,9 @@ impl WakeLoad {
             && self.id == id
             && !screen.gpu.scene_resident()
     }
-    unsafe fn poll(&mut self, screen: &Screen) -> Result<Option<ui::PreparedScene>, String> {
+    unsafe fn poll(&mut self, list: &[Screen]) -> Result<Option<ui::PreparedScene>, String> {
         use scene_loader::Event;
+        let screen = &list[self.index];
         match self.session.poll() {
             Ok(Event::Begin {
                 format,
@@ -444,6 +445,16 @@ impl WakeLoad {
             }) => {
                 let mut b = gpu::SceneUpload::new(format, exposure, name);
                 b.bind_source(source.bytes());
+                // A peer may still be playing this exact revision. Dropping the
+                // session cancels further decoding and leaves its clock untouched.
+                if let Some(peer) = list.iter().find(|other| {
+                    other.gpu.device_key() == self.device
+                        && other.gpu.scene_resident()
+                        && other.gpu.layers.source_key == b.source_key
+                }) && source.current()
+                {
+                    return Ok(Some((peer.gpu.layers.clone(), peer.thumbs.clone())));
+                }
                 self.builder = Some(b);
                 self.source = Some(source);
             }
@@ -489,19 +500,35 @@ impl Drop for Screen {
         }
     }
 }
-unsafe fn screens(cfg: &mut Config) -> Result<Vec<Screen>, String> {
+unsafe fn wake_device(list: &mut [Screen], i: usize) -> Result<(), String> {
+    let (before, rest) = list.split_at_mut(i);
+    let (s, after) = rest.split_first_mut().unwrap();
+    let peer = before
+        .iter()
+        .chain(after.iter())
+        .find(|s| s.gpu.device_key() != 0);
+    s.gpu
+        .wake(s.h, peer.map(|s| &s.gpu))
+        .map_err(|e| e.to_string())
+}
+
+unsafe fn screens(cfg: &mut Config, rebuilding: bool) -> Result<Vec<Screen>, String> {
     let (parent, def) = host()?;
-    let mut out = Vec::new();
+    let mut out: Vec<Screen> = Vec::new();
     let mut fallback = Vec::new();
     for mon in monitors() {
         let r = mon.rect;
         let h = mount(parent, def, r)?;
-        let mut gpu = gpu::Renderer::new(
+        let mut gpu = gpu::Renderer::for_screen(
             h,
             (r.right - r.left) as u32 * cfg.scale / 100,
             (r.bottom - r.top) as u32 * cfg.scale / 100,
+            out.first().map(|s| &s.gpu),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            DestroyWindow(h);
+            e.to_string()
+        })?;
         // Web particle sizes and velocities are in CSS pixels, independent of render scale.
         let scale = 96. / GetDpiForWindow(h).max(96) as f32;
         gpu.viewport = [
@@ -523,6 +550,21 @@ unsafe fn screens(cfg: &mut Config) -> Result<Vec<Screen>, String> {
             sim: Simulation::default(),
         };
         let id = &cfg.scene(&s.mon.id).package;
+        if rebuilding {
+            // The ordinary wake worker will upload the first frame without blocking input.
+            s.gpu.layers.name = pack::builtin(id).map_or(id.as_str(), |b| b.name).to_owned();
+            out.push(s);
+            continue;
+        }
+        if let Some(other) = out.iter().find(|other| {
+            other.gpu.device_key() == s.gpu.device_key()
+                && pack::same_scene(&cfg.scene(&other.mon.id).package, id)
+                && !fallback.contains(&other.mon.id)
+        }) {
+            s.apply((other.gpu.layers.clone(), other.thumbs.clone()));
+            out.push(s);
+            continue;
+        }
         let scene = match s.prepare(id) {
             Ok(scene) => scene,
             Err(e) if !id.is_empty() => {
@@ -633,7 +675,8 @@ unsafe fn run(
     let mut panel = Box::new(ui::Panel::new(h));
     SetWindowLongPtrW(h, GWLP_USERDATA, (&mut *panel as *mut ui::Panel) as isize);
     let _guard = UserDataGuard(h);
-    let mut list = screens(&mut cfg)?;
+    let mut list = screens(&mut cfg, false)?;
+    let mut rebuild_retry: Option<(Instant, u8)> = None;
     let mut icons = None;
     let mut accent = if diagnostic || cfg.disable_accent_sync {
         None
@@ -730,36 +773,51 @@ unsafe fn run(
             }
         }
         if rebuild
+            || rebuild_retry.is_some()
             || list
                 .iter()
                 .any(|s| IsWindow(s.h) == 0 || GetParent(s.h).is_null())
         {
-            let selected = list[panel.index].mon.id.clone();
-            panel.index = 0;
-            playing = None;
-            let previous = list
-                .iter()
-                .map(|s| (s.mon.id.clone(), s.sim.clone()))
-                .collect::<std::collections::BTreeMap<_, _>>();
+            let (due, attempts) = rebuild_retry.unwrap_or((Instant::now(), 0));
+            if attempts > 0
+                && let Some(wait) = due.checked_duration_since(Instant::now())
+            {
+                MsgWaitForMultipleObjectsEx(
+                    0,
+                    null(),
+                    wait.as_millis() as u32 + 1,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+                continue;
+            }
             wake_load = None;
+            let mut replacement = match screens(&mut cfg, true) {
+                Ok(v) => v,
+                Err(e) if attempts < 9 => {
+                    eprintln!("桌面重建延后：{e}");
+                    rebuild_retry =
+                        Some((Instant::now() + Duration::from_millis(500), attempts + 1));
+                    continue;
+                }
+                Err(e) => return Err(format!("桌面重建失败：{e}")),
+            };
+            rebuild_retry = None;
+            let selected = &list[panel.index].mon.id;
+            for screen in &mut replacement {
+                if let Some(old) = list.iter().find(|old| old.mon.id == screen.mon.id) {
+                    screen.sim = old.sim.clone();
+                    screen.thumbs = old.thumbs.clone();
+                    screen.gpu.keep_frame(screen.h, &old.gpu);
+                }
+            }
+            panel.index = replacement
+                .iter()
+                .position(|v| &v.mon.id == selected)
+                .unwrap_or(0);
+            playing = None;
             icons = None;
-            list.clear();
-            for _ in 0..10 {
-                if let Ok(v) = screens(&mut cfg) {
-                    list = v;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(500));
-            }
-            if list.is_empty() {
-                return Err("桌面重建失败".into());
-            }
-            for screen in &mut list {
-                if let Some(sim) = previous.get(&screen.mon.id) {
-                    screen.sim = sim.clone()
-                }
-            }
-            panel.index = list.iter().position(|v| v.mon.id == selected).unwrap_or(0);
+            list = replacement;
             panel.refresh(&list[panel.index]);
         }
         let now = Instant::now();
@@ -800,7 +858,14 @@ unsafe fn run(
                     *screen.gpu.icons() = Default::default();
                 }
             }
-        } else if !diagnostic {
+        } else if !diagnostic
+            && list.iter().any(|s| {
+                s.frames == 0
+                    || playback_reason(s.mon.rect, blocker, cfg.always, paused, FLAGS.load(Relaxed))
+                        == "播放中"
+                    || !s.gpu.icons_idle()
+            })
+        {
             if icons.is_none() && scan_desktop {
                 icons = icon_snow::Tracker::new();
             }
@@ -843,6 +908,7 @@ unsafe fn run(
             let can_park = !panel.load_pending()
                 && (panel.index != i
                     || (panel_hidden && panel.preview.is_none() && panel.candidate.is_none()));
+            let was_resident = s.gpu.scene_resident();
             if let Some(deadline) =
                 s.update_residency(now, frozen, paused, FLAGS.load(Relaxed) != 0, can_park)
             {
@@ -850,6 +916,14 @@ unsafe fn run(
             }
             let resident = s.gpu.scene_resident();
             wake_needed[i] = !resident && (!frozen || preview_wants_scene);
+            if !resident
+                && !wake_needed[i]
+                && can_park
+                && (was_resident || s.gpu.has_still())
+                && s.gpu.device_key() != 0
+            {
+                s.gpu.sleep(s.h);
+            }
             let reason = if !resident && !frozen {
                 if s.restore_retry.is_some_and(|t| t > now) {
                     "恢复失败 · 等待重试"
@@ -875,8 +949,12 @@ unsafe fn run(
                 continue;
             }
             if scan_desktop || s.last.is_none() || s.layers_changed {
-                s.gpu
-                    .set_taskbar_top(taskbar_top(s.mon.rect, s.gpu.viewport[1]));
+                let edge = if cfg.disable_taskbar_weather {
+                    None
+                } else {
+                    taskbar_top(s.mon.rect, s.gpu.viewport[1])
+                };
+                s.gpu.set_taskbar_top(edge);
             }
             let scene = cfg.scene(&s.mon.id);
             active = true;
@@ -998,8 +1076,32 @@ unsafe fn run(
                 .is_some_and(|s| load.valid(s, &cfg.scene(&s.mon.id).package))
         {
             let i = load.index;
-            match load.poll(&list[i]) {
+            match load.poll(&list) {
                 Ok(Some(scene)) => {
+                    // Copy only immutable views, never framebuffers or particle state.
+                    let device = list[i].gpu.device_key();
+                    for (j, &needed) in wake_needed.iter().enumerate() {
+                        if needed
+                            && list[j].gpu.device_key() == 0
+                            && pack::same_scene(&cfg.scene(&list[j].mon.id).package, &load.id)
+                            && let Err(e) = wake_device(&mut list, j)
+                        {
+                            eprintln!("显示器设备恢复失败：{e}");
+                            list[j].restore_retry = Some(Instant::now() + Duration::from_secs(15));
+                        }
+                    }
+                    for (j, screen) in list.iter_mut().enumerate() {
+                        if j != i
+                            && wake_needed[j]
+                            && screen.gpu.device_key() == device
+                            && pack::same_scene(&cfg.scene(&screen.mon.id).package, &load.id)
+                        {
+                            screen.restore(scene.clone());
+                            if panel.index == j && panel.candidate.is_none() {
+                                panel.refresh(screen);
+                            }
+                        }
+                    }
                     list[i].restore(scene);
                     if panel.index == i && panel.candidate.is_none() {
                         panel.refresh(&list[i]);
@@ -1018,7 +1120,8 @@ unsafe fn run(
             }
         }
         if wake_load.is_none() && !panel.load_pending() {
-            for (i, s) in list.iter().enumerate() {
+            for i in 0..list.len() {
+                let s = &list[i];
                 if wake_needed[i] && !s.gpu.scene_resident() {
                     if let Some(retry) = s.restore_retry
                         && retry > now
@@ -1026,6 +1129,14 @@ unsafe fn run(
                         next = next.min(retry);
                         continue;
                     }
+                    if let Err(e) = wake_device(&mut list, i) {
+                        eprintln!("图形设备恢复失败：{e}");
+                        let retry = Instant::now() + Duration::from_secs(15);
+                        list[i].restore_retry = Some(retry);
+                        next = next.min(retry);
+                        continue;
+                    }
+                    let s = &list[i];
                     wake_load = Some(WakeLoad::new(
                         i,
                         s,
@@ -1128,7 +1239,7 @@ unsafe fn run(
             panel.net.request(cfg.city.clone(), String::new());
             panel.net.next = stamp + 1800;
         }
-        if IsWindowVisible(h) != 0 && (changed || now >= update) {
+        if !panel_hidden && (changed || now >= update) {
             panel.status(&cfg, &list, paused);
             update = now + Duration::from_secs(1);
         }

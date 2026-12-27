@@ -92,10 +92,168 @@ pub unsafe fn mount(parent: HWND, def: HWND, r: RECT) -> Result<HWND, String> {
         || GetParent(h) != parent
     {
         DestroyWindow(h);
+        DestroyWindow(h);
         return Err("无法在图标下方显示".into());
     }
     Ok(h)
 }
+// A child above the swap chain keeps the last frame visible during device
+// teardown, repaint and asynchronous reload. Never cover desktop icons.
+pub struct Still {
+    h: HWND,
+    image: Box<StillImage>,
+}
+
+struct StillImage {
+    info: BITMAPINFO,
+    bgra: Vec<u8>,
+}
+
+impl StillImage {
+    unsafe fn draw(&self, h: HWND, dc: HDC) -> bool {
+        let mut rect = RECT::default();
+        if dc.is_null() || GetClientRect(h, &mut rect) == 0 {
+            return false;
+        }
+        StretchDIBits(
+            dc,
+            0,
+            0,
+            rect.right,
+            rect.bottom,
+            0,
+            0,
+            self.info.bmiHeader.biWidth,
+            -self.info.bmiHeader.biHeight,
+            self.bgra.as_ptr().cast(),
+            &self.info,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        ) > 0
+    }
+}
+
+unsafe extern "system" fn still_proc(h: HWND, msg: u32, a: usize, b: isize) -> isize {
+    if msg == WM_PAINT {
+        let image = GetWindowLongPtrW(h, GWLP_USERDATA) as *const StillImage;
+        if !image.is_null() {
+            let mut ps = PAINTSTRUCT::default();
+            let dc = BeginPaint(h, &mut ps);
+            (*image).draw(h, dc);
+            EndPaint(h, &ps);
+            return 0;
+        }
+    }
+    if msg == WM_NCHITTEST {
+        return HTTRANSPARENT as isize;
+    }
+    DefWindowProcW(h, msg, a, b)
+}
+
+impl Still {
+    pub unsafe fn show(parent: HWND, [w0, h0]: [i32; 2], mut rgba: Vec<u8>) -> Option<Self> {
+        let mut rect = RECT::default();
+        if GetClientRect(parent, &mut rect) == 0
+            || rect.right <= 0
+            || rect.bottom <= 0
+            || w0 <= 0
+            || h0 <= 0
+            || rgba.len() != w0 as usize * h0 as usize * 4
+        {
+            return None;
+        }
+        let name = w("AtmosphereStill");
+        let instance = GetModuleHandleW(null());
+        if RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(still_proc),
+            hInstance: instance,
+            lpszClassName: name.as_ptr(),
+            ..Default::default()
+        }) == 0
+            && GetLastError() != ERROR_CLASS_ALREADY_EXISTS
+        {
+            return None;
+        }
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        let image = Box::new(StillImage {
+            info: BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w0,
+                    biHeight: -h0,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            bgra: rgba,
+        });
+        let h = CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            name.as_ptr(),
+            null(),
+            WS_CHILD | WS_DISABLED,
+            0,
+            0,
+            rect.right,
+            rect.bottom,
+            parent,
+            null_mut(),
+            instance,
+            null(),
+        );
+        if h.is_null() {
+            return None;
+        }
+        let still = Self { h, image };
+        let ptr = &*still.image as *const StillImage as isize;
+        SetWindowLongPtrW(h, GWLP_USERDATA, ptr);
+        if GetWindowLongPtrW(h, GWLP_USERDATA) != ptr {
+            DestroyWindow(h);
+            return None;
+        }
+        ShowWindow(h, SW_SHOWNA);
+        let dc = GetDC(h);
+        let ok = still.image.draw(h, dc);
+        ReleaseDC(h, dc);
+        if !ok || GdiFlush() == 0 {
+            return None;
+        }
+        Some(still)
+    }
+
+    pub fn size(&self) -> [i32; 2] {
+        [
+            self.image.info.bmiHeader.biWidth,
+            -self.image.info.bmiHeader.biHeight,
+        ]
+    }
+    pub fn rgba(&self) -> Vec<u8> {
+        let mut pixels = self.image.bgra.clone();
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+        }
+        pixels
+    }
+}
+
+impl Drop for Still {
+    fn drop(&mut self) {
+        unsafe {
+            if GetWindowLongPtrW(self.h, GWLP_USERDATA)
+                == &*self.image as *const StillImage as isize
+            {
+                SetWindowLongPtrW(self.h, GWLP_USERDATA, 0);
+                DestroyWindow(self.h);
+            }
+        }
+    }
+}
+
 pub fn intersects(a: RECT, b: RECT) -> bool {
     a.left < b.right
         && a.right > b.left

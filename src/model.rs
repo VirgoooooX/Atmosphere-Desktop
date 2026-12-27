@@ -132,6 +132,7 @@ pub struct Config {
     pub battery_full: bool,
     pub disable_accent_sync: bool,
     pub disable_icon_weather: bool,
+    pub disable_taskbar_weather: bool,
     pub disable_update_check: bool,
 }
 pub fn path(file: &str) -> PathBuf {
@@ -169,8 +170,8 @@ pub fn package(id: &str) -> Result<std::borrow::Cow<'static, [u8]>, String> {
     if let Some(b) = crate::pack::builtin(id) {
         // A local copy of equal or older version is preserved but never shadows the built-in.
         // An absent or corrupt local upgrade likewise falls back to the built-in.
-        return Ok(match package_entry(b.id) {
-            Ok((m, data)) if m.version > b.version => Cow::Owned(data),
+        return Ok(match upgrade(b.id, b.version) {
+            Some((_, data)) => Cow::Owned(data),
             _ => Cow::Borrowed(b.bytes),
         });
     }
@@ -179,9 +180,8 @@ pub fn package(id: &str) -> Result<std::borrow::Cow<'static, [u8]>, String> {
 
 pub fn validate_import(m: &crate::pack::Manifest) -> Result<(), String> {
     if let Some(b) = crate::pack::builtin(&m.id) {
-        let active = package_entry(b.id)
-            .ok()
-            .map_or(b.version, |(old, _)| b.version.max(old.version));
+        let active =
+            upgrade(b.id, b.version).map_or(b.version, |(old, _)| b.version.max(old.version));
         if m.version <= active {
             return Err(format!(
                 "「{}」已有内置或本地较新版（v{}），无需重复导入。请从「切换场景包」选择；如需独立版本，请使用不同场景 ID。",
@@ -192,49 +192,25 @@ pub fn validate_import(m: &crate::pack::Manifest) -> Result<(), String> {
     Ok(())
 }
 
-// A catalog always includes all built-ins, even when LOCALAPPDATA has no scenes.
-pub fn available() -> Result<Vec<(String, String)>, String> {
-    let mut entries = Vec::new();
-    for b in &crate::pack::BUILTINS {
-        let update = package_entry(b.id)
-            .ok()
-            .filter(|(m, _)| m.version > b.version);
-        let label = match update {
-            Some((m, _)) => format!("{} · 内置 / 本地更新 v{}", b.name, m.version),
-            None => format!("{} · 内置 v{}", b.name, b.version),
-        };
-        entries.push((crate::pack::selection_id(b.id).to_owned(), label));
+// Only an upgrade can shadow a built-in. A cheap header check may reject
+// obsolete files, but never authorizes loading one without full validation.
+fn upgrade(id: &str, version: u32) -> Option<(crate::pack::Manifest, Vec<u8>)> {
+    use std::io::Read;
+    let mut file = fs::File::open(path(&format!("scene-{id}.atmos"))).ok()?;
+    let mut header = [0; 4096];
+    let n = (file.metadata().ok()?.len().min(4096)) as usize;
+    file.read_exact(&mut header[..n]).ok()?;
+    let line = header.get(4..n)?.split(|&b| b == 10).next()?;
+    let manifest: crate::pack::Manifest = serde_json::from_slice(line).ok()?;
+    if manifest.version <= version {
+        return None;
     }
-    entries.extend(
-        installed()?
-            .into_iter()
-            .filter(|(id, _)| crate::pack::builtin(id).is_none()),
-    );
-    Ok(entries)
+    package_entry(id).ok().filter(|(m, _)| m.version > version)
 }
 
-// The removal menu only includes real removable external files, never built-in resources.
-// A newer override can explicitly be removed to return to its same built-in.
-pub fn removable() -> Result<Vec<(String, String)>, String> {
-    Ok(installed()?
-        .into_iter()
-        .filter_map(|(id, label)| match crate::pack::builtin(&id) {
-            Some(b) => package_entry(b.id)
-                .ok()
-                .filter(|(m, _)| m.version > b.version)
-                .map(|(m, _)| {
-                    (
-                        b.id.to_owned(),
-                        format!("{} · 移除本地更新 v{}（保留内置）", b.name, m.version),
-                    )
-                }),
-            None => Some((id, label)),
-        })
-        .collect())
-}
+pub type CatalogFiles = Vec<(String, u64, Option<std::time::SystemTime>)>;
 
-// Only scan on demand. Keep damaged entries visible so they can be removed.
-pub fn installed() -> Result<Vec<(String, String)>, String> {
+pub fn catalog_files() -> Result<CatalogFiles, String> {
     let mut entries = Vec::new();
     let files = match fs::read_dir(path("")) {
         Ok(files) => files,
@@ -251,16 +227,65 @@ pub fn installed() -> Result<Vec<(String, String)>, String> {
         else {
             continue;
         };
-        if !file.file_type().is_ok_and(|f| f.is_file()) {
-            continue;
+        if let Ok(meta) = file.metadata()
+            && meta.is_file()
+        {
+            entries.push((id.to_owned(), meta.len(), meta.modified().ok()));
         }
-        let label = package_entry(id)
-            .map(|(m, _)| format!("{} · v{} ({id})", m.name.replace('&', "&&"), m.version))
-            .unwrap_or_else(|_| format!("{id} · 无法读取"));
-        entries.push((id.to_owned(), label));
     }
     entries.sort();
     Ok(entries)
+}
+
+fn external_label(id: &str) -> String {
+    package_entry(id)
+        .map(|(m, _)| format!("{} · v{} ({id})", m.name.replace('&', "&&"), m.version))
+        .unwrap_or_else(|_| format!("{id} · 无法读取"))
+}
+
+pub fn catalog(files: &CatalogFiles) -> Vec<(String, String)> {
+    let mut entries = Vec::new();
+    for b in &crate::pack::BUILTINS {
+        let label = match upgrade(b.id, b.version) {
+            Some((m, _)) => format!("{} · 内置 / 本地更新 v{}", b.name, m.version),
+            None => format!("{} · 内置 v{}", b.name, b.version),
+        };
+        entries.push((crate::pack::selection_id(b.id).to_owned(), label));
+    }
+    for (id, ..) in files {
+        if crate::pack::builtin(id).is_none() {
+            entries.push((id.clone(), external_label(id)));
+        }
+    }
+    entries
+}
+
+pub fn removable() -> Result<Vec<(String, String)>, String> {
+    Ok(catalog_files()?
+        .into_iter()
+        .filter_map(|(id, ..)| match crate::pack::builtin(&id) {
+            Some(b) => upgrade(b.id, b.version).map(|(m, _)| {
+                (
+                    b.id.to_owned(),
+                    format!("{} · 移除本地更新 v{}（保留内置）", b.name, m.version),
+                )
+            }),
+            None => Some((id.clone(), external_label(&id))),
+        })
+        .collect())
+}
+
+#[cfg(test)]
+pub fn installed() -> Result<Vec<(String, String)>, String> {
+    Ok(catalog_files()?
+        .into_iter()
+        .map(|(id, ..)| (id.clone(), external_label(&id)))
+        .collect())
+}
+
+#[cfg(test)]
+fn available() -> Result<Vec<(String, String)>, String> {
+    Ok(catalog(&catalog_files()?))
 }
 
 pub fn save(file: &str, data: &[u8]) -> std::io::Result<()> {

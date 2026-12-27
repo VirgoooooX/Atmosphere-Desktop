@@ -337,6 +337,7 @@ impl Drop for Fonts {
     }
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Thumbnail(Vec<u32>);
 
 impl Thumbnail {

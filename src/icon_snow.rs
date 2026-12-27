@@ -100,6 +100,11 @@ fn cap(side: usize, snow: &[f32; 12]) -> Vec<u32> {
 
 fn snow_pixels(side: usize, snow: &[f32; 12], radius: f32) -> Vec<u32> {
     let mut pixels = vec![0; side * side];
+    paint_snow(&mut pixels, side, side, snow, radius);
+    pixels
+}
+
+fn paint_snow(pixels: &mut [u32], stride: usize, side: usize, snow: &[f32; 12], radius: f32) {
     let scale = side as f32 / 66.;
     for x in 0..side {
         let u = (x as f32 + 0.5) / side as f32;
@@ -114,7 +119,7 @@ fn snow_pixels(side: usize, snow: &[f32; 12], radius: f32) -> Vec<u32> {
         }
         let thick = depth * scale * taper;
         let top = bottom - thick;
-        for y in 0..side {
+        for y in 0..side.min(pixels.len().div_ceil(stride)) {
             let py = y as f32 + 0.5;
             if py < top - 0.5 || py > bottom + 0.5 {
                 continue;
@@ -123,13 +128,12 @@ fn snow_pixels(side: usize, snow: &[f32; 12], radius: f32) -> Vec<u32> {
             let shade = ((py - top) / (bottom - top).max(1.)).clamp(0., 1.).powi(2);
             let alpha = fill * depth.min(1.) * taper;
             let channel = |v: f32| (v * alpha).round() as u32;
-            pixels[y * side + x] = ((alpha * 255.).round() as u32) << 24
+            pixels[y * stride + x] = ((alpha * 255.).round() as u32) << 24
                 | channel(255. - 78. * shade) << 16
                 | channel(255. - 48. * shade) << 8
                 | channel(255. - 21. * shade);
         }
     }
-    pixels
 }
 
 // Queue a refresh outside Explorer's accessibility callback.
@@ -373,6 +377,7 @@ struct Icon {
     dirty: bool,
     layer: Option<Layer>,
     canvas: Option<ui_draw::Canvas>,
+    scratch: Vec<u32>,
 }
 
 impl Icon {
@@ -441,17 +446,27 @@ impl Icon {
         (w + 2 * GLOW, h + w / 4 + GLOW, GLOW)
     }
 
+    #[cfg(test)]
     fn paint(&self) -> Vec<u32> {
+        let mut pixels = Vec::new();
+        self.paint_into(&mut pixels);
+        pixels
+    }
+    fn paint_into(&self, pixels: &mut Vec<u32>) {
         let n = self.pixels[0] as usize;
         let scale = n as f32 / 66.;
         let r = corner(self.pixels[0], self.dpi);
         let (width, height, pad) = self.dimensions();
-        let mut pixels = vec![0; width * height];
+        pixels.clear();
+        pixels.resize(width * height, 0);
         if self.snow.iter().any(|&v| v > 0.05) {
-            let snow = snow_pixels(n, &self.snow.map(|v| v * self.relief()), r);
-            for (row, src) in pixels.chunks_exact_mut(width).zip(snow.chunks_exact(n)) {
-                row[pad..pad + n].copy_from_slice(src);
-            }
+            paint_snow(
+                &mut pixels[pad..],
+                width,
+                n,
+                &self.snow.map(|v| v * self.relief()),
+                r,
+            );
         }
         let mut dot = |x: f32, y: f32, radius: f32, strength: f32, ice: bool| {
             let (cx, cy, r) = (
@@ -572,7 +587,6 @@ impl Icon {
         for hit in &self.drops {
             hit.spray(self.surface(hit.x), &mut streak);
         }
-        pixels
     }
 
     unsafe fn present(&mut self, def: HWND, moved: bool) -> Result<(), String> {
@@ -580,7 +594,10 @@ impl Icon {
             return Ok(());
         }
         self.dirty = false;
-        let pixels = self.paint();
+        let mut pixels = std::mem::take(&mut self.scratch);
+        self.paint_into(&mut pixels);
+        self.scratch = pixels;
+        let pixels = &self.scratch;
         if !pixels.iter().any(|&p| p != 0) {
             if let Some(layer) = &self.layer {
                 ShowWindow(layer.h, SW_HIDE);
@@ -605,7 +622,7 @@ impl Icon {
             self.canvas = ui_draw::Canvas::new(null_mut(), width as _, height as _);
         }
         let canvas = self.canvas.as_mut().ok_or("图标画布创建失败")?;
-        if !canvas.present_alpha(h, &pixels) {
+        if !canvas.present_alpha(h, pixels) {
             return Err(std::io::Error::last_os_error().to_string());
         }
         if IsWindowVisible(h) != 0 && !moved {
@@ -636,6 +653,13 @@ pub(crate) struct Field {
 }
 
 impl Field {
+    pub fn visible(&self) -> bool {
+        self.items.values().any(|i| {
+            i.layer
+                .as_ref()
+                .is_some_and(|layer| unsafe { IsWindowVisible(layer.h) != 0 })
+        })
+    }
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -962,6 +986,20 @@ mod tests {
             dpi: 96,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn reuse_icon_buffer_clears_old_weather() {
+        let mut icon = icon_at(120.);
+        icon.snow.fill(6.);
+        let mut pixels = Vec::new();
+        icon.paint_into(&mut pixels);
+        let ptr = pixels.as_ptr();
+        assert!(pixels.iter().any(|&x| x != 0));
+        icon.snow.fill(0.);
+        icon.paint_into(&mut pixels);
+        assert_eq!(pixels.as_ptr(), ptr);
+        assert!(pixels.iter().all(|&x| x == 0));
     }
 
     #[test]

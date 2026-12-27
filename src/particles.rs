@@ -1433,6 +1433,8 @@ impl Weather {
         // each emitter still has a stable index within its original group.
         if !self.icons.is_empty() {
             self.icons.advance(p, dt);
+        }
+        if !self.icons.is_empty() && (!self.rain.is_empty() || !self.snow.is_empty()) {
             for (slot, (idx, s, tip, near)) in desktop_particles(
                 &mut self.batch[..self.active_count],
                 &self.depths,

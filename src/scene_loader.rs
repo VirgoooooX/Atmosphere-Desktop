@@ -1,5 +1,5 @@
 //! Single, latest-wins CPU scene worker. No D3D interface or HWND crosses threads.
-//! One decoded layer in the bounded channel; UI / immediate context never waits.
+//! One queued layer lets the decoders run while the UI uploads. No relay queue.
 use crate::{gpu, model, pack, ui_draw::Thumbnail};
 use std::{
     borrow::Cow,
@@ -194,9 +194,9 @@ impl Job {
             source: source.clone(),
         })?;
         // Two bounded decoder lanes. No full decoded scene cache; at most two
-        // lane-local RGBA buffers plus the one-channel item and current upload.
+        // lane-local RGBA buffers plus one queued and one uploading. No relay thread.
         // Thumbnails indexed by role remain deterministic even if layers finish out of order.
-        let mut thumbs: [Option<Thumbnail>; 7] = std::array::from_fn(|_| None);
+        let thumbs = Mutex::new([const { None }; 7]);
         let tasks: Vec<_> = layers
             .into_iter()
             .enumerate()
@@ -205,62 +205,35 @@ impl Job {
         let next = AtomicUsize::new(0);
         let failed = AtomicBool::new(false);
         let format = m.format;
-        std::thread::scope(|scope| -> Result<(), String> {
-            type Decoded = (usize, u32, u32, Vec<u8>, Option<Thumbnail>);
-            let (tx, rx) = mpsc::sync_channel::<Result<Decoded, String>>(0);
-            for _ in 0..2 {
-                let tx = tx.clone();
-                let tasks = &tasks;
-                let next = &next;
-                let failed = &failed;
-                scope.spawn(move || {
-                    loop {
-                        if self.cancelled() || failed.load(Ordering::Acquire) {
-                            break;
-                        }
-                        let Some(&(index, b)) = tasks.get(next.fetch_add(1, Ordering::Relaxed))
-                        else {
-                            break;
-                        };
-                        let result =
-                            pack::decode(b, index == pack::FIELD).map(|(w, h, mut pixels)| {
-                                let thumb = (index < 7).then(|| Thumbnail::sample(w, h, &pixels));
-                                gpu::prepare_pixels(index, format, w, h, &mut pixels);
-                                (index, w, h, pixels, thumb)
-                            });
-                        let bad = result.is_err();
-                        if tx.send(result).is_err() || bad {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(tx);
-            let mut result = Ok(());
-            for decoded in &rx {
-                match decoded.and_then(|(index, w, h, pixels, thumb)| {
-                    if let Some(t) = thumb {
-                        thumbs[index] = Some(t)
-                    }
-                    self.send(Event::Layer {
-                        index,
-                        w,
-                        h,
-                        pixels,
-                    })
-                }) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        failed.store(true, Ordering::Release);
-                        result = Err(e);
-                        break;
-                    }
+        let decode_lane = || -> Result<(), String> {
+            while !self.cancelled() && !failed.load(Ordering::Acquire) {
+                let Some(&(index, bytes)) = tasks.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let (w, h, mut pixels) = pack::decode(bytes, index == pack::FIELD)
+                    .inspect_err(|_| failed.store(true, Ordering::Release))?;
+                if index < 7 {
+                    let thumb = Thumbnail::sample(w, h, &pixels);
+                    thumbs.lock().unwrap()[index] = Some(thumb);
                 }
+                gpu::prepare_pixels(index, format, w, h, &mut pixels);
+                self.send(Event::Layer {
+                    index,
+                    w,
+                    h,
+                    pixels,
+                })?;
             }
-            drop(rx);
-            result
+            Ok(())
+        };
+        std::thread::scope(|scope| {
+            let other = scope.spawn(decode_lane);
+            let result = decode_lane();
+            other.join().map_err(|_| "场景解码线程异常")?.and(result)
         })?;
         let thumbs = thumbs
+            .into_inner()
+            .unwrap()
             .into_iter()
             .collect::<Option<Vec<_>>>()
             .ok_or("缺失必需的场景缩略图")?;

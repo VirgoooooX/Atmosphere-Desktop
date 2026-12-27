@@ -91,7 +91,7 @@ pub struct SceneUpload {
     format: u32,
     exposure: f32,
     name: String,
-    source_key: (usize, u32),
+    pub source_key: (usize, u32),
     views: Vec<Option<ID3D11ShaderResourceView>>,
 }
 impl SceneUpload {
@@ -134,29 +134,36 @@ impl SceneUpload {
             |map: &crate::depth::DepthMap| -> Result<Option<ID3D11ShaderResourceView>> {
                 let mut tex = None;
                 let mut view = None;
-                r.device.CreateTexture2D(
-                    &D3D11_TEXTURE2D_DESC {
-                        Width: map.width,
-                        Height: map.height,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: DXGI_FORMAT_R16_UNORM,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
+                r.pipeline
+                    .as_ref()
+                    .ok_or_else(asleep)?
+                    .device
+                    .CreateTexture2D(
+                        &D3D11_TEXTURE2D_DESC {
+                            Width: map.width,
+                            Height: map.height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_R16_UNORM,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_IMMUTABLE,
+                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
+                            ..Default::default()
                         },
-                        Usage: D3D11_USAGE_IMMUTABLE,
-                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
-                        ..Default::default()
-                    },
-                    Some(&D3D11_SUBRESOURCE_DATA {
-                        pSysMem: map.codes.as_ptr().cast(),
-                        SysMemPitch: map.width * 2,
-                        SysMemSlicePitch: 0,
-                    }),
-                    Some(&mut tex),
-                )?;
-                r.device
+                        Some(&D3D11_SUBRESOURCE_DATA {
+                            pSysMem: map.codes.as_ptr().cast(),
+                            SysMemPitch: map.width * 2,
+                            SysMemSlicePitch: 0,
+                        }),
+                        Some(&mut tex),
+                    )?;
+                r.pipeline
+                    .as_ref()
+                    .ok_or_else(asleep)?
+                    .device
                     .CreateShaderResourceView(tex.as_ref().unwrap(), None, Some(&mut view))?;
                 Ok(view)
             };
@@ -188,7 +195,7 @@ impl SceneUpload {
         })
     }
 }
-pub struct Renderer {
+struct Pipeline {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     chain: IDXGISwapChain,
@@ -202,11 +209,15 @@ pub struct Renderer {
     blend: ID3D11BlendState,
     buffer: ID3D11Buffer,
     depth_buffer: ID3D11Buffer,
+    target: Option<ID3D11RenderTargetView>,
+    overlay: Option<(ID3D11PixelShader, ID3D11ShaderResourceView)>,
+}
+pub struct Renderer {
+    pipeline: Option<Pipeline>,
+    still: Option<crate::desktop::Still>,
     #[cfg(test)]
     pub depth_enabled: bool,
     weather: crate::particles::Weather,
-    target: Option<ID3D11RenderTargetView>,
-    overlay: Option<(ID3D11PixelShader, ID3D11ShaderResourceView)>,
     pub layers: Layers,
     pub viewport: [f32; 2],
     pub size: [f32; 2],
@@ -217,6 +228,10 @@ pub struct Renderer {
     #[cfg(test)]
     qa_layer_filter: Option<i8>,
 }
+fn asleep() -> windows::core::Error {
+    windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+}
+
 impl Renderer {
     pub unsafe fn new(hwnd: *mut c_void, width: u32, height: u32) -> Result<Self> {
         let desc = DXGI_SWAP_CHAIN_DESC {
@@ -348,8 +363,24 @@ impl Renderer {
         )?;
         ctx.VSSetConstantBuffers(0, Some(&[cb.clone(), buffer.clone(), depth_buffer.clone()]));
         Ok(Self {
-            target,
-            overlay: None,
+            pipeline: Some(Pipeline {
+                target,
+                overlay: None,
+                vs: vs.unwrap(),
+                ps: ps.unwrap(),
+                sprite_vs: sprite_vs.unwrap(),
+                sprite_ps: sprite_ps.unwrap(),
+                full_mix_ps: full_mix_ps.unwrap(),
+                full_mix_sprite_ps: full_mix_sprite_ps.unwrap(),
+                blend: blend.unwrap(),
+                buffer: buffer.unwrap(),
+                depth_buffer: depth_buffer.unwrap(),
+                device,
+                ctx,
+                chain,
+                constants: cb.unwrap(),
+            }),
+            still: None,
             layers: Layers::default(),
             viewport: [width as _, height as _],
             #[cfg(test)]
@@ -359,21 +390,8 @@ impl Renderer {
             #[cfg(test)]
             qa_layer_filter: None,
             weather: Default::default(),
-            vs: vs.unwrap(),
-            ps: ps.unwrap(),
-            sprite_vs: sprite_vs.unwrap(),
-            sprite_ps: sprite_ps.unwrap(),
-            full_mix_ps: full_mix_ps.unwrap(),
-            full_mix_sprite_ps: full_mix_sprite_ps.unwrap(),
-            blend: blend.unwrap(),
-            buffer: buffer.unwrap(),
-            depth_buffer: depth_buffer.unwrap(),
             #[cfg(test)]
             depth_enabled: true,
-            device,
-            ctx,
-            chain,
-            constants: cb.unwrap(),
             size: [width as _, height as _],
         })
     }
@@ -392,9 +410,10 @@ impl Renderer {
         // Bound old SRVs otherwise retain full prior scenes indefinitely when a
         // monitor is frozen. Unbinding changes only pipeline state, not its last
         // presented buffer; every draw binds its own layers again.
-        unsafe {
-            self.ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 25]));
+        if let Some(gpu) = &self.pipeline {
+            unsafe {
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 25]));
+            }
         }
     }
     #[cfg(test)]
@@ -407,37 +426,41 @@ impl Renderer {
     // The settings preview runs on the desktop render thread. Share the device and
     // immutable scene textures, but keep a separate back buffer and particle state.
     pub unsafe fn preview(&self, hwnd: *mut c_void, width: u32, height: u32) -> Result<Self> {
-        let factory: IDXGIFactory = self.chain.GetParent()?;
-        let mut desc = self.chain.GetDesc()?;
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
+        let factory: IDXGIFactory = gpu.chain.GetParent()?;
+        let mut desc = gpu.chain.GetDesc()?;
         desc.OutputWindow = HWND(hwnd);
         desc.BufferDesc.Width = width;
         desc.BufferDesc.Height = height;
         let mut chain = None;
         factory
-            .CreateSwapChain(&self.device, &desc, &mut chain)
+            .CreateSwapChain(&gpu.device, &desc, &mut chain)
             .ok()?;
         let chain = chain.unwrap();
         let back: ID3D11Texture2D = chain.GetBuffer(0)?;
         let mut target = None;
-        self.device
+        gpu.device
             .CreateRenderTargetView(&back, None, Some(&mut target))?;
         Ok(Self {
-            device: self.device.clone(),
-            ctx: self.ctx.clone(),
-            chain,
-            target,
-            overlay: None,
+            pipeline: Some(Pipeline {
+                device: gpu.device.clone(),
+                ctx: gpu.ctx.clone(),
+                chain,
+                target,
+                overlay: None,
+                constants: gpu.constants.clone(),
+                vs: gpu.vs.clone(),
+                ps: gpu.ps.clone(),
+                sprite_vs: gpu.sprite_vs.clone(),
+                sprite_ps: gpu.sprite_ps.clone(),
+                full_mix_ps: gpu.full_mix_ps.clone(),
+                full_mix_sprite_ps: gpu.full_mix_sprite_ps.clone(),
+                blend: gpu.blend.clone(),
+                buffer: gpu.buffer.clone(),
+                depth_buffer: gpu.depth_buffer.clone(),
+            }),
+            still: None,
             layers: self.layers.clone(),
-            constants: self.constants.clone(),
-            vs: self.vs.clone(),
-            ps: self.ps.clone(),
-            sprite_vs: self.sprite_vs.clone(),
-            sprite_ps: self.sprite_ps.clone(),
-            full_mix_ps: self.full_mix_ps.clone(),
-            full_mix_sprite_ps: self.full_mix_sprite_ps.clone(),
-            blend: self.blend.clone(),
-            buffer: self.buffer.clone(),
-            depth_buffer: self.depth_buffer.clone(),
             #[cfg(test)]
             depth_enabled: self.depth_enabled,
             weather: Default::default(),
@@ -452,42 +475,46 @@ impl Renderer {
         })
     }
     pub fn clear_overlay(&mut self) {
-        self.overlay = None;
+        if let Some(gpu) = &mut self.pipeline {
+            gpu.overlay = None;
+        }
     }
     pub unsafe fn resize_preview(&mut self, width: u32, height: u32) -> Result<()> {
+        let gpu = self.pipeline.as_mut().ok_or_else(asleep)?;
         let size = [width as f32, height as f32];
-        if self.size == size && self.target.is_some() {
+        if self.size == size && gpu.target.is_some() {
             return Ok(());
         }
-        self.ctx.OMSetRenderTargets(None, None);
-        self.target = None;
-        self.overlay = None;
-        self.chain.ResizeBuffers(
+        gpu.ctx.OMSetRenderTargets(None, None);
+        gpu.target = None;
+        gpu.overlay = None;
+        gpu.chain.ResizeBuffers(
             0,
             width,
             height,
             DXGI_FORMAT_UNKNOWN,
             DXGI_SWAP_CHAIN_FLAG(0),
         )?;
-        let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
-        self.device
-            .CreateRenderTargetView(&back, None, Some(&mut self.target))?;
+        let back: ID3D11Texture2D = gpu.chain.GetBuffer(0)?;
+        gpu.device
+            .CreateRenderTargetView(&back, None, Some(&mut gpu.target))?;
         self.size = size;
         Ok(())
     }
     // Upload only when Win32 repaints controls, never read back a live GPU frame.
     pub unsafe fn update_overlay(&mut self, pixels: &[u8], pitch: u32) -> Result<()> {
+        let gpu = self.pipeline.as_mut().ok_or_else(asleep)?;
         let [width, height] = self.size.map(|v| v as u32);
         assert!(pitch >= width * 4 && pixels.len() >= ((height - 1) * pitch + width * 4) as usize);
-        if self.overlay.is_none() {
+        if gpu.overlay.is_none() {
             let mut shader = None;
-            self.device.CreatePixelShader(
+            gpu.device.CreatePixelShader(
                 include_bytes!(concat!(env!("OUT_DIR"), "/previewPS")),
                 None,
                 Some(&mut shader),
             )?;
             let mut tex = None;
-            self.device.CreateTexture2D(
+            gpu.device.CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
                     Width: width,
                     Height: height,
@@ -505,12 +532,12 @@ impl Renderer {
                 Some(&mut tex),
             )?;
             let mut view = None;
-            self.device
+            gpu.device
                 .CreateShaderResourceView(tex.as_ref().unwrap(), None, Some(&mut view))?;
-            self.overlay = Some((shader.unwrap(), view.unwrap()));
+            gpu.overlay = Some((shader.unwrap(), view.unwrap()));
         }
-        let resource = self.overlay.as_ref().unwrap().1.GetResource()?;
-        self.ctx
+        let resource = gpu.overlay.as_ref().unwrap().1.GetResource()?;
+        gpu.ctx
             .UpdateSubresource(&resource, 0, None, pixels.as_ptr().cast(), pitch, 0);
         Ok(())
     }
@@ -522,6 +549,7 @@ impl Renderer {
         mips: bool,
         sky: bool,
     ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
         let mut tex = None;
         let mut view = None;
         let initial = D3D11_SUBRESOURCE_DATA {
@@ -529,7 +557,7 @@ impl Renderer {
             SysMemPitch: if sky { w } else { w * 4 },
             SysMemSlicePitch: 0,
         };
-        self.device.CreateTexture2D(
+        gpu.device.CreateTexture2D(
             &D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
@@ -564,13 +592,13 @@ impl Renderer {
         )?;
         let tex = tex.unwrap();
         if mips {
-            self.ctx
+            gpu.ctx
                 .UpdateSubresource(&tex, 0, None, initial.pSysMem, initial.SysMemPitch, 0);
         }
-        self.device
+        gpu.device
             .CreateShaderResourceView(&tex, None, Some(&mut view))?;
         if mips {
-            self.ctx.GenerateMips(view.as_ref().unwrap());
+            gpu.ctx.GenerateMips(view.as_ref().unwrap());
         }
         Ok(view)
     }
@@ -607,23 +635,86 @@ impl Renderer {
         if !self.scene_resident() {
             return;
         }
-        self.ctx
-            .PSSetShaderResources(0, Some(&[const { None }; 26]));
+        let Some(gpu) = &self.pipeline else { return };
+        gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 26]));
         self.layers.views.fill(None);
         self.layers.depth = None;
         self.layers.depth_view = None;
         self.layers.snow_depths.fill(None);
         self.layers.snow_depth_views.fill(None);
-        self.ctx.Flush();
+        gpu.ctx.Flush();
     }
+    pub fn has_still(&self) -> bool {
+        self.still.is_some()
+    }
+
+    pub fn icons_idle(&self) -> bool {
+        !self.weather.icons.visible()
+    }
+
+    pub unsafe fn keep_frame(&mut self, hwnd: *mut c_void, old: &Self) {
+        let (size, image) = if let Some(still) = &old.still {
+            (still.size(), still.rgba())
+        } else if let Ok(pixels) = old.capture_rgba8() {
+            (old.size.map(|v| v as i32), pixels)
+        } else {
+            return;
+        };
+        self.still = crate::desktop::Still::show(hwnd, size, image);
+    }
+
+    // Retain the swap chain if capture or static presentation fails.
+    pub unsafe fn sleep(&mut self, hwnd: *mut c_void) -> bool {
+        if self.scene_resident() || self.pipeline.is_none() {
+            return false;
+        }
+        if self.still.is_none() {
+            let Ok(pixels) = self.capture_rgba8() else {
+                return false;
+            };
+            self.still = crate::desktop::Still::show(hwnd, self.size.map(|n| n as i32), pixels);
+            if self.still.is_none() {
+                return false;
+            }
+        }
+        self.pipeline = None;
+        true
+    }
+
+    pub unsafe fn wake(&mut self, hwnd: *mut c_void, peer: Option<&Self>) -> Result<()> {
+        if self.pipeline.is_none() {
+            let [w, h] = self.size.map(|n| n as u32);
+            self.pipeline = Self::for_screen(hwnd, w, h, peer)?.pipeline;
+        }
+        Ok(())
+    }
+
+    pub unsafe fn for_screen(
+        hwnd: *mut c_void,
+        w: u32,
+        h: u32,
+        peer: Option<&Self>,
+    ) -> Result<Self> {
+        if let Some(first) = peer
+            && let Ok(mut other) = first.preview(hwnd, w, h)
+        {
+            other.layers = Layers::default();
+            other.viewport = [w as f32, h as f32];
+            return Ok(other);
+        }
+        Self::new(hwnd, w, h)
+    }
+
     pub fn device_key(&self) -> usize {
         use windows::core::Interface;
-        self.device.as_raw() as usize
+        self.pipeline
+            .as_ref()
+            .map_or(0, |gpu| gpu.device.as_raw() as usize)
     }
-    // Candidate QA only. Read the actual post-particle RGBA8 back buffer; no call on regular draws.
-    #[cfg(test)]
+    // Readback only on long idle or during GPU validation.
     pub unsafe fn capture_rgba8(&self) -> Result<Vec<u8>> {
-        let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
+        let back: ID3D11Texture2D = gpu.chain.GetBuffer(0)?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         back.GetDesc(&mut desc);
         desc.BindFlags = 0;
@@ -631,12 +722,12 @@ impl Renderer {
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
         let mut staging = None;
-        self.device
+        gpu.device
             .CreateTexture2D(&desc, None, Some(&mut staging))?;
         let staging = staging.unwrap();
-        self.ctx.CopyResource(&staging, &back);
+        gpu.ctx.CopyResource(&staging, &back);
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        self.ctx
+        gpu.ctx
             .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
         let pitch = desc.Width as usize * 4;
         let mut result = Vec::with_capacity(pitch * desc.Height as usize);
@@ -646,13 +737,14 @@ impl Renderer {
                 pitch,
             ));
         }
-        self.ctx.Unmap(&staging, 0);
+        gpu.ctx.Unmap(&staging, 0);
         Ok(result)
     }
 
     // Read a sparse grid from the finished landscape, before transient particles.
     unsafe fn sample(&self) -> Result<[[u8; 4]; 512]> {
-        let back: ID3D11Texture2D = self.chain.GetBuffer(0)?;
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
+        let back: ID3D11Texture2D = gpu.chain.GetBuffer(0)?;
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         back.GetDesc(&mut desc);
         let (w, h) = (desc.Width, desc.Height);
@@ -662,7 +754,7 @@ impl Renderer {
         desc.Usage = D3D11_USAGE_STAGING;
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as _;
         let mut staging = None;
-        self.device
+        gpu.device
             .CreateTexture2D(&desc, None, Some(&mut staging))?;
         let staging = staging.unwrap();
         for row in 0..16 {
@@ -675,11 +767,11 @@ impl Renderer {
                 bottom: y + 1,
                 back: 1,
             };
-            self.ctx
+            gpu.ctx
                 .CopySubresourceRegion(&staging, 0, 0, row, 0, &back, 0, Some(&area));
         }
         let mut map = D3D11_MAPPED_SUBRESOURCE::default();
-        self.ctx
+        gpu.ctx
             .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
         let pixels = std::array::from_fn(|i| {
             let x = (2 * (i % 32) + 1) * w as usize / 64;
@@ -687,7 +779,7 @@ impl Renderer {
                 .byte_add(i / 32 * map.RowPitch as usize + 4 * x)
                 .cast::<[u8; 4]>()
         });
-        self.ctx.Unmap(&staging, 0);
+        gpu.ctx.Unmap(&staging, 0);
         Ok(pixels)
     }
 
@@ -709,10 +801,11 @@ impl Renderer {
         params: [f32; 32],
         sample: bool,
     ) -> Result<(Option<u32>, Option<f64>)> {
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
         use windows::core::Interface;
         let make = |kind| -> Result<ID3D11Query> {
             let mut query = None;
-            self.device.CreateQuery(
+            gpu.device.CreateQuery(
                 &D3D11_QUERY_DESC {
                     Query: kind,
                     MiscFlags: 0,
@@ -725,14 +818,15 @@ impl Renderer {
         let start = make(D3D11_QUERY_TIMESTAMP)?;
         let end = make(D3D11_QUERY_TIMESTAMP)?;
         let accent = self.draw_impl(params, sample, Some((&disjoint, &start, &end)))?;
-        self.ctx.Flush();
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
+        gpu.ctx.Flush();
         // windows-rs GetData wraps both S_OK and S_FALSE as Ok(()), so retain
         // the original HRESULT via the generated interface vtable.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         let poll = |query: &ID3D11Query, ptr: *mut c_void, size: u32| -> Result<bool> {
             loop {
-                let hr = (Interface::vtable(&self.ctx).GetData)(
-                    Interface::as_raw(&self.ctx),
+                let hr = (Interface::vtable(&gpu.ctx).GetData)(
+                    Interface::as_raw(&gpu.ctx),
                     Interface::as_raw(query),
                     ptr,
                     size,
@@ -779,15 +873,16 @@ impl Renderer {
         sample: bool,
         timing: Option<(&ID3D11Query, &ID3D11Query, &ID3D11Query)>,
     ) -> Result<Option<u32>> {
-        self.ctx
-            .OMSetRenderTargets(Some(std::slice::from_ref(&self.target)), None);
-        self.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
+        gpu.ctx
+            .OMSetRenderTargets(Some(std::slice::from_ref(&gpu.target)), None);
+        gpu.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
             Width: self.size[0],
             Height: self.size[1],
             MaxDepth: 1.,
             ..Default::default()
         }]));
-        self.ctx.PSSetShaderResources(0, Some(&self.layers.views));
+        gpu.ctx.PSSetShaderResources(0, Some(&self.layers.views));
         let selection = pack::depth_anchor_mix(params[11], self.layers.multi_depth);
         #[cfg(test)]
         let selection = selection.filter(|_| self.depth_enabled);
@@ -811,7 +906,7 @@ impl Renderer {
             None
         };
         let contact_anchor = contact.map(|index| index as u8);
-        self.ctx.PSSetShaderResources(22, Some(&[view_a, view_b]));
+        gpu.ctx.PSSetShaderResources(22, Some(&[view_a, view_b]));
         let mut frame = [0f32; 48];
         frame[44] = enable_depth as u8 as f32;
         frame[45] = mix;
@@ -868,24 +963,18 @@ impl Renderer {
         frame[42] = self.layers.rich_snow as u8 as f32;
         frame[43] = self.layers.views[pack::SNOW_SKY].is_some() as u8 as f32;
         if let Some((q, start, _)) = timing {
-            self.ctx.Begin(q);
-            self.ctx.End(start);
+            gpu.ctx.Begin(q);
+            gpu.ctx.End(start);
         }
-        self.ctx
-            .UpdateSubresource(&self.constants, 0, None, frame.as_ptr().cast(), 0, 0);
+        gpu.ctx
+            .UpdateSubresource(&gpu.constants, 0, None, frame.as_ptr().cast(), 0, 0);
         // Legacy fully blended frames have no inactive color image to skip.
         let full_mix = !self.layers.rich_snow && params[5..=9].iter().all(|&w| w != 0.);
-        self.ctx.VSSetShader(&self.vs, None);
-        self.ctx.PSSetShader(
-            if full_mix {
-                &self.full_mix_ps
-            } else {
-                &self.ps
-            },
-            None,
-        );
-        self.ctx.OMSetBlendState(None, None, u32::MAX);
-        self.ctx.Draw(3, 0);
+        gpu.ctx.VSSetShader(&gpu.vs, None);
+        gpu.ctx
+            .PSSetShader(if full_mix { &gpu.full_mix_ps } else { &gpu.ps }, None);
+        gpu.ctx.OMSetBlendState(None, None, u32::MAX);
+        gpu.ctx.Draw(3, 0);
         let accent = if sample && frame[32] < 0.01 {
             self.sample()
                 .map(|pixels| crate::accent::color(&pixels, &params))
@@ -899,16 +988,16 @@ impl Renderer {
             self.weather
                 .batch
                 .resize(count.div_ceil(2048) * 2048, [0.; 8]);
-            self.ctx.VSSetShader(&self.sprite_vs, None);
-            self.ctx.PSSetShader(
+            gpu.ctx.VSSetShader(&gpu.sprite_vs, None);
+            gpu.ctx.PSSetShader(
                 if full_mix {
-                    &self.full_mix_sprite_ps
+                    &gpu.full_mix_sprite_ps
                 } else {
-                    &self.sprite_ps
+                    &gpu.sprite_ps
                 },
                 None,
             );
-            self.ctx.OMSetBlendState(&self.blend, None, u32::MAX);
+            gpu.ctx.OMSetBlendState(&gpu.blend, None, u32::MAX);
             let sprites = self.weather.batch.as_slice();
             #[cfg(test)]
             let qa_filtered = self.qa_layer_filter.map(|filter| {
@@ -940,8 +1029,8 @@ impl Renderer {
             #[cfg(test)]
             let sprites = qa_filtered.as_deref().unwrap_or(sprites);
             for (i, chunk) in sprites.as_chunks::<2048>().0.iter().enumerate() {
-                self.ctx
-                    .UpdateSubresource(&self.buffer, 0, None, chunk.as_ptr().cast(), 0, 0);
+                gpu.ctx
+                    .UpdateSubresource(&gpu.buffer, 0, None, chunk.as_ptr().cast(), 0, 0);
                 if enable_depth {
                     let mut depths = [-1f32; 2048];
                     let start = i * 2048;
@@ -950,8 +1039,8 @@ impl Renderer {
                         depths[..available]
                             .copy_from_slice(&self.weather.depths[start..start + available]);
                     }
-                    self.ctx.UpdateSubresource(
-                        &self.depth_buffer,
+                    gpu.ctx.UpdateSubresource(
+                        &gpu.depth_buffer,
                         0,
                         None,
                         depths.as_ptr().cast(),
@@ -959,38 +1048,37 @@ impl Renderer {
                         0,
                     );
                 }
-                self.ctx
+                gpu.ctx
                     .DrawInstanced(6, (count - i * 2048).min(2048) as u32, 0, 0);
             }
             self.weather.batch.truncate(count);
         }
 
         if let Some((q, _, end)) = timing {
-            self.ctx.End(end);
-            self.ctx.End(q);
+            gpu.ctx.End(end);
+            gpu.ctx.End(q);
         }
-        if let Some((shader, view)) = &self.overlay {
-            self.ctx.VSSetShader(&self.vs, None);
-            self.ctx.PSSetShader(shader, None);
-            self.ctx
+        if let Some((shader, view)) = &gpu.overlay {
+            gpu.ctx.VSSetShader(&gpu.vs, None);
+            gpu.ctx.PSSetShader(shader, None);
+            gpu.ctx
                 .PSSetShaderResources(24, Some(&[Some(view.clone())]));
-            self.ctx.OMSetBlendState(&self.blend, None, u32::MAX);
-            self.ctx.Draw(3, 0);
-            self.ctx.PSSetShaderResources(24, Some(&[None]));
+            gpu.ctx.OMSetBlendState(&gpu.blend, None, u32::MAX);
+            gpu.ctx.Draw(3, 0);
+            gpu.ctx.PSSetShaderResources(24, Some(&[None]));
         }
-        self.chain.Present(0, DXGI_PRESENT(0)).ok()?;
+        gpu.chain.Present(0, DXGI_PRESENT(0)).ok()?;
+        self.still = None;
         Ok(accent)
     }
 }
 
-impl Drop for Renderer {
+impl Drop for Pipeline {
     fn drop(&mut self) {
-        // A paused desktop may not draw again to release the last preview bindings.
         unsafe {
             self.ctx.OMSetRenderTargets(None, None);
-            self.layers.views.fill(None);
-            self.ctx.PSSetShaderResources(0, Some(&self.layers.views));
-            self.ctx.PSSetShaderResources(22, Some(&[None, None]));
+            self.ctx
+                .PSSetShaderResources(0, Some(&[const { None }; 25]));
         }
     }
 }
@@ -1265,7 +1353,11 @@ fn rendered_formal_depth_particles() {
             println!("FORMAL_GPU {w}x{h} optical snow near={near}/{total}, depth/contact=disabled");
 
             // Clear actual bound SRVs and release the previous full scene before a second decode.
-            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.pipeline
+                .as_mut()
+                .unwrap()
+                .ctx
+                .PSSetShaderResources(0, Some(&[const { None }; 24]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -1275,7 +1367,11 @@ fn rendered_formal_depth_particles() {
             assert!(r.weather.depths.is_empty() && r.depth_stats() == (0, 0, 0));
             assert!(!r.weather.distribution_v2 && !r.weather.leaf_size_v21);
             // Returning to the format4 scene must not leave the previous contact state.
-            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.pipeline
+                .as_mut()
+                .unwrap()
+                .ctx
+                .PSSetShaderResources(0, Some(&[const { None }; 24]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(&legacy_format4, |_, _, _, _| {}).unwrap();
@@ -1501,7 +1597,11 @@ fn rendered_real_snow_anchor_presets() {
                 sim.params[11]
             );
             // No old depth resource/physics may survive a true scene switch.
-            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.pipeline
+                .as_mut()
+                .unwrap()
+                .ctx
+                .PSSetShaderResources(0, Some(&[const { None }; 24]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r
@@ -1512,7 +1612,11 @@ fn rendered_real_snow_anchor_presets() {
             sim.tick(&Scene::preset(16), &cfg, 0.);
             r.draw(sim.params, false).unwrap();
             assert!(r.weather.depths.is_empty() && r.depth_stats() == (0, 0, 0));
-            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.pipeline
+                .as_mut()
+                .unwrap()
+                .ctx
+                .PSSetShaderResources(0, Some(&[const { None }; 24]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -1542,7 +1646,11 @@ fn rendered_real_snow_anchor_presets() {
             }
             r.draw(sim.params, false).unwrap();
             assert!(r.weather.depths.is_empty());
-            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.pipeline
+                .as_mut()
+                .unwrap()
+                .ctx
+                .PSSetShaderResources(0, Some(&[const { None }; 24]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(&package, |_, _, _, _| {}).unwrap();
@@ -1687,7 +1795,11 @@ fn rendered_ambient_sky_and_ripple() {
                 r.depth_stats()
             );
             // Old 2-D package still renders original ambient effects without fake depth.
-            r.ctx.PSSetShaderResources(0, Some(&[const { None }; 24]));
+            r.pipeline
+                .as_mut()
+                .unwrap()
+                .ctx
+                .PSSetShaderResources(0, Some(&[const { None }; 24]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -2458,14 +2570,20 @@ fn runtime_exact_shader_ab() {
             );
             assert!(!hwnd.is_null());
             let mut r = Renderer::new(hwnd, w, h).unwrap();
-            let new_ps = r.ps.clone();
-            let new_sprite = r.sprite_ps.clone();
+            let new_ps = r.pipeline.as_mut().unwrap().ps.clone();
+            let new_sprite = r.pipeline.as_mut().unwrap().sprite_ps.clone();
             let mut ps = None;
             let mut sprite = None;
-            r.device
+            r.pipeline
+                .as_mut()
+                .unwrap()
+                .device
                 .CreatePixelShader(&old_ps, None, Some(&mut ps))
                 .unwrap();
-            r.device
+            r.pipeline
+                .as_mut()
+                .unwrap()
+                .device
                 .CreatePixelShader(&old_sprite, None, Some(&mut sprite))
                 .unwrap();
             for (id, data) in [
@@ -2557,12 +2675,12 @@ fn runtime_exact_shader_ab() {
                         let mut frames: [Option<Vec<u8>>; 2] = [None, None];
                         for i in [n % 2, 1 - n % 2] {
                             std::mem::swap(&mut r.weather, &mut states[i]);
-                            r.ps = if i == 0 {
+                            r.pipeline.as_mut().unwrap().ps = if i == 0 {
                                 ps.as_ref().unwrap().clone()
                             } else {
                                 new_ps.clone()
                             };
-                            r.sprite_ps = if i == 0 {
+                            r.pipeline.as_mut().unwrap().sprite_ps = if i == 0 {
                                 sprite.as_ref().unwrap().clone()
                             } else {
                                 new_sprite.clone()
@@ -2736,6 +2854,9 @@ fn runtime_freeze_reclaim_probe() {
             assert_eq!(screen.gpu.layers.source_key, key);
             assert_eq!(screen.gpu.weather.qa_depth_binding(), contact);
             assert_eq!(screen.gpu.capture_rgba8().unwrap(), saved);
+            assert!(screen.gpu.sleep(hwnd));
+            assert_eq!(screen.gpu.device_key(), 0);
+            assert_eq!(screen.gpu.still.as_ref().unwrap().rgba(), saved);
             phase("parked");
             std::thread::sleep(Duration::from_secs(4));
             let second = window(960, 540);
@@ -2747,6 +2868,8 @@ fn runtime_freeze_reclaim_probe() {
             let sec_before = secondary.capture_rgba8().unwrap();
             let worker = crate::scene_loader::Worker::new();
             let now = Instant::now();
+            screen.gpu.wake(hwnd, None).unwrap();
+            assert_ne!(screen.gpu.device_key(), 0);
             let mut wake = crate::WakeLoad {
                 index: 0,
                 monitor: screen.mon.id.clone(),
@@ -2765,7 +2888,7 @@ fn runtime_freeze_reclaim_probe() {
             loop {
                 assert!(now.elapsed() < Duration::from_secs(20));
                 let start = Instant::now();
-                if let Some(scene) = wake.poll(&screen).unwrap() {
+                if let Some(scene) = wake.poll(std::slice::from_ref(&screen)).unwrap() {
                     assert_eq!(key, scene.0.source_key);
                     screen.restore(scene);
                     max_ms = max_ms.max(start.elapsed().as_secs_f64() * 1e3);
@@ -2774,19 +2897,20 @@ fn runtime_freeze_reclaim_probe() {
                 max_ms = max_ms.max(start.elapsed().as_secs_f64() * 1e3);
                 count += 1;
                 if (count == 1 || count == 10) && frozen_checks < 2 {
-                    assert_eq!(screen.gpu.capture_rgba8().unwrap(), saved);
+                    assert_eq!(screen.gpu.still.as_ref().unwrap().rgba(), saved);
                     frozen_checks += 1;
                 }
                 std::thread::sleep(Duration::from_millis(8));
             }
             assert!(screen.gpu.scene_resident() && secondary.scene_resident());
             assert!(!wake.valid(&screen, "lighthouse-coast"));
-            assert_eq!(screen.gpu.capture_rgba8().unwrap(), saved);
+            assert_eq!(screen.gpu.still.as_ref().unwrap().rgba(), saved);
             assert_eq!(screen.gpu.weather.qa_depth_binding(), contact);
             assert_eq!(screen.frames, 90);
             assert_eq!(screen.t, 1.5);
             assert_eq!(secondary.capture_rgba8().unwrap(), sec_before);
             sample(&mut screen.gpu, 90);
+            assert!(screen.gpu.still.is_none());
             let actual = screen.gpu.capture_rgba8().unwrap();
             assert_eq!(
                 actual, expected,

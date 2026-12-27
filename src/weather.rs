@@ -8,7 +8,7 @@ pub struct City {
     pub longitude: f64,
     pub timezone: String,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Forecast {
     pub city: City,
     pub at: i64,

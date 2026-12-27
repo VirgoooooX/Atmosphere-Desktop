@@ -45,7 +45,7 @@ const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
 const DWMWA_BORDER_COLOR: u32 = 34;
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct ScreenInfo {
     name: String,
     layer: usize,
@@ -55,8 +55,14 @@ struct ScreenInfo {
     h: i32,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 struct Snapshot {
+    forecast_age: i64,
+    net_busy: bool,
+    update_status: String,
+    update_detail: String,
+    update_busy: bool,
+    has_update: bool,
     live_package: String,
     forecast: Option<Forecast>,
     battery: bool,
@@ -75,6 +81,8 @@ struct Snapshot {
     fps: u32,
     scale: u32,
     battery_full: bool,
+    icon_weather: bool,
+    taskbar_weather: bool,
     sync_accent: bool,
     autorun: bool,
     disable_update_check: bool,
@@ -555,6 +563,7 @@ pub struct Panel {
     prepared_preview: Option<PreparedScene>,
     preview_source: Option<loader::Source>,
     library: Vec<Wallpaper>,
+    library_files: CatalogFiles,
     covers: Option<std::sync::mpsc::Receiver<(usize, Thumbnail)>>,
     expanded: bool,
     keyboard: Option<HitId>,
@@ -683,6 +692,7 @@ impl Panel {
             prepared_preview: None,
             preview_source: None,
             library: Vec::new(),
+            library_files: Vec::new(),
             covers: None,
             expanded: false,
             keyboard: None,
@@ -905,10 +915,12 @@ impl Panel {
         InvalidateRect(self.h, null(), 0);
     }
 
-    pub unsafe fn status(&mut self, cfg: &Config, list: &[Screen], paused: bool) {
+    pub unsafe fn status(&mut self, cfg: &Config, list: &[Screen], paused: bool) -> bool {
+        let mut covers_changed = false;
         if let Some(rx) = &self.covers {
             for (j, cover) in rx.try_iter() {
                 if let Some(item) = self.library.get_mut(j) {
+                    covers_changed = true;
                     item.cover = Some(cover)
                 }
             }
@@ -952,7 +964,15 @@ impl Panel {
         {
             self.quick_page = j / QUICK_COUNT;
         }
-        self.snap = Snapshot {
+        let snapshot = Snapshot {
+            forecast_age: cfg.forecast().map_or(0, |f| {
+                chrono::Utc::now().timestamp().saturating_sub(f.at).max(0) / 60
+            }),
+            net_busy: self.net.pending.is_some(),
+            update_status: self.updater.status.clone(),
+            update_detail: self.updater.detail.clone(),
+            update_busy: self.updater.busy(),
+            has_update: self.updater.has_update(),
             battery,
             forecast: cfg.forecast().cloned(),
             live_package: cfg.scene(id).package.clone(),
@@ -981,12 +1001,19 @@ impl Panel {
             fps: cfg.fps,
             scale: cfg.scale,
             battery_full: cfg.battery_full,
+            icon_weather: !cfg.disable_icon_weather,
+            taskbar_weather: !cfg.disable_taskbar_weather,
             sync_accent: !cfg.disable_accent_sync,
             autorun: autorun(false),
             disable_update_check: cfg.disable_update_check,
             favorites: cfg.favorites.clone(),
         };
-        self.invalidate();
+        let changed = covers_changed || self.snap != snapshot;
+        if changed {
+            self.snap = snapshot;
+            self.invalidate();
+        }
+        changed
     }
 
     pub unsafe fn refresh(&mut self, screen: &Screen) {
@@ -1048,15 +1075,15 @@ impl Panel {
     }
 
     fn reload_library(&mut self) -> Result<(), String> {
-        let entries = available()?;
-        if self
-            .library
-            .iter()
-            .map(|v| &v.id)
-            .eq(entries.iter().map(|v| &v.0))
+        let files = catalog_files()?;
+        if !self.library.is_empty()
+            && files == self.library_files
+            && files.iter().all(|f| f.2.is_some())
         {
             return Ok(());
         }
+        let entries = catalog(&files);
+        self.library_files = files;
         let ids: Vec<_> = entries.iter().map(|v| v.0.clone()).collect();
         let (send, recv) = std::sync::mpsc::channel();
         self.covers = Some(recv);
@@ -1303,6 +1330,7 @@ impl Panel {
         }
     }
     pub unsafe fn motion_tick(&mut self) {
+        let animated = self.motion.is_some();
         if self
             .motion
             .is_some_and(|(t, _)| t.elapsed().as_millis() >= 180)
@@ -1325,7 +1353,9 @@ impl Panel {
             }
             _ => {}
         }
-        self.invalidate()
+        if animated || self.notice.is_none() {
+            self.invalidate()
+        }
     }
     fn set_page(&mut self, p: u8) {
         let p = p.min(NAV_ITEMS.len() as u8 - 1);
@@ -3589,7 +3619,7 @@ impl Panel {
             DT_LEFT,
         );
         let desc = if let Some(f) = &self.snap.forecast {
-            let age = chrono::Utc::now().timestamp().saturating_sub(f.at).max(0) / 60;
+            let age = self.snap.forecast_age;
             format!(
                 "{:.0}°  {}     ·    {} 分钟前更新",
                 f.temp,
@@ -4107,6 +4137,29 @@ impl Panel {
         let y = card.bottom() + s(26.);
         let ww = (w - s(18.)) * 0.5;
         let xx = x + ww + s(18.);
+        self.paint_section_title(cv, "桌面天气交互", x, y, w);
+        let top = y + s(42.);
+        let row = s(94.);
+        for l in [x, xx] {
+            self.paint_card(cv, l, top, ww, row, s);
+        }
+        self.paint_row(
+            cv,
+            BoxF::new(x, top, ww, row),
+            Icon::Weather,
+            "桌面图标天气",
+            "雨雪和霜露沿图标边缘显现",
+            Some((351, self.snap.icon_weather)),
+        );
+        self.paint_row(
+            cv,
+            BoxF::new(xx, top, ww, row),
+            Icon::Monitor,
+            "任务栏天气",
+            "任务栏在侧边时，特效移至屏幕底边",
+            Some((352, self.snap.taskbar_weather)),
+        );
+        let y = top + row + s(26.);
         self.paint_section_title(cv, "系统偏好", x, y, ww);
         self.paint_section_title(cv, "关于与更新", xx, y, ww);
         self.link(
@@ -4117,7 +4170,6 @@ impl Panel {
             DT_RIGHT,
         );
         let top = y + s(42.);
-        let row = s(94.);
         for l in [x, xx] {
             self.paint_card(cv, l, top, ww, row * 2., s);
             cv.fill_rect(l + s(20.), top + row, ww - s(40.), 1., BORDER, 1.);
@@ -4203,6 +4255,7 @@ impl Panel {
             .enumerate()
             .filter(|(i, screen)| {
                 *i != selected
+                    && screen.gpu.device_key() != draft.device
                     && pack::same_scene(&next.scene(&screen.mon.id).package, &draft.scene.package)
                     && (draft.import.is_some()
                         || next.scene(&screen.mon.id).package != cfg.scene(&screen.mon.id).package)
@@ -4244,14 +4297,20 @@ impl Panel {
         let current = self.prepared_preview.clone().ok_or("场景资源尚未准备")?;
         let mut next = cfg.clone();
         *next.edit(&list[selected].mon.id) = draft.scene.clone();
-        prepared.push((selected, current));
+        prepared.push((selected, current.clone()));
         for (i, screen) in list.iter().enumerate() {
             let key = &next.scene(&screen.mon.id).package;
             if (key != &cfg.scene(&screen.mon.id).package
                 || draft.import.is_some() && pack::same_scene(key, &draft.scene.package))
                 && !prepared.iter().any(|(j, _)| *j == i)
             {
-                return Err("显示器配置已更改，请重新预览".into());
+                if screen.gpu.device_key() == draft.device
+                    && pack::same_scene(key, &draft.scene.package)
+                {
+                    prepared.push((i, current.clone()));
+                } else {
+                    return Err("显示器配置已更改，请重新预览".into());
+                }
             }
         }
         let install = if let Some(data) = draft.import.as_deref() {
@@ -4385,18 +4444,34 @@ impl Panel {
         }
 
         // Prepare every affected GPU before changing any file or live screen.
-        let mut prepared = Vec::new();
+        let mut prepared: Vec<(usize, PreparedScene)> = Vec::new();
         for (i, screen) in list.iter().enumerate() {
             let key = &next.scene(&screen.mon.id).package;
-            let scene = if let Some(remove_id) = &remove
+            let forced = remove
+                .as_ref()
+                .is_some_and(|id| pack::same_scene(key, id) && pack::builtin(id).is_some());
+            if !forced && key == &cfg.scene(&screen.mon.id).package {
+                continue;
+            }
+            let shared = prepared.iter().find(|(other, _)| {
+                screen.gpu.device_key() == list[*other].gpu.device_key()
+                    && pack::same_scene(key, &next.scene(&list[*other].mon.id).package)
+            });
+            let scene = if let Some((_, scene)) = shared {
+                scene.clone()
+            } else if let Some(remove_id) = &remove
                 && pack::same_scene(key, remove_id)
                 && let Some(b) = pack::builtin(remove_id)
             {
                 prepare_scene(&screen.gpu, b.bytes)?
-            } else if key != &cfg.scene(&screen.mon.id).package {
-                screen.prepare(key)?
+            } else if let Some(peer) = list.iter().find(|other| {
+                other.gpu.scene_resident()
+                    && screen.gpu.device_key() == other.gpu.device_key()
+                    && pack::same_scene(key, &cfg.scene(&other.mon.id).package)
+            }) {
+                (peer.gpu.layers.clone(), peer.thumbs.clone())
             } else {
-                continue;
+                screen.prepare(key)?
             };
             prepared.push((i, scene));
         }
@@ -4463,6 +4538,14 @@ impl Panel {
                             "开启桌面图标天气"
                         } else {
                             "关闭桌面图标天气"
+                        },
+                    ),
+                    (
+                        352,
+                        if cfg.disable_taskbar_weather {
+                            "开启任务栏天气"
+                        } else {
+                            "关闭任务栏天气"
                         },
                     ),
                     (
@@ -4619,6 +4702,11 @@ impl Panel {
             }
             _ => a,
         };
+        if matches!(a, 11 | 23 | 31) {
+            for i in 0..list.len() {
+                wake_device(list, i)?;
+            }
+        }
         if a >= LIBRARY_BASE {
             let Some(item) = self.library.get(a - LIBRARY_BASE) else {
                 return Ok(false);
@@ -4633,6 +4721,7 @@ impl Panel {
             } else {
                 let mut scene = sc;
                 scene.package.clone_from(&item.id);
+                wake_device(list, self.index)?;
                 self.stage(&list[self.index], scene, None)?;
                 self.quick_page = (a - LIBRARY_BASE) / QUICK_COUNT;
                 self.set_page(0);
@@ -4642,6 +4731,7 @@ impl Panel {
         if a >= 402 {
             if let Some(fav) = cfg.favorites.get(a - 402).cloned() {
                 if self.candidate.is_some() || !pack::same_scene(&fav.package, &sc.package) {
+                    wake_device(list, self.index)?;
                     self.stage(&list[self.index], fav.clone(), None)?;
                     if !matches!(self.page, 0 | 2) {
                         self.set_page(2)
@@ -4699,7 +4789,7 @@ impl Panel {
             *cfg.edit(&id) = next;
             return Ok(true);
         }
-        if matches!(a, 3 | 35 | 348..=350) {
+        if matches!(a, 3 | 35 | 348..=352) {
             self.animate(HitId::Cmd(a))
         }
 
@@ -4780,6 +4870,7 @@ impl Panel {
             }
 
             22 => {
+                wake_device(list, self.index)?;
                 self.import(&list[self.index], sc)?;
                 return Ok(false);
             }
@@ -4875,6 +4966,7 @@ impl Panel {
             348 => cfg.battery_full = !cfg.battery_full,
             350 => cfg.disable_accent_sync = !cfg.disable_accent_sync,
             351 => cfg.disable_icon_weather = !cfg.disable_icon_weather,
+            352 => cfg.disable_taskbar_weather = !cfg.disable_taskbar_weather,
             400 => {
                 if !cfg.favorites.contains(&sc) {
                     self.notify("已添加到我的收藏");
@@ -5079,6 +5171,9 @@ mod tests {
             let hdc = GetDC(hwnd);
             panel.set_page(1);
             panel.status(&cfg, &list, false);
+            assert!(!panel.status(&cfg, &list, false));
+            assert!(panel.status(&cfg, &list, true));
+            assert!(panel.status(&cfg, &list, false));
             let cv = panel.render(hdc).unwrap();
             for i in 0..3 {
                 assert!(
@@ -5284,6 +5379,16 @@ mod tests {
     #[test]
     #[ignore = "Actual hidden two-device D3D windows and isolated settings required"]
     fn async_copy_mode_and_frozen_last_frame() {
+        copy_mode(false);
+    }
+
+    #[test]
+    #[ignore = "Hidden shared D3D device and isolated settings required"]
+    fn shared_copy_mode_and_frozen_last_frame() {
+        copy_mode(true);
+    }
+
+    fn copy_mode(shared: bool) {
         let root = std::env::var_os("ATMOSPHERE_QA_BUILTINS_ROOT").unwrap();
         assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
         assert!(std::path::PathBuf::from(root).ends_with("switch-two-devices-sandbox"));
@@ -5313,39 +5418,41 @@ mod tests {
                 )
             };
             let hwnd = window(1096, 674);
-            let mut list: Vec<Screen> = [(960, 540), (1720, 720)]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (w, h))| {
-                    let hwnd = window(w, h);
-                    assert!(!hwnd.is_null());
-                    let mut screen = Screen {
-                        h: hwnd,
-                        mon: Monitor {
-                            rect: RECT {
-                                left: 0,
-                                top: 0,
-                                right: w,
-                                bottom: h,
-                            },
-                            id: format!("qa-{i}"),
+            let mut list: Vec<Screen> = Vec::new();
+            for (i, (w, h)) in [(960, 540), (1720, 720)].into_iter().enumerate() {
+                let hwnd = window(w, h);
+                assert!(!hwnd.is_null());
+                let peer = list.first().filter(|_| shared);
+                let mut screen = Screen {
+                    h: hwnd,
+                    mon: Monitor {
+                        rect: RECT {
+                            left: 0,
+                            top: 0,
+                            right: w,
+                            bottom: h,
                         },
-                        gpu: gpu::Renderer::new(hwnd, w as _, h as _).unwrap(),
-                        thumbs: Rc::default(),
-                        layers_changed: false,
-                        frames: 0,
-                        t: 0.,
-                        last: None,
-                        quiet_since: None,
-                        restore_retry: None,
-                        reason: "QA frozen".into(),
-                        sim: Simulation::default(),
-                    };
-                    let s = screen.prepare("").unwrap();
-                    screen.apply(s);
-                    screen
-                })
-                .collect();
+                        id: format!("qa-{i}"),
+                    },
+                    gpu: gpu::Renderer::for_screen(hwnd, w as _, h as _, peer.map(|p| &p.gpu))
+                        .unwrap(),
+                    thumbs: Rc::default(),
+                    layers_changed: false,
+                    frames: 0,
+                    t: 0.,
+                    last: None,
+                    quiet_since: None,
+                    restore_retry: None,
+                    reason: "QA frozen".into(),
+                    sim: Simulation::default(),
+                };
+                let scene = match peer {
+                    Some(p) => (p.gpu.layers.clone(), p.thumbs.clone()),
+                    None => screen.prepare("").unwrap(),
+                };
+                screen.apply(scene);
+                list.push(screen);
+            }
             let mut cfg = Config {
                 fps: 60,
                 scale: 100,
@@ -5360,7 +5467,7 @@ mod tests {
             params[22] = -1.;
             list[1].gpu.draw(params, false).unwrap();
             let old_frame = list[1].gpu.capture_rgba8().unwrap();
-            assert_ne!(list[0].gpu.device_key(), list[1].gpu.device_key());
+            assert_eq!(list[0].gpu.device_key() == list[1].gpu.device_key(), shared);
             let mut panel = Panel::new(hwnd);
             panel.refresh(&list[0]);
             panel.reload_library().unwrap();
@@ -5375,9 +5482,9 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(8))
             }
             let key = panel.preview.as_ref().unwrap().texture_key();
-            panel.command(23, &mut cfg, &mut list, &mut paused).unwrap();
-            assert!(panel.is_applying());
             let start = Instant::now();
+            panel.command(23, &mut cfg, &mut list, &mut paused).unwrap();
+            assert_eq!(panel.is_applying(), !shared);
             let mut max = 0.0f64;
             while panel.load_pending() {
                 let t = Instant::now();
@@ -5393,21 +5500,58 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_secs(30));
                 std::thread::sleep(Duration::from_millis(8));
             }
+            let applied_ms = start.elapsed().as_secs_f64() * 1000.;
             assert_eq!(cfg.common.package, "alpine-meadow");
             assert!(
                 list.iter()
                     .all(|s| s.gpu.layers.name == "雪山草甸" && s.gpu.layers.depth.is_some())
             );
             assert_eq!(list[0].gpu.texture_key(), key);
-            assert_ne!(list[0].gpu.texture_key(), list[1].gpu.texture_key());
+            assert_eq!(
+                list[1].gpu.texture_key() == list[0].gpu.texture_key(),
+                shared
+            );
             // Applying the new scene did not draw/present on the frozen viewport.
             assert_eq!(list[1].gpu.capture_rgba8().unwrap(), old_frame);
             list[1].gpu.draw(params, false).unwrap();
             assert_ne!(list[1].gpu.capture_rgba8().unwrap(), old_frame);
             println!(
-                "two independent devices atomic apply {:.2}ms max UI poll {max:.3}ms, frozen backbuffer exactly retained",
-                start.elapsed().as_secs_f64() * 1000.
+                "shared={shared} atomic apply {:.2}ms max UI poll {max:.3}ms, frozen backbuffer exactly retained",
+                applied_ms
             );
+            if shared {
+                // Compare to the next uninterrupted frame, not the previous
+                // frame: weather can advance even on its first zero-dt tick.
+                let frozen = list[1].gpu.capture_rgba8().unwrap();
+                let mut next = params;
+                next[2] += 1. / 60.;
+                list[1].gpu.draw(next, false).unwrap();
+                let expected = list[1].gpu.capture_rgba8().unwrap();
+                list[1].gpu.reset_weather_for_scene();
+                list[1].gpu.draw(params, false).unwrap();
+                assert!(list[1].gpu.capture_rgba8().unwrap() == frozen);
+                list[1].gpu.park_scene();
+                let h = list[1].h;
+                assert!(list[1].gpu.sleep(h));
+                list[0].gpu.draw(params, false).unwrap();
+                assert_eq!(list[0].gpu.texture_key(), key);
+                wake_device(&mut list, 1).unwrap();
+                let mut wake = WakeLoad::new(1, &list[1], cfg.common.package.clone(), &panel);
+                let timer = Instant::now();
+                loop {
+                    if let Some(scene) = wake.poll(&list).unwrap() {
+                        list[1].restore(scene);
+                        break;
+                    }
+                    assert!(timer.elapsed() < Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                assert_eq!(list[1].gpu.texture_key(), key);
+                assert!(list[1].gpu.has_still());
+                list[1].gpu.draw(next, false).unwrap();
+                assert!(!list[1].gpu.has_still());
+                assert!(list[1].gpu.capture_rgba8().unwrap() == expected);
+            }
             drop(panel);
             DestroyWindow(hwnd);
         }
