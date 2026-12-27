@@ -1,4 +1,6 @@
 use std::f32::consts::TAU;
+pub(crate) mod taskbar;
+use crate::icon_snow::Field;
 #[derive(Default)]
 struct Random(u32);
 impl Random {
@@ -182,6 +184,159 @@ impl Drop {
 }
 type Sprite = [f32; 8];
 
+const NEAR_RAIN_RANK: f32 = 0.74;
+
+// Always yield a slot for each emitter, including those behind the desktop.
+// This keeps swept contacts tied to their own prior tip across depth changes.
+fn desktop_particles<'a>(
+    batch: &'a mut [Sprite],
+    depths: &'a [f32],
+    near_end: Option<f32>,
+    rain_rank: &'a [f32],
+    leaf_layers: &'a [u8],
+) -> impl Iterator<Item = (usize, &'a mut Sprite, [f32; 2], bool)> {
+    let mut rain = rain_rank.iter();
+    let mut foliage = leaf_layers.iter();
+    batch.iter_mut().enumerate().filter_map(move |(idx, s)| {
+        let (tip, optical) = match s[5] as i32 {
+            -1 => (
+                rain_tip(s),
+                rain.next().is_some_and(|&d| d > NEAR_RAIN_RANK),
+            ),
+            -2 | -3 => ([s[0], s[1] + s[3] * 0.32], s[5] == -3.),
+            -9 | -10 => ([s[0], s[1] + s[3] * 0.30], foliage.next() == Some(&2)),
+            _ => return None,
+        };
+        let near = match near_end {
+            Some(end) => depths.get(idx).is_some_and(|&z| z > 0. && z < end),
+            None => optical,
+        };
+        Some((idx, s, tip, near))
+    })
+}
+
+#[test]
+fn desktop_particles_use_projected_depth_before_optical_class() {
+    let mut batch = [-1., -1., -2., -3., -9., -10., -9., -10., -5.].map(|tile| {
+        let mut s = [0.; 8];
+        s[5] = tile;
+        s
+    });
+    let mut flags = |z: &[f32], end| {
+        desktop_particles(&mut batch, z, end, &[0.74, 0.75], &[0, 2, 2, 1])
+            .map(|(_, _, _, near)| near)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        flags(&[], None),
+        [false, true, false, true, false, true, true, false]
+    );
+    assert_eq!(flags(&[0.29; 9], Some(0.30)), [true; 8]);
+    assert_eq!(
+        flags(&[0.30, 0.65, 0., -1., 0.4, 0.5], Some(0.30)),
+        [false; 8]
+    );
+}
+
+// Desktop rain uses the same trajectories on CPU icon layers and GPU edges.
+pub(crate) struct RainHit {
+    pub x: f32,
+    pub age: f32,
+    strength: f32,
+}
+
+impl RainHit {
+    pub fn new(x: f32, kind: usize) -> Self {
+        let speed = match kind {
+            5 | 13 => 0.77,
+            7 | 8 => 1.12,
+            _ => 1.,
+        };
+        Self {
+            x,
+            age: 0.,
+            strength: speed * (0.85 + 0.3 * depth_jitter(x.to_bits() as usize, 4)),
+        }
+    }
+
+    pub fn advance(&mut self, dt: f32) -> bool {
+        self.age += dt;
+        self.age < 1.15
+    }
+
+    pub fn splash(&self, surface: f32, mut emit: impl FnMut(Sprite)) {
+        let t = self.age;
+        let seed = self.x.to_bits() as usize;
+        let power = self.strength;
+        // The impact flattens into an asymmetric glint that stays on the edge.
+        let spread = 1. - (1. - t / 0.14).max(0.).powi(3);
+        let flash = (1. - t / 0.16).max(0.);
+        let drift = (depth_jitter(seed, 5) - 0.5) * spread * 5.;
+        let width = (4. + 12. * spread) * power * (1. - t * 0.38);
+        let alpha = (0.40 * (1. - t / 1.15) + 0.48 * flash) * power;
+        emit([
+            self.x + drift,
+            surface - 0.72,
+            width,
+            2.1 + flash * 2.,
+            0.,
+            -16.,
+            alpha.min(1.),
+            surface,
+        ]);
+        self.spray(surface, emit);
+    }
+
+    // Curved icon rims supply their own contact highlight instead of the
+    // straight wet mark used by the taskbar.
+    pub fn spray(&self, surface: f32, mut emit: impl FnMut(Sprite)) {
+        let t = self.age;
+        if t > 0.36 {
+            return;
+        }
+        let seed = self.x.to_bits() as usize;
+        let power = self.strength;
+        let flash = (1. - t / 0.16).max(0.);
+        // A small fan of jets separates into individual streaks. Orient each
+        // streak along its velocity and retire it as it meets the edge again.
+        for i in 0..if power > 1. { 4 } else { 3 } {
+            let age = t - i as f32 * 0.009;
+            if age < 0. {
+                continue;
+            }
+            let side = if i % 2 == 0 { -1. } else { 1. };
+            let vx = side * (17. + 40. * depth_jitter(seed, 6 + i)) * power;
+            let up = (52. + 63. * depth_jitter(seed, 10 + i)) * power;
+            let fraction = age * 440. / up;
+            if fraction >= 1. {
+                continue;
+            }
+            let vy = 880. * age - up;
+            let x = self.x + vx * (age + 0.015);
+            let y = surface - 1. - age * (up - 440. * age);
+            let length = 2.1 + vx.hypot(vy) * (0.014 + flash * 0.028);
+            let opacity = (0.84 - 0.52 * fraction) * (1. - fraction.powi(4));
+            emit([
+                x,
+                y,
+                length,
+                1.75 + 0.6 * power,
+                vy.atan2(vx),
+                -16.,
+                opacity,
+                surface,
+            ]);
+        }
+    }
+}
+
+fn rain_tip(s: &Sprite) -> [f32; 2] {
+    [
+        s[0] - s[4].sin() * s[3] * 0.5,
+        s[1] + s[4].cos() * s[3] * 0.5,
+    ]
+}
+
 fn depth_jitter(i: usize, group: usize) -> f32 {
     let mut x = (i as u32)
         .wrapping_mul(0x9e3779b9)
@@ -315,9 +470,8 @@ impl Distribution<'_> {
                 // Existing size/velocity quantile authored by the weather generator.
                 // Keep the foreground cohort, width, opacity and velocity exactly.
                 // Redistribute distant visual weight out of the middle cohort.
-                let near = 0.74;
                 let mid = if self.spatial { 0.52 } else { 0.40 };
-                if d > near {
+                if d > NEAR_RAIN_RANK {
                     2.8 + 3.0 * j
                 } else if d > mid {
                     8. + 20. * j
@@ -1047,6 +1201,8 @@ pub struct Weather {
     snow: Vec<[f32; 10]>,
     fog: Vec<Sprite>,
     splashes: Vec<Sprite>,
+    taskbar: Option<taskbar::Edge>,
+    pub(crate) icons: Field,
     lights: Vec<Sprite>,
     leaves: Vec<[f32; 12]>,
     next_flash: f32,
@@ -1078,6 +1234,25 @@ pub struct Weather {
     active_count: usize,
 }
 impl Weather {
+    #[cfg(test)]
+    pub(crate) fn taskbar_snow_depth(&self) -> f32 {
+        self.taskbar.as_ref().unwrap().mean_depth()
+    }
+    /// Local viewport units, matching the particle projection, never render-target pixels.
+    pub fn set_taskbar_top(&mut self, top: Option<f32>) {
+        match (&mut self.taskbar, top) {
+            (Some(edge), Some(y)) if edge.top != y => {
+                // Accumulation, wet traces and resting leaves are edge-relative.
+                // Discard just the crossings from the previous position.
+                edge.top = y;
+                edge.reset_flights();
+            }
+            (None, Some(y)) => self.taskbar = Some(taskbar::Edge::new(y)),
+            (_, None) => self.taskbar = None,
+            _ => {}
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn qa_seed(&mut self, seed: u32) {
         self.seed_override = seed;
@@ -1137,6 +1312,10 @@ impl Weather {
             self.depth_identity = depth_identity;
             if scene_changed {
                 // No transformed previous sprite may survive a different scene.
+                self.icons = std::mem::take(&mut self.icons).reset_flights();
+                if let Some(bar) = &mut self.taskbar {
+                    bar.reset_flights();
+                }
                 self.depths.clear();
                 self.batch.clear();
                 self.active_count = 0;
@@ -1153,7 +1332,13 @@ impl Weather {
         }
         let frame = self.update(p, viewport);
         self.depths.clear();
-        let distribution = self.distribution_v2.then(|| Distribution {
+        // Flat scenes have only 5–22 native foreground flakes. Use the same
+        // optical foreground allocation as depth scenes for desktop interaction.
+        let flat_desktop = !mode
+            && !self.distribution_v2
+            && !self.snow.is_empty()
+            && (self.taskbar.is_some() || !self.icons.is_empty());
+        let distribution = (self.distribution_v2 || flat_desktop).then(|| Distribution {
             leaf_size_v21: self.leaf_size_v21,
             spatial: self.spatial_distribution && mode,
             perceptual: self.perceptual_density,
@@ -1186,8 +1371,15 @@ impl Weather {
                 .filter(|&&z| z == 1)
                 .count(),
         });
+        let dt = (p[2] - old_time).clamp(0., crate::MAX_STEP);
+        let mut near_end = None;
         if let Some(map) = map {
-            let dt = (p[2] - old_time).clamp(0., crate::MAX_STEP);
+            let scale = if self.scene_scale.is_finite() && self.scene_scale > 0. {
+                self.scene_scale
+            } else {
+                map.particle_scale()
+            };
+            near_end = Some(map.encode_z(6. * scale));
             self.surface.apply(
                 map,
                 &mut self.batch[..self.active_count],
@@ -1197,7 +1389,7 @@ impl Weather {
                 distribution.as_ref(),
                 contact_anchor.is_some(),
                 secondary,
-                self.scene_scale,
+                scale,
                 if self.scene_far_start.is_finite() && self.scene_far_start >= 30. {
                     self.scene_far_start
                 } else {
@@ -1219,17 +1411,57 @@ impl Weather {
                 &mut self.depths[..self.active_count],
                 &self.ambient_slots,
                 viewport,
-                (
-                    p[2],
-                    if self.scene_scale.is_finite() && self.scene_scale > 0. {
-                        self.scene_scale
-                    } else {
-                        map.particle_scale()
-                    },
-                ),
+                (p[2], scale),
             );
             self.surface
                 .draw_ripples(map, viewport, dt, &mut self.batch, &mut self.depths);
+        } else if let (Some(mix), Some(d)) = (
+            optical_snow.or(flat_desktop.then_some(0.)),
+            distribution.as_ref(),
+        ) {
+            for (i, s) in self
+                .batch
+                .iter_mut()
+                .take(self.active_count)
+                .filter(|s| matches!(s[5] as i32, -2 | -3))
+                .enumerate()
+            {
+                d.optical_snow(i, s, mix.clamp(0., 1.));
+            }
+        }
+        // Screen-space collisions need the final projected positions, while
+        // each emitter still has a stable index within its original group.
+        if !self.icons.is_empty() {
+            self.icons.advance(p, dt);
+            for (slot, (idx, s, tip, near)) in desktop_particles(
+                &mut self.batch[..self.active_count],
+                &self.depths,
+                near_end,
+                &self.rain_rank,
+                &self.leaf_layers,
+            )
+            .enumerate()
+            {
+                if matches!(s[5], -9. | -10.) {
+                    continue; // Petals and leaves currently rest only on the taskbar.
+                }
+                let visible = |hit| {
+                    let uv = crate::depth::DepthMap::screen_to_uv(hit, viewport);
+                    let hidden =
+                        |m: &crate::depth::DepthMap| taskbar::hidden_at(m, uv, self.depths[idx]);
+                    !map.is_some_and(hidden) || secondary.is_some_and(|m| !hidden(m))
+                };
+                // Track every emitter even when it leaves the foreground.
+                if self.icons.collide(slot, tip, near && s[6] > 0., visible) && near {
+                    s[6] = 0.;
+                }
+            }
+        }
+        if let Some(mut bar) = self.taskbar.take() {
+            bar.update(self, p, viewport, dt, (map, secondary), near_end);
+            self.taskbar = Some(bar);
+        }
+        if map.is_some() {
             // Additional far/mid sprites are appended for stable simulation
             // slot identity. Draw them before their respective original group,
             // so they cannot visually paint over the original near cohort.
@@ -1259,16 +1491,6 @@ impl Weather {
                 }
             }
             self.depth_enabled = true;
-        } else if let (Some(mix), Some(d)) = (optical_snow, distribution.as_ref()) {
-            for (i, s) in self
-                .batch
-                .iter_mut()
-                .take(self.active_count)
-                .filter(|s| matches!(s[5] as i32, -2 | -3))
-                .enumerate()
-            {
-                d.optical_snow(i, s, mix.clamp(0., 1.));
-            }
         }
         frame
     }
@@ -1358,6 +1580,11 @@ impl Weather {
                 extra_rng: Random(0x4593d27a),
                 drops,
                 children,
+                icons: std::mem::take(&mut self.icons).reset_flights(),
+                taskbar: self.taskbar.take().map(|mut bar| {
+                    bar.reset_flights();
+                    bar
+                }),
                 distribution_v2: self.distribution_v2,
                 leaf_size_v21: self.leaf_size_v21,
                 depth_enabled: self.depth_enabled,
@@ -2035,7 +2262,14 @@ impl Weather {
                 }
                 let dy = if extra { er() } else { r() };
                 d[1] = -30. - dy * if sleet { 60. } else { 80. };
-                d[0] = (if extra { er() } else { r() }) * w;
+                let spawn = if extra { er() } else { r() };
+                // Sample the whole wrap interval. Starting at x=0 leaves an
+                // upwind gap across the first column of desktop icons.
+                d[0] = if !self.icons.is_empty() && self.rain_rank[i] > NEAR_RAIN_RANK && !extra {
+                    spawn * (w + 80.) - 40.
+                } else {
+                    spawn * w
+                };
             }
             if d[0] > w + 40. {
                 d[0] = -40.
@@ -2058,7 +2292,7 @@ impl Weather {
             if d[2] >= d[7] || d[6] < 0.015 {
                 return false;
             }
-            if !self.depth_enabled {
+            if !self.depth_enabled && self.taskbar.is_none() {
                 out.push([d[0], d[1], 2. * d[2], 0.64 * d[2], 0., -5., d[6], 0.]);
             }
             true

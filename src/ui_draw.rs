@@ -16,7 +16,7 @@ use windows::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON},
+    UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON, ULW_ALPHA, UpdateLayeredWindow},
 };
 
 // 晴空 · light settings palette
@@ -455,6 +455,33 @@ impl Canvas {
     }
     pub unsafe fn blit(&self, target: HDC) {
         BitBlt(target, 0, 0, self.w, self.h, self.dc, 0, 0, SRCCOPY);
+    }
+
+    // Layered child windows expect premultiplied BGRA, unlike the opaque panel.
+    pub unsafe fn present_alpha(&mut self, hwnd: HWND, pixels: &[u32]) -> bool {
+        assert_eq!(pixels.len(), (self.w * self.h) as usize);
+        self.flush();
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.bits, pixels.len());
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        UpdateLayeredWindow(
+            hwnd,
+            null_mut(),
+            std::ptr::null(),
+            &SIZE {
+                cx: self.w,
+                cy: self.h,
+            },
+            self.dc,
+            &POINT::default(),
+            0,
+            &blend,
+            ULW_ALPHA,
+        ) != 0
     }
 
     #[inline(always)]

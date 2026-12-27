@@ -131,6 +131,7 @@ pub struct Config {
     pub scale: u32,
     pub battery_full: bool,
     pub disable_accent_sync: bool,
+    pub disable_icon_weather: bool,
     pub disable_update_check: bool,
 }
 pub fn path(file: &str) -> PathBuf {

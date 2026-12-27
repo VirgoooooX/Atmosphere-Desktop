@@ -5,6 +5,7 @@ mod depth;
 mod desktop;
 #[cfg(test)]
 mod distribution_qa;
+mod icon_snow;
 mod model;
 mod moon;
 mod particles;
@@ -633,6 +634,7 @@ unsafe fn run(
     SetWindowLongPtrW(h, GWLP_USERDATA, (&mut *panel as *mut ui::Panel) as isize);
     let _guard = UserDataGuard(h);
     let mut list = screens(&mut cfg)?;
+    let mut icons = None;
     let mut accent = if diagnostic || cfg.disable_accent_sync {
         None
     } else {
@@ -740,6 +742,7 @@ unsafe fn run(
                 .map(|s| (s.mon.id.clone(), s.sim.clone()))
                 .collect::<std::collections::BTreeMap<_, _>>();
             wake_load = None;
+            icons = None;
             list.clear();
             for _ in 0..10 {
                 if let Ok(v) = screens(&mut cfg) {
@@ -780,15 +783,32 @@ unsafe fn run(
                 _ => {}
             }
         }
-        if now >= check
+        let scan_desktop = now >= check
             || (DIRTY.load(Relaxed) != 0
-                && now.duration_since(last_scan) >= Duration::from_millis(40))
-        {
+                && now.duration_since(last_scan) >= Duration::from_millis(40));
+        if scan_desktop {
             GetSystemPowerStatus(&mut power);
             DIRTY.store(0, Relaxed);
             blocker = foreground_bounds();
             last_scan = now;
             check = now + Duration::from_millis(750);
+        }
+        let mut next = check;
+        if cfg.disable_icon_weather {
+            if icons.take().is_some() {
+                for screen in &mut list {
+                    *screen.gpu.icons() = Default::default();
+                }
+            }
+        } else if !diagnostic {
+            if icons.is_none() && scan_desktop {
+                icons = icon_snow::Tracker::new();
+            }
+            if let Some(tracker) = &mut icons
+                && let Some(deadline) = tracker.sync(&mut list, now)
+            {
+                next = next.min(deadline);
+            }
         }
 
         let interval = Duration::from_secs_f64(
@@ -798,7 +818,6 @@ unsafe fn run(
                 cfg.fps as f64
             },
         );
-        let mut next = check;
         let mut active = false;
         let mut weather_needed = false;
         if prev_mode != cfg.independent {
@@ -854,6 +873,10 @@ unsafe fn run(
             if frozen || !resident {
                 s.last = None;
                 continue;
+            }
+            if scan_desktop || s.last.is_none() || s.layers_changed {
+                s.gpu
+                    .set_taskbar_top(taskbar_top(s.mon.rect, s.gpu.viewport[1]));
             }
             let scene = cfg.scene(&s.mon.id);
             active = true;
@@ -917,6 +940,7 @@ unsafe fn run(
                     break;
                 }
             }
+            s.gpu.icons().present();
             s.frames += 1;
             s.last = Some(now);
             next = next.min(now + interval);
@@ -1149,6 +1173,7 @@ unsafe fn app() -> Result<(), String> {
         "" | "--version"
             | "--licenses"
             | "--probe"
+            | "--icon-probe"
             | "--diagnostic"
             | "--dev"
             | "--update-restarted"
@@ -1169,6 +1194,9 @@ unsafe fn app() -> Result<(), String> {
         return Ok(());
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    if arg == "--icon-probe" {
+        return icon_snow::probe();
+    }
     let name = w("AtmosphereDesktopController");
     let mutex = CreateMutexW(null(), 0, name.as_ptr());
     if mutex.is_null() {
@@ -1320,7 +1348,9 @@ fn main() {
     unsafe {
         if let Err(e) = app() {
             eprintln!("{e}");
-            if !std::env::args_os().any(|a| a == "--probe" || a == "--update-restarted") {
+            if !std::env::args_os()
+                .any(|a| a == "--probe" || a == "--icon-probe" || a == "--update-restarted")
+            {
                 alert(&e)
             }
             std::process::exit(1)

@@ -377,9 +377,18 @@ impl Renderer {
             size: [width as _, height as _],
         })
     }
+    pub fn set_taskbar_top(&mut self, top: Option<f32>) {
+        self.weather.set_taskbar_top(top);
+    }
+    pub(crate) fn icons(&mut self) -> &mut crate::icon_snow::Field {
+        &mut self.weather.icons
+    }
     // Scene contacts are tied to geometry; never carry them to a different scene.
     pub fn reset_weather_for_scene(&mut self) {
+        let icons = std::mem::take(&mut self.weather.icons);
         self.weather = Default::default();
+        self.weather.icons = icons.reset_flights();
+        self.weather.icons.reset_snow();
         // Bound old SRVs otherwise retain full prior scenes indefinitely when a
         // monitor is frozen. Unbinding changes only pipeline state, not its last
         // presented buffer; every draw binds its own layers again.
@@ -983,6 +992,149 @@ impl Drop for Renderer {
             self.ctx.PSSetShaderResources(0, Some(&self.layers.views));
             self.ctx.PSSetShaderResources(22, Some(&[None, None]));
         }
+    }
+}
+
+#[test]
+#[ignore = "Hidden D3D11 render of bottom taskbar contacts on all built-in scenes"]
+fn rendered_taskbar_weather() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let qa = std::env::var_os("ATMOSPHERE_DEPTH_QA_DIR").map(std::path::PathBuf::from);
+        for mon in crate::monitors() {
+            let height = (mon.rect.bottom - mon.rect.top) as f32;
+            println!(
+                "{} taskbar {:?}",
+                mon.id,
+                crate::taskbar_top(mon.rect, height)
+            );
+        }
+        let (w, h) = (3440, 1440);
+        let bar = 1392.;
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let mut r = Renderer::new(hwnd, w as _, h as _).unwrap();
+        for scene in &pack::BUILTINS {
+            r.layers = r.prepare_layers(scene.bytes, |_, _, _, _| {}).unwrap();
+            for (mode, steps, top) in [
+                ("rain", 60, bar),
+                ("snow", 450, bar),
+                ("rain", 60, h as f32),
+                ("snow", 450, h as f32),
+            ] {
+                let qa = qa.as_ref().filter(|_| top == bar);
+                r.reset_weather_for_scene();
+                r.set_taskbar_top(Some(top));
+                let mut p = crate::depth_demo_params(mode, 0.);
+                if mode == "snow" {
+                    p[11] = 1.;
+                    p[12] = 12.;
+                    p[13] = 3.;
+                    p[14] = 2.1;
+                    p[27] = 0.08;
+                }
+                let mut splash_frames = 0;
+                for step in 0..=steps {
+                    p[2] = step as f32 / 15.;
+                    r.draw(p, false).unwrap();
+                    if mode == "rain"
+                        && r.weather.batch.iter().enumerate().any(|(i, s)| {
+                            s[5] == -16.
+                                && r.weather.depths.get(i).copied().unwrap_or(-1.) < 0.
+                                && s[7] == top
+                                && s[1] < top - 3.
+                        })
+                    {
+                        splash_frames += 1;
+                    }
+                }
+                let pixels = r.capture_rgba8().unwrap();
+                if let Some(dir) = &qa {
+                    std::fs::write(dir.join(format!("{}-{mode}.rgba", scene.id)), &pixels).unwrap();
+                }
+                if mode == "rain" {
+                    println!("{} y={top} splash frames {splash_frames}/{steps}", scene.id);
+                    assert!(splash_frames > 0);
+                } else {
+                    let mut width = 0.;
+                    for s in r.weather.batch.iter().filter(|s| s[5] == -13.) {
+                        assert!((s[1] + s[3] * 0.5 - top).abs() < 0.01);
+                        width += s[2];
+                    }
+                    println!("{} snow span {width}/{w}", scene.id);
+                    assert!(width > w as f32 * 0.8);
+                }
+                r.set_taskbar_top(None);
+                r.draw(p, false).unwrap();
+                assert!(
+                    !r.weather
+                        .batch
+                        .iter()
+                        .any(|s| matches!(s[5], -13. | -14. | -16.))
+                );
+                if mode == "snow" {
+                    let cleared = r.capture_rgba8().unwrap();
+                    if let Some(dir) = &qa {
+                        std::fs::write(dir.join(format!("{}-plain.rgba", scene.id)), &cleared)
+                            .unwrap();
+                    }
+                    let row = (top as usize - 1) * w as usize * 4;
+                    let band = row..row + w as usize * 4;
+                    let changed = pixels[band.clone()]
+                        .chunks_exact(4)
+                        .zip(cleared[band].chunks_exact(4))
+                        .filter(|(a, b)| a != b)
+                        .count();
+                    println!(
+                        "{} y={top} changed pixels along the edge {changed}/{w}",
+                        scene.id
+                    );
+                    assert!(changed > w as usize / 2);
+                }
+            }
+            for (preset, name) in [(0, "dew"), (10, "frost"), (5, "clear")] {
+                let mut sim = crate::Simulation::default();
+                sim.tick(&crate::Scene::preset(preset), &crate::Config::default(), 0.);
+                r.reset_weather_for_scene();
+                r.set_taskbar_top(Some(bar));
+                r.draw(sim.params, false).unwrap();
+                let pixels = r.capture_rgba8().unwrap();
+                if let Some(dir) = &qa {
+                    std::fs::write(dir.join(format!("{}-{name}.rgba", scene.id)), &pixels).unwrap();
+                }
+                r.reset_weather_for_scene();
+                r.draw(sim.params, false).unwrap();
+                let plain = r.capture_rgba8().unwrap();
+                let edge = bar as usize * w as usize * 4;
+                assert!(pixels[edge..] == plain[edge..]);
+                assert_eq!(pixels == plain, name == "clear", "{} {name}", scene.id);
+                r.set_taskbar_top(Some(h as f32));
+                r.draw(sim.params, false).unwrap();
+                let bottom = r.capture_rgba8().unwrap();
+                let last = (h as usize - 1) * w as usize * 4;
+                assert_eq!(
+                    bottom[last..] == plain[last..],
+                    name == "clear",
+                    "{} {name} bottom",
+                    scene.id
+                );
+            }
+        }
+        drop(r);
+        DestroyWindow(hwnd);
     }
 }
 

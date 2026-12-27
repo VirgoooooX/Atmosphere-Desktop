@@ -387,6 +387,34 @@ float4 spritePS(Vertex v):SV_Target{
  float glass=(kind>=5&&kind<=8) || residue==0 ? 1 : saturate(residue*1.6);
  return float4(col*opacity,opacity*opacity*glass*glassOpacity);
  }
+ // Desktop-edge sprites are already in viewport space. Interpolate the two
+ // adjacent snow heights so adjoining strips meet even at reduced scale.
+ if(tile==-13){
+ float h=lerp(a,k,q.x*.5+.5);
+ float y=(1-q.y)*v.dim.y*.5;
+ float alpha=saturate(.5+(h-y)*size.y/viewport.y)*saturate(h*1.4);
+ float3 snow=lerp(float3(.64,.76,.88),float3(.995,1,1),smoothstep(0,.92,y/max(h,.01)));
+ return float4(snow*lerp(1,.67,night),alpha);
+ }
+ if(tile==-14){
+ float spec=saturate(1-length(q+float2(.32,.35))*2);
+ float rim=smoothstep(.45,.94,r);
+ return float4(lerp(float3(.35,.54,.71),float3(.98,1,1),saturate(spec*2+rim*.8)),a*saturate((1-r)*v.dim.y)*(.38+spec+rim*.45));
+ }
+ if(tile==-15){
+ // Irregular facets of a small frost cluster rooted at the exposed edge.
+ float y=(1-q.y)*.5;
+ float x=q.x-y*(k-.5)*.45;
+ float tips=max(1-abs(x)*2.7,max(.64-abs(x+.5)*1.9,.42+.35*k-abs(x-.48)*2.6));
+ float ice=saturate(.5+(tips-y)*v.dim.y*size.y/viewport.y);
+ return float4(lerp(float3(.65,.81,.96),float3(.97,1,1),saturate(y*1.5)),ice*a);
+ }
+ if(tile==-16){
+ // Desktop spray and its short wet trace stop at the impact surface.
+ clip(k-screen.y*viewport.y);
+ float shade=1-.72*saturate((q.y-.1)*2);
+ return float4(float3(244,249,251)/255*shade,a*saturate((1-dot(q,q))*1.5));
+ }
  // The foreground bokeh is on the separate, full-opacity surface canvas.
  if(tile!=-3&&tile!=-9&&tile!=-10)a*=.92;
  if(tile==-1){

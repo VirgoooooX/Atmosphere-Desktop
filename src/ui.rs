@@ -4458,6 +4458,14 @@ impl Panel {
                     (19, "收藏"),
                     (10, "显示器"),
                     (
+                        351,
+                        if cfg.disable_icon_weather {
+                            "开启桌面图标天气"
+                        } else {
+                            "关闭桌面图标天气"
+                        },
+                    ),
+                    (
                         4,
                         if cfg.always {
                             "仅桌面前台播放"
@@ -4866,6 +4874,7 @@ impl Panel {
             }
             348 => cfg.battery_full = !cfg.battery_full,
             350 => cfg.disable_accent_sync = !cfg.disable_accent_sync,
+            351 => cfg.disable_icon_weather = !cfg.disable_icon_weather,
             400 => {
                 if !cfg.favorites.contains(&sc) {
                     self.notify("已添加到我的收藏");

@@ -104,6 +104,59 @@ pub fn intersects(a: RECT, b: RECT) -> bool {
         && b.left < b.right
         && b.top < b.bottom
 }
+fn bottom_edge(screen: RECT, bar: RECT, viewport_height: f32) -> Option<f32> {
+    // An auto-hidden bar may leave only a narrow activation strip on screen.
+    let height = bar.bottom - bar.top;
+    let width = bar.right - bar.left;
+    // Side bars leave the bottom of the wallpaper exposed. Keep the same
+    // horizontal contact surface, scoped to the monitor that owns this bar.
+    if bar.top == screen.top
+        && bar.bottom == screen.bottom
+        && (8..height).contains(&width)
+        && width < screen.right - screen.left
+        && (bar.left == screen.left || bar.right == screen.right)
+    {
+        return Some(viewport_height);
+    }
+    if bar.left != screen.left
+        || bar.right != screen.right
+        || bar.bottom != screen.bottom
+        || bar.top <= screen.top
+        || height < 8
+        || height >= width
+    {
+        return None;
+    }
+    Some((bar.top - screen.top) as f32 * viewport_height / (screen.bottom - screen.top) as f32)
+}
+
+pub unsafe fn taskbar_top(screen: RECT, viewport_height: f32) -> Option<f32> {
+    // The work area can also be reserved by other programs. Only trust the shell bar itself.
+    for name in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        let mut h = null_mut();
+        loop {
+            h = child(null_mut(), h, name);
+            if h.is_null() {
+                break;
+            }
+            let mut bar = RECT::default();
+            if IsWindowVisible(h) == 0 || IsIconic(h) != 0 || GetWindowRect(h, &mut bar) == 0 {
+                continue;
+            }
+            if let Some(top) = bottom_edge(screen, bar, viewport_height) {
+                let mut cloak = 0u32;
+                if DwmGetWindowAttribute(h, DWMWA_CLOAKED as _, (&mut cloak as *mut u32).cast(), 4)
+                    >= 0
+                    && cloak == 0
+                {
+                    return Some(top);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub unsafe fn foreground_bounds() -> Option<RECT> {
     let h = GetForegroundWindow();
     if h.is_null() || IsWindowVisible(h) == 0 || IsIconic(h) != 0 {
@@ -163,6 +216,65 @@ pub unsafe fn foreground_bounds() -> Option<RECT> {
         return None;
     }
     Some(r)
+}
+#[test]
+fn taskbar_edge_follows_monitor_and_dpi() {
+    let screen = RECT {
+        left: -3440,
+        top: -1440,
+        right: 0,
+        bottom: 0,
+    };
+    let bar = RECT { top: -48, ..screen };
+    assert_eq!(bottom_edge(screen, bar, 1440.), Some(1392.));
+    assert_eq!(bottom_edge(screen, bar, 960.), Some(928.));
+    for side in [
+        RECT {
+            right: -3392,
+            ..screen
+        },
+        RECT {
+            left: -48,
+            ..screen
+        },
+    ] {
+        assert_eq!(bottom_edge(screen, side, 1440.), Some(1440.));
+        assert_eq!(bottom_edge(screen, side, 960.), Some(960.));
+    }
+    for other in [
+        RECT {
+            right: -3438,
+            ..screen
+        },
+        RECT { left: -2, ..screen },
+        RECT {
+            left: 0,
+            right: 48,
+            ..screen
+        },
+        RECT {
+            left: -200,
+            right: -150,
+            ..screen
+        },
+        RECT {
+            bottom: -1392,
+            ..screen
+        },
+        RECT { top: -2, ..bar },
+        RECT {
+            top: -2,
+            bottom: 46,
+            ..bar
+        },
+        RECT {
+            left: 0,
+            right: 3440,
+            ..bar
+        },
+    ] {
+        assert_eq!(bottom_edge(screen, other, 1440.), None);
+    }
 }
 #[test]
 fn pixel() {
