@@ -2,13 +2,13 @@
 
 Windows x64 动态桌面壁纸。一个 EXE 内置山谷林海、灯塔海岸和雪山草甸。固定机位的 4K 场景随季节、昼夜和天气变化。默认按显示器暂停，窗口挡住桌面时保留最后一帧。
 
-**[下载 v0.6.1](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/v0.6.1)**（私有仓库，需要读取权限） · [版本变化](CHANGELOG.md) · [验收与限制](docs/validation.md) · [内部开发指南](docs/development.md)
+**[下载 v0.7.0](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/v0.7.0)**（私有仓库，需要读取权限） · [版本变化](CHANGELOG.md) · [验收与限制](docs/validation.md) · [内部开发指南](docs/development.md)
 
 目标平台为 Windows 10 / 11 x64，使用 Direct3D 11。主要实测环境为 Windows 11 单屏。Windows 10、物理多屏、混合 DPI 和系统休眠恢复仍待实机验收。
 
 ## 第一次使用
 
-1. 从同一发布页下载 `Atmosphere-v0.6.1-windows-x64.exe` 和 `.exe.sha256`。用 PowerShell 执行 `Get-FileHash .\Atmosphere-v0.6.1-windows-x64.exe -Algorithm SHA256`，与校验文件及[发布记录](docs/validation.md#正式发布核对)比对。程序尚未做 Authenticode 签名。
+1. 从同一发布页下载 `Atmosphere-v0.7.0-windows-x64.exe` 和 `.exe.sha256`。用 PowerShell 执行 `Get-FileHash .\Atmosphere-v0.7.0-windows-x64.exe -Algorithm SHA256`，与校验文件及[发布记录](docs/validation.md#正式发布核对)比对。程序尚未做 Authenticode 签名。
 2. 将 EXE 放在当前用户可写的固定目录，双击启动。默认显示山谷林海，使用本地时间和离线模拟天气。无需安装 Blender 或下载场景。
 3. 左键单击托盘图标或再次运行程序打开设置。关闭窗口会停止预览，壁纸继续运行。右键托盘可暂停、继续、切换播放策略或退出。雨雪只在图标接触处显现。底部任务栏的顶边也会接住雨雪和花叶，任务栏在左右侧时落点移至屏幕底边。
 
@@ -19,7 +19,7 @@ Windows x64 动态桌面壁纸。一个 EXE 内置山谷林海、灯塔海岸和
 | 我的壁纸 | 查看当前画面，快速切换和预览壁纸 |
 | 壁纸库 | 选择内置场景，导入或移除本地壁纸 |
 | 环境模拟 | 选择实时同步、四季流转、固定场景或完全随机，使用 20 组精选、收藏或单独调整天气和时刻 |
-| 天气与位置 | 搜索城市、查看天气来源或清除城市并离线 |
+| 天气与位置 | 默认跟随场景声明地点，查看实际天气位置；搜索手动城市覆盖，恢复跟随或清除备用城市 |
 | 显示器与播放 | 在多屏间复制或独立配置，选择「遮挡时暂停」或「遮挡时继续」 |
 | 性能与常规 | 调整帧率、渲染比例、电池策略、Windows 主题色联动、开机启动和软件更新 |
 
@@ -37,9 +37,10 @@ Windows x64 动态桌面壁纸。一个 EXE 内置山谷林海、灯塔海岸和
 
 ## 数据与更新
 
-配置、收藏、天气缓存和外部场景安装副本保存在 `%LOCALAPPDATA%\Atmosphere\`。内置场景随 EXE 提供。升级程序会保留本地数据。
+配置、收藏、按地点缓存的天气、可选冻河状态和外部场景安装副本保存在 `%LOCALAPPDATA%\Atmosphere\`。内置场景随 EXE 提供。升级程序会保留本地数据。
 
-- **天气**　搜索时向 Open-Meteo 发送输入的地名，选择城市后使用经纬度和时区获取预报。断网时使用缓存或模拟。清除城市会同时清除所有显示器共用的天气缓存。
+- **天气**　默认跟随场景声明的经纬度和时区，未声明地点的旧场景仍使用原先选择的备用城市。设置「天气与位置」搜索并选择城市可手动覆盖，恢复跟随场景可还原实际地点。独立显示器分别遵循各自场景位置，预报缓存按地点隔离；断网时使用有效缓存或模拟。搜索时向 Open-Meteo 发送输入的地名，不读取设备实际 GPS。
+- **冻河（可选外部场景）**　v0.7.0 支持 Format6 独立液水/冰面状态。只有明确声明该能力并提供同相机独立图像、遮罩和真实深度的场景才根据持续低温/回暖切换；冰与积雪独立，切换无叠化。“固定场景”的季节菜单中，支持冰态的场景可选择「冬季（河面冻结）」直接展示。默认阈值是视觉近似，不是冰厚、通行或现场冰情预测。三套内置场景不增加冰/河面数据。
 - **更新**　天气离线时，程序仍会按「自动检查更新」开关检查 GitHub 正式版。默认在启动约 6 秒后及每 24 小时检查，失败约 1 小时后重试。可以在「性能与常规 → 关于与更新」关闭自动检查，也可以从这里或托盘手动检查。
 - **私有版本**　程序不内置凭证。一键更新需要在标准安装位置安装 [GitHub CLI](https://cli.github.com/)，并通过 `gh auth login` 登录有仓库读取权限的账号。v0.1.0 没有更新器，首次升级请手动下载并在退出后替换旧 EXE。
 - **安装**　发现更高的稳定版后点击「立即更新」。程序核对 Windows x64 资产、发布摘要、校验文件和程序版本，在同目录替换并重启。新版未完成首帧时尝试回滚旧 EXE。
@@ -50,7 +51,7 @@ Windows x64 动态桌面壁纸。一个 EXE 内置山谷林海、灯塔海岸和
 |---|---|
 | 确认当前阶段和下一步 | [开发计划](docs/plan.md) · [长期路线图](docs/roadmap.md) |
 | 修改程序、定位模块、运行测试或准备发布 | [内部开发指南](docs/development.md) · [品牌与图标](docs/brand/README.md) |
-| 新建场景或维护正式素材 | [场景制作与验收](docs/scene-development.md) · [Blender 建模](docs/blender-scene-modeling.md) · [真实深度与粒子](docs/depth-particles.md) |
+| 新建场景或维护正式素材 | [场景制作与验收](docs/scene-development.md) · [Blender 建模](docs/blender-scene-modeling.md) · [真实深度与粒子](docs/depth-particles.md) · [场景气象位置与冻河格式](docs/scene-weather-location-ice.md) |
 | 复现已有场景 | [三套场景及源文件入口](docs/scene-development.md#内置场景与复现入口) |
 | 排查性能或画面变化 | [切换延迟](docs/scene-switch-performance.md) · [暂停与 GPU 开销](docs/runtime-performance.md) · [粒子远近分布](docs/particle-depth-distribution.md) |
 | 确认测试范围与版本历史 | [验收记录](docs/validation.md) · [项目档案](docs/project-log.md) · [变更日志](CHANGELOG.md) |
