@@ -111,7 +111,78 @@ pub struct Manifest {
     // metadata as opaque JSON; valid image layers must remain usable without depth.
     #[serde(default, deserialize_with = "optional_depth")]
     depth: Option<serde_json::Value>,
+    // Format 6 is the only version allowed to declare weather metadata or a
+    // second independently complete, measured frozen-state visual package.
+    #[serde(default, deserialize_with = "optional_location")]
+    pub location: Option<crate::weather::City>,
+    #[serde(default, deserialize_with = "optional_frozen")]
+    frozen: Option<FrozenDescriptor>,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrozenDescriptor {
+    length: usize,
+    crc32: u32,
+    policy: crate::freeze::Policy,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Location {
+    name: String,
+    latitude: f64,
+    longitude: f64,
+    timezone: String,
+}
+fn optional_location<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<crate::weather::City>, D::Error> {
+    let c = Location::deserialize(d)?;
+    Ok(Some(crate::weather::City {
+        name: c.name,
+        latitude: c.latitude,
+        longitude: c.longitude,
+        timezone: c.timezone,
+    }))
+}
+fn optional_frozen<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<FrozenDescriptor>, D::Error> {
+    FrozenDescriptor::deserialize(d).map(Some)
+}
+impl Manifest {
+    pub fn has_frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+    pub fn freeze_policy(&self) -> Option<crate::freeze::Policy> {
+        self.frozen.as_ref().map(|f| f.policy.clone())
+    }
+}
+/// A scene declares a precise provider request point and an IANA-style timezone,
+/// never a query string or geocoding result assumed to be a particular city.
+pub fn valid_location(c: &crate::weather::City) -> bool {
+    let tz = &c.timezone;
+    let valid_tz = tz == "UTC"
+        || tz == "GMT"
+        || (tz.len() <= 80
+            && tz.contains('/')
+            && tz.split('/').all(|part| {
+                !part.is_empty()
+                    && part != "."
+                    && part != ".."
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'+')
+            }));
+    !c.name.trim().is_empty()
+        && c.name.len() <= 160
+        && !c.name.contains(char::is_control)
+        && c.latitude.is_finite()
+        && (-90.0..=90.0).contains(&c.latitude)
+        && c.longitude.is_finite()
+        && (-180.0..=180.0).contains(&c.longitude)
+        && valid_tz
+}
+
 fn optional_depth<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<Option<serde_json::Value>, D::Error> {
@@ -138,6 +209,9 @@ pub const RICH_LAYERS: [&str; 11] = [
     "winter-night",
 ];
 pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
+    parse_inner(bytes, true)
+}
+fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; PARTS]), String> {
     let bad = "场景格式、尺寸或校验值无效";
     if !(10..=64 * 1024 * 1024).contains(&bytes.len())
         || crc32fast::hash(&bytes[4..]).to_le_bytes() != bytes[..4]
@@ -153,7 +227,14 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
         .ok_or(bad)?
         .0;
     let m: Manifest = serde_json::from_slice(&bytes[4..end]).map_err(|_| bad)?;
-    if !matches!(m.format, 1..=5)
+    if !matches!(m.format, 1..=6)
+        || (!allow_extended && m.format != 5)
+        || (m.format < 6 && (m.location.is_some() || m.frozen.is_some()))
+        || (m.format == 6 && m.location.is_none() && m.frozen.is_none())
+        || m.location.as_ref().is_some_and(|c| !valid_location(c))
+        || m.frozen.as_ref().is_some_and(|f| {
+            !f.policy.valid() || f.policy.freeze_hours < 24 || f.policy.thaw_hours < 24
+        })
         || (m.format < 4 && m.depth.is_some())
         || m.version == 0
         || m.id.is_empty()
@@ -173,7 +254,7 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
     match m.format {
         1 if m.layers.len() == 8 && m.layers[7] == "snowfield" && m.masks.is_empty() => (),
         2 if m.layers.len() == 7 => (),
-        3 | 4 | 5
+        3 | 4 | 5 | 6
             if m.layers.len() == 7 + RICH_LAYERS.len()
                 && m.layers.iter().skip(7).map(String::as_str).eq(RICH_LAYERS)
                 && m.masks.len() == 3
@@ -208,7 +289,105 @@ pub fn parse(bytes: &[u8]) -> Result<(Manifest, [&[u8]; PARTS]), String> {
     if (m.format < 4 && !rest.is_empty()) || (m.format == 4 && rest.len() > MAX_DEPTH_BLOB) {
         return Err(bad.into());
     }
+    if m.format == 6 {
+        // Unlike optional legacy depth, an advertised state may not be partly
+        // valid. No recursive packages, no trailing unbound bytes, no silently
+        // dropping a broken frozen attachment or its geometry.
+        validate_extended(bytes, &m, &parts, rest).ok_or(bad)?;
+    }
     Ok((m, parts))
+}
+
+fn primary_end(bytes: &[u8], m: &Manifest) -> Option<usize> {
+    if m.format == 6 {
+        bytes
+            .len()
+            .checked_sub(m.frozen.as_ref().map_or(0, |f| f.length))
+    } else {
+        Some(bytes.len())
+    }
+}
+/// Access the already validated distinct format5 frozen payload. Caller passes
+/// the Manifest from successful parse(bytes), never untrusted header metadata.
+pub fn frozen_package<'a>(bytes: &'a [u8], m: &Manifest) -> Option<&'a [u8]> {
+    if m.format != 6 {
+        return None;
+    }
+    let f = m.frozen.as_ref()?;
+    let nested = bytes.get(primary_end(bytes, m)?..)?;
+    if nested.len() < 10 || crc32fast::hash(nested) != f.crc32 {
+        return None;
+    }
+    Some(nested)
+}
+
+fn validate_extended(
+    bytes: &[u8],
+    m: &Manifest,
+    parts: &[&[u8]; PARTS],
+    rest: &[u8],
+) -> Option<()> {
+    // WebP headers must correspond to runtime-supported dimensions. Actual
+    // pixels are decoded by the bounded scene worker, not all at import/header read.
+    let image_headers_ok = |layers: &[&[u8]; PARTS]| {
+        layers.iter().enumerate().all(|(i, b)| {
+            i == ATLAS
+                || image_webp::WebPDecoder::new(Cursor::new(*b))
+                    .ok()
+                    .is_some_and(|d| {
+                        let dims = d.dimensions();
+                        !d.is_animated()
+                            && (dims == (3840, 2160) || (i == FIELD && dims == (640, 360)))
+                    })
+        })
+    };
+    if !image_headers_ok(parts) {
+        return None;
+    }
+    let primary_maps = depth_attachments(bytes, m);
+    let Some(_) = m.frozen else {
+        return if m.depth.is_none() && rest.is_empty()
+            || m.depth.is_some() && primary_maps.iter().flatten().count() > 0
+        {
+            Some(())
+        } else {
+            None
+        };
+    };
+    let nested = frozen_package(bytes, m)?;
+    if nested.len() > rest.len() {
+        return None;
+    }
+    let (inner, inner_parts) = parse_inner(nested, false).ok()?;
+    if inner.id != m.id || inner.name != m.name || inner.version != m.version
+        || inner.exposure != m.exposure || !image_headers_ok(&inner_parts)
+        // Authored non-winter frames are carried verbatim, not regenerated.
+        // Rendering this alternate is a winter-only atomic selection.
+        || [0, 1, 2, 5, 6, RICH_START + 8].iter().any(|&i| parts[i] != inner_parts[i])
+    {
+        return None;
+    }
+    let frozen_maps = depth_attachments(nested, &inner);
+    let mut reference = None;
+    for (liquid, solid) in primary_maps.into_iter().zip(frozen_maps) {
+        let (raw_l, crc_l) = liquid?;
+        let (raw_s, crc_s) = solid?;
+        let l = crate::depth::DepthMap::parse(raw_l, crc_l).ok()?;
+        let s = crate::depth::DepthMap::parse(raw_s, crc_s).ok()?;
+        if !s.same_calibration(&l)
+            || reference.as_ref().is_some_and(|r| !s.same_calibration(r))
+            // At least some true projected liquid water becomes solid ground.
+            // Other unrelated water surfaces may legitimately remain liquid.
+            || !l.semantic.iter().zip(&s.semantic)
+                .any(|(&liquid, &solid)| liquid == crate::depth::WATER && solid == crate::depth::GROUND)
+        {
+            return None;
+        }
+        if reference.is_none() {
+            reference = Some(l);
+        }
+    }
+    Some(())
 }
 
 /// Returns a strictly described optional raw attachment, and a CRC over the exact
@@ -260,7 +439,7 @@ pub fn depth_attachments<'a>(bytes: &'a [u8], m: &Manifest) -> [Option<(&'a [u8]
         return [depth_attachment(bytes, m), None, None, None];
     }
     fn parse_many<'a>(bytes: &'a [u8], m: &Manifest) -> Option<[Option<(&'a [u8], u32)>; 4]> {
-        if m.format != 5 {
+        if !matches!(m.format, 5 | 6) {
             return None;
         }
         let obj = m.depth.as_ref()?.as_object()?;
@@ -285,7 +464,7 @@ pub fn depth_attachments<'a>(bytes: &'a [u8], m: &Manifest) -> [Option<(&'a [u8]
             .try_fold(0usize, |a, &n| a.checked_add(n))?;
         let end = start.checked_add(image_len)?;
         let crc = crc32fast::hash(bytes.get(start..end)?);
-        let mut rest = bytes.get(end..)?;
+        let mut rest = bytes.get(end..primary_end(bytes, m)?)?;
         let mut prev = None;
         let mut out = [None; 4];
         for entry in desc {
@@ -756,5 +935,202 @@ fn real_snow_anchor_package() {
             "REAL_COMMON_SUPPORT {pair}->{} tested/confirmed per class={counts:?}; targeted visible samples, not natural event rate",
             pair + 1
         );
+    }
+}
+
+#[cfg(test)]
+mod format6_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn manifest_and_payload(bytes: &[u8]) -> (Value, &[u8]) {
+        let e = bytes[4..bytes.len().min(4096)]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap()
+            + 4;
+        (
+            serde_json::from_slice(&bytes[4..e]).unwrap(),
+            &bytes[e + 1..],
+        )
+    }
+    fn make(m: &Value, payload: &[u8]) -> Vec<u8> {
+        let mut b = vec![0; 4];
+        b.extend(serde_json::to_vec(m).unwrap());
+        b.push(b'\n');
+        b.extend(payload);
+        let crc = crc32fast::hash(&b[4..]).to_le_bytes();
+        b[..4].copy_from_slice(&crc);
+        b
+    }
+    fn location() -> Value {
+        json!({"name":"北京市 · 东城区（故宫）","latitude":39.9207918361198,
+            "longitude":116.38632237911224,"timezone":"Asia/Shanghai"})
+    }
+    fn descriptor(nested: &[u8]) -> Value {
+        json!({"length":nested.len(),"crc32":crc32fast::hash(nested),
+            "policy":{"freeze_hours":120,"freeze_mean_c":-2.8,"thaw_hours":72,"thaw_mean_c":3.0}})
+    }
+    // The builtin lighthouse by itself is >36 MiB, so nesting it twice
+    // must fail the unchanged 64 MiB cap. Build a compact synthetic fixture
+    // from a real small 4K WebP while preserving all four real calibrations
+    // and geometries; rebind image/anchor CRCs exactly.
+    fn compact_liquid_fixture() -> Vec<u8> {
+        let (mut m, original) = manifest_and_payload(LIGHTHOUSE);
+        let lengths: Vec<usize> = m["lengths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_u64().unwrap() as usize)
+            .collect();
+        let mut offset = 0;
+        let parts: Vec<&[u8]> = lengths
+            .iter()
+            .map(|&len| {
+                let part = &original[offset..offset + len];
+                offset += len;
+                part
+            })
+            .collect();
+        let smallest = parts[..18].iter().min_by_key(|b| b.len()).unwrap();
+        let mut data = vec![];
+        let mut size = vec![];
+        for part in std::iter::repeat(*smallest)
+            .take(18)
+            .chain(parts[18..].iter().copied())
+        {
+            size.push(part.len());
+            data.extend(part);
+        }
+        m["lengths"] = json!(size);
+        let image_crc = crc32fast::hash(&data).to_le_bytes();
+        for d in m["depth"]["anchors"].as_array_mut().unwrap() {
+            let len = d["length"].as_u64().unwrap() as usize;
+            let start = data.len();
+            data.extend(&original[offset..offset + len]);
+            let raw = &mut data[start..];
+            raw[16..20].copy_from_slice(&image_crc);
+            let mut h = crc32fast::Hasher::new();
+            h.update(&[d["snow"].as_u64().unwrap() as u8]);
+            h.update(raw);
+            d["crc32"] = h.finalize().into();
+            offset += len;
+        }
+        assert_eq!(offset, original.len());
+        make(&m, &data)
+    }
+    // The public parser's synthetic structural tests deliberately use the
+    // existing non-private test fixture. The actual S86 candidate is generated
+    // independently from twelve authored frozen 4K frames and real depth.
+    fn synthetic_frozen(change_calibration: bool) -> Vec<u8> {
+        let fixture = compact_liquid_fixture();
+        let (mut inner, primary) = manifest_and_payload(&fixture);
+        let sum = inner["lengths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a.as_u64().unwrap() as usize)
+            .sum::<usize>();
+        let mut data = primary.to_vec();
+        let mut off = sum;
+        for d in inner["depth"]["anchors"].as_array_mut().unwrap() {
+            let len = d["length"].as_u64().unwrap() as usize;
+            let raw = &mut data[off..off + len];
+            let w = u32::from_le_bytes(raw[8..12].try_into().unwrap()) as usize;
+            let h = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+            for s in &mut raw[96 + w * h * 2..] {
+                if *s == crate::depth::WATER {
+                    *s = crate::depth::GROUND;
+                }
+            }
+            if change_calibration {
+                let f = f32::from_le_bytes(raw[60..64].try_into().unwrap()) + 0.125;
+                raw[60..64].copy_from_slice(&f.to_le_bytes());
+            }
+            let crc = crc32fast::hash(&raw[24..]).to_le_bytes();
+            raw[20..24].copy_from_slice(&crc);
+            let mut h = crc32fast::Hasher::new();
+            h.update(&[d["snow"].as_u64().unwrap() as u8]);
+            h.update(raw);
+            d["crc32"] = h.finalize().into();
+            off += len;
+        }
+        assert_eq!(off, primary.len());
+        make(&inner, &data)
+    }
+    fn outer(nested: &[u8]) -> Vec<u8> {
+        let fixture = compact_liquid_fixture();
+        let (mut m, data) = manifest_and_payload(&fixture);
+        m["format"] = 6.into();
+        m["location"] = location();
+        m["frozen"] = descriptor(nested);
+        let mut raw = data.to_vec();
+        raw.extend(nested);
+        make(&m, &raw)
+    }
+
+    #[test]
+    fn location_only_and_legacy_metadata_contract() {
+        let (mut m, data) = manifest_and_payload(BUILTIN);
+        m["location"] = location();
+        assert!(parse(&make(&m, data)).is_err());
+        m["format"] = 6.into();
+        let b = make(&m, data);
+        let (got, _) = parse(&b).unwrap();
+        assert!(!got.has_frozen() && got.freeze_policy().is_none());
+        assert_eq!(got.location.unwrap().timezone, "Asia/Shanghai");
+        m["location"]["latitude"] = 91.0.into();
+        assert!(parse(&make(&m, data)).is_err());
+        m["location"] = location();
+        m["location"]["timezone"] = "Asia/../Shanghai".into();
+        assert!(parse(&make(&m, data)).is_err());
+        m["location"] = Value::Null;
+        assert!(parse(&make(&m, data)).is_err());
+        // Original format3 remains unchanged, and no unexpected legacy values
+        // (even an explicit JSON null) are accepted as new metadata.
+        assert_eq!(parse(BUILTIN).unwrap().0.format, 3);
+        m["format"] = 3.into();
+        assert!(parse(&make(&m, data)).is_err());
+    }
+
+    #[test]
+    fn frozen_nested_state_crc_calibration_and_policy() {
+        let frozen = synthetic_frozen(false);
+        let b = outer(&frozen);
+        let (m, _) = parse(&b).unwrap();
+        let p = m.freeze_policy().unwrap();
+        assert_eq!(p.freeze_hours, 120);
+        assert_eq!(p.thaw_hours, 72);
+        assert!(m.has_frozen());
+        assert_eq!(frozen_package(&b, &m).unwrap(), frozen);
+        assert!(depth_attachments(&b, &m).iter().all(Option::is_some));
+        assert!(parse(&outer(&synthetic_frozen(true))).is_err());
+        assert!(
+            parse(&outer(&compact_liquid_fixture())).is_err(),
+            "no true water to solid change"
+        );
+        // Explicitly prove the former doubled uncompressed-role fixture fails
+        // for the real file cap, not due to lack of a freeze capability.
+        let (mut big_m, big_data) = manifest_and_payload(LIGHTHOUSE);
+        big_m["format"] = 6.into();
+        big_m["location"] = location();
+        big_m["frozen"] = descriptor(LIGHTHOUSE);
+        let mut big = big_data.to_vec();
+        big.extend(LIGHTHOUSE);
+        let oversized = make(&big_m, &big);
+        assert!(oversized.len() > 64 * 1024 * 1024);
+        assert!(parse(&oversized).is_err());
+        let (mut mm, data) = manifest_and_payload(&b);
+        mm["frozen"]["crc32"] = 42.into();
+        assert!(parse(&make(&mm, data)).is_err());
+        mm["frozen"] = descriptor(&frozen);
+        mm["frozen"]["policy"]["freeze_hours"] = 0.into();
+        assert!(parse(&make(&mm, data)).is_err());
+        mm["frozen"] = descriptor(&frozen);
+        let (mut ni, content) = manifest_and_payload(&frozen);
+        ni["id"] = "other".into();
+        assert!(parse(&outer(&make(&ni, content))).is_err());
+        ni["format"] = 6.into(); // cannot recursively nest a package
+        assert!(parse(&outer(&make(&ni, content))).is_err());
     }
 }

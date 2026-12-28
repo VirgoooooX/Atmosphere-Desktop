@@ -8,6 +8,33 @@ pub struct City {
     pub longitude: f64,
     pub timezone: String,
 }
+impl City {
+    /// Names are display labels; identity is the exact normalized coordinates
+    /// and timezone (consistent with freeze-state keys, including signed zero).
+    fn bits(v: f64) -> u64 {
+        if v == 0.0 { 0 } else { v.to_bits() }
+    }
+    pub fn key(&self) -> String {
+        format!(
+            "site-v1:{:016x}:{:016x}:{}:{}",
+            Self::bits(self.latitude),
+            Self::bits(self.longitude),
+            self.timezone.len(),
+            self.timezone
+        )
+    }
+    pub fn same_site(&self, other: &Self) -> bool {
+        Self::bits(self.latitude) == Self::bits(other.latitude)
+            && Self::bits(self.longitude) == Self::bits(other.longitude)
+            && self.timezone == other.timezone
+    }
+}
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TemperatureHour {
+    /// Unix time (UTC seconds) at the beginning of this provider sample.
+    pub at: i64,
+    pub temp: f32,
+}
 #[derive(Clone, Serialize, Deserialize, PartialEq)]
 pub struct Forecast {
     pub city: City,
@@ -24,6 +51,32 @@ pub struct Forecast {
     pub air: Option<[f32; 4]>,
     #[serde(default)]
     pub daylight: Option<[f32; 2]>,
+    /// Only populated for an ice-capable active location. A failed optional
+    /// history request must not discard the otherwise valid weather reply.
+    #[serde(default)]
+    pub history: Vec<TemperatureHour>,
+    #[serde(default)]
+    pub history_attempted: bool,
+}
+impl Forecast {
+    /// The settings snapshot only paints current weather. Don't allocate/copy
+    /// up to 720 hourly samples each UI repaint.
+    pub fn display_snapshot(&self) -> Self {
+        Self {
+            city: self.city.clone(),
+            at: self.at,
+            offset: self.offset,
+            kind: self.kind,
+            depth: self.depth,
+            residue: self.residue,
+            rainbow: self.rainbow,
+            temp: self.temp,
+            air: self.air,
+            daylight: self.daylight,
+            history: Vec::new(),
+            history_attempted: self.history_attempted,
+        }
+    }
 }
 pub enum Reply {
     Cities(Vec<City>),
@@ -49,6 +102,17 @@ impl Network {
         self.status = "正在连接 Open-Meteo…".into();
         std::thread::spawn(move || {
             let _ = tx.send(fetch(city, query).unwrap_or(Reply::Failed));
+        });
+    }
+    pub fn request_weather(&mut self, city: City, include_history: bool) {
+        let (tx, rx) = channel();
+        self.pending = Some(rx);
+        self.status = "正在连接 Open-Meteo…".into();
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                fetch_with_history(Some(city), String::new(), include_history)
+                    .unwrap_or(Reply::Failed),
+            );
         });
     }
     pub fn poll(&mut self) -> Option<Reply> {
@@ -228,6 +292,48 @@ fn deposits(hourly: &Value, kind: u8, rime: bool) -> (f32, f32, f32) {
     (ground, residue, rainbow)
 }
 fn fetch(city: Option<City>, query: String) -> Option<Reply> {
+    fetch_with_history(city, query, false)
+}
+
+/// Accept only actual provider-returned, completed hourly samples. Missing values remain
+/// missing (gaps are visible to freeze hysteresis); duplicate/out-of-order data
+/// invalidates this history instead of sorting away provider errors.
+fn temperature_history(data: &Value, now: i64) -> Vec<TemperatureHour> {
+    if data["utc_offset_seconds"].as_i64() != Some(0) {
+        return vec![];
+    }
+    let Some(times) = data["hourly"]["time"].as_array() else {
+        return vec![];
+    };
+    let Some(temps) = data["hourly"]["temperature_2m"].as_array() else {
+        return vec![];
+    };
+    if times.len() != temps.len() || times.len() > 24 * 366 {
+        return vec![];
+    }
+    let mut last = None;
+    let mut out = Vec::new();
+    for (t, temp) in times.iter().zip(temps) {
+        let Some(at) = t.as_i64() else { return vec![] };
+        if at.rem_euclid(3600) != 0 || last.is_some_and(|prev| at <= prev) {
+            return vec![];
+        }
+        last = Some(at);
+        // The API may send a forecast for the current or next hour; require
+        // the whole preceding hour to have elapsed before using it.
+        if at.saturating_add(3600) <= now {
+            if let Some(temp) = temp.as_f64().filter(|v| (-100.0..=65.0).contains(v)) {
+                out.push(TemperatureHour {
+                    at,
+                    temp: temp as f32,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn fetch_with_history(city: Option<City>, query: String, include_history: bool) -> Option<Reply> {
     use ureq::tls::{TlsConfig, TlsProvider};
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(12)))
@@ -316,6 +422,32 @@ fn fetch(city: Option<City>, query: String) -> Option<Reply> {
         };
         rainbow *= elev * (1. - ((cloud - 45.) / 35.).max(0.));
     }
+    let at = chrono::Utc::now().timestamp();
+    let history = if include_history {
+        // Keep the original ISO-local weather/sunrise parser untouched.
+        // Request UTC epochs independently for DST-safe physical freeze state.
+        let temperature: Option<Value> = (|| {
+            agent
+                .get("https://api.open-meteo.com/v1/forecast")
+                .query("latitude", city.latitude.to_string())
+                .query("longitude", city.longitude.to_string())
+                .query("timezone", "GMT")
+                .query("timeformat", "unixtime")
+                .query("past_hours", "720")
+                .query("forecast_hours", "1")
+                .query("hourly", "temperature_2m")
+                .call()
+                .ok()?
+                .body_mut()
+                .read_json()
+                .ok()
+        })();
+        temperature
+            .as_ref()
+            .map_or_else(Vec::new, |data| temperature_history(data, at))
+    } else {
+        Vec::new()
+    };
     Some(Reply::Weather(Forecast {
         daylight,
         residue,
@@ -327,7 +459,9 @@ fn fetch(city: Option<City>, query: String) -> Option<Reply> {
             number("visibility")?,
         ]),
         city,
-        at: chrono::Utc::now().timestamp(),
+        at,
+        history,
+        history_attempted: include_history,
         offset: data["utc_offset_seconds"].as_i64()? as i32,
         kind,
         depth,
@@ -362,4 +496,83 @@ fn rain_then_snow() {
     hourly["snowfall"][1] = 1.into();
     assert_eq!(deposits(&hourly, 10, false), (0.32, 0., 0.));
     assert_eq!(classify(63, 0.3, 0.2), 13);
+}
+
+#[cfg(test)]
+mod location_history_tests {
+    use super::*;
+
+    #[test]
+    fn utc_temperature_history_keeps_gaps_and_excludes_unfinished_hours() {
+        let mut data = serde_json::json!({
+            "utc_offset_seconds": 0,
+            "hourly": {"time":[0,3600,7200,10800,14400], "temperature_2m":[-3.2,null,2.5,-1.0,3.0]}
+        });
+        assert_eq!(
+            temperature_history(&data, 12600),
+            vec![
+                TemperatureHour { at: 0, temp: -3.2 },
+                TemperatureHour {
+                    at: 7200,
+                    temp: 2.5
+                },
+            ]
+        );
+        data["utc_offset_seconds"] = 28800.into();
+        assert!(temperature_history(&data, 20000).is_empty());
+        data["utc_offset_seconds"] = 0.into();
+        data["hourly"]["time"][2] = 3600.into();
+        assert!(temperature_history(&data, 20000).is_empty());
+        data["hourly"]["time"][2] = 7200.into();
+        data["hourly"]["temperature_2m"][0] = 100.into();
+        assert_eq!(
+            temperature_history(&data, 12600),
+            vec![TemperatureHour {
+                at: 7200,
+                temp: 2.5
+            }]
+        );
+        data["hourly"]["time"] = serde_json::json!([0, 3600]);
+        assert!(temperature_history(&data, 20000).is_empty());
+    }
+
+    #[test]
+    fn exact_site_identity_ignores_display_label_only() {
+        let a = City {
+            name: "a".into(),
+            latitude: 39.9207918361198,
+            longitude: 116.38632237911224,
+            timezone: "Asia/Shanghai".into(),
+        };
+        let mut b = a.clone();
+        b.name = "different display".into();
+        assert_eq!(a.key(), b.key());
+        assert!(a.same_site(&b));
+        b.latitude = f64::from_bits(b.latitude.to_bits() + 1);
+        assert_ne!(a.key(), b.key());
+        assert!(!a.same_site(&b));
+        let mut c = a.clone();
+        c.latitude = -0.0;
+        b = c.clone();
+        b.latitude = 0.0;
+        assert_eq!(b.key(), c.key());
+        assert!(b.same_site(&c));
+        b.timezone = "UTC".into();
+        assert!(!b.same_site(&c));
+    }
+
+    #[test]
+    fn display_forecast_has_no_history_allocation() {
+        let f: Forecast = serde_json::from_value(serde_json::json!({
+            "city":{"name":"a","latitude":1.0,"longitude":2.0,"timezone":"UTC"},
+            "at":10,"offset":0,"kind":1,"depth":0.0,"temp":1.5,
+            "history":[{"at":0,"temp":1.0}],"history_attempted":true
+        }))
+        .unwrap();
+        let snap = f.display_snapshot();
+        assert!(snap.history.is_empty());
+        assert_eq!(f.history.len(), 1);
+        assert_eq!(snap.temp, f.temp);
+        assert!(snap.history_attempted);
+    }
 }

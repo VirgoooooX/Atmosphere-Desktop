@@ -76,6 +76,11 @@ struct Snapshot {
     loading: bool,
     applying: bool,
     city: Option<City>,
+    weather_manual: bool,
+    declared_location: bool,
+    fallback_city: bool,
+    supports_frozen: bool,
+    frozen_water: bool,
     weather_tag: String,
     net_status: String,
     fps: u32,
@@ -313,8 +318,15 @@ fn apply_dwm_style(h: HWND) {
 pub type PreparedScene = (gpu::Layers, Rc<[Thumbnail]>);
 
 pub unsafe fn prepare_scene(gpu: &gpu::Renderer, bytes: &[u8]) -> Result<PreparedScene, String> {
+    prepare_scene_variant(gpu, bytes, false)
+}
+pub unsafe fn prepare_scene_variant(
+    gpu: &gpu::Renderer,
+    bytes: &[u8],
+    frozen: bool,
+) -> Result<PreparedScene, String> {
     let mut thumbs = Vec::with_capacity(7);
-    let layers = gpu.prepare_layers(bytes, |i, w, h, rgba| {
+    let layers = gpu.prepare_layers_variant(bytes, frozen, |i, w, h, rgba| {
         if i < 7 {
             thumbs.push(Thumbnail::sample(w, h, rgba));
         }
@@ -344,6 +356,7 @@ pub struct Draft {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoadKind {
     Preview,
+    Variant,
     Apply,
 }
 struct LoadTarget {
@@ -423,7 +436,7 @@ impl ActiveLoad {
                 }) => {
                     for t in &mut self.targets {
                         let mut building = gpu::SceneUpload::new(format, exposure, name.clone());
-                        building.bind_source(source.bytes());
+                        building.bind_meta(source.meta().ok_or("场景来源元数据缺失")?);
                         t.builder = Some(building);
                         t.ready = None
                     }
@@ -537,6 +550,9 @@ fn time_title(scene: &Scene) -> String {
     }
 }
 fn scene_title(sc: &Scene) -> String {
+    if sc.mode == 2 && sc.season == 4 && sc.frozen_water {
+        return "冬季 · 冻河".into();
+    }
     let name = if sc.pick > 0 {
         PICKS[sc.pick.min(20) as usize - 1]
     } else {
@@ -562,6 +578,8 @@ pub struct Panel {
     pending_load: Option<ActiveLoad>,
     prepared_preview: Option<PreparedScene>,
     preview_source: Option<loader::Source>,
+    preview_variant_target: Option<bool>,
+    preview_variant_failed: Option<bool>,
     library: Vec<Wallpaper>,
     library_files: CatalogFiles,
     covers: Option<std::sync::mpsc::Receiver<(usize, Thumbnail)>>,
@@ -572,7 +590,10 @@ pub struct Panel {
     pub sim: Simulation,
     pub transition: Option<Instant>,
     pub last: Instant,
+    // Geocoding only. Live weather requests use the main-loop keyed scheduler.
     pub net: Network,
+    pub weather_refresh: Option<City>,
+    pub weather_status: String,
     pub updater: crate::update::Updater,
     page: u8,
     pane: ScenePane,
@@ -691,6 +712,8 @@ impl Panel {
             pending_load: None,
             prepared_preview: None,
             preview_source: None,
+            preview_variant_target: None,
+            preview_variant_failed: None,
             library: Vec::new(),
             library_files: Vec::new(),
             covers: None,
@@ -702,6 +725,8 @@ impl Panel {
             transition: None,
             last: Instant::now(),
             net: Network::new(),
+            weather_refresh: None,
+            weather_status: String::new(),
             updater: crate::update::Updater::new(),
             page: 0,
             pane: ScenePane::Presets,
@@ -933,12 +958,24 @@ impl Panel {
             .as_ref()
             .map_or_else(|| cfg.scene(id).clone(), |d| d.scene.clone());
 
+        let layers = if self.candidate.is_some() {
+            self.draft_layers()
+        } else {
+            Some(&list[idx].gpu.layers)
+        };
+        let location = layers.and_then(|l| l.location.clone());
+        let city = cfg.effective_city(location.as_ref());
+        let forecast = city.and_then(|c| cfg.forecast_for(c));
+        let supports_frozen = layers.is_some_and(|l| l.supports_frozen);
+        let frozen_water = layers.is_some_and(|l| l.frozen_water);
+        let declared_location = location.is_some();
+
         let weather_tag = if sc.mode == 2 || sc.kind != 0 && sc.mode != 3 {
             "固定天气"
         } else if sc.mode == 3 || sc.mode == 1 {
             "随机天气"
-        } else if cfg.city.is_some() {
-            match cfg.forecast() {
+        } else if city.is_some() {
+            match forecast {
                 Some(f) if chrono::Utc::now().timestamp().saturating_sub(f.at) < 1800 => "实时预报",
                 Some(_) => "本地缓存",
                 None => "离线模拟",
@@ -965,7 +1002,7 @@ impl Panel {
             self.quick_page = j / QUICK_COUNT;
         }
         let snapshot = Snapshot {
-            forecast_age: cfg.forecast().map_or(0, |f| {
+            forecast_age: forecast.map_or(0, |f| {
                 chrono::Utc::now().timestamp().saturating_sub(f.at).max(0) / 60
             }),
             net_busy: self.net.pending.is_some(),
@@ -974,7 +1011,7 @@ impl Panel {
             update_busy: self.updater.busy(),
             has_update: self.updater.has_update(),
             battery,
-            forecast: cfg.forecast().cloned(),
+            forecast: forecast.map(Forecast::display_snapshot),
             live_package: cfg.scene(id).package.clone(),
             screens: list
                 .iter()
@@ -995,9 +1032,18 @@ impl Panel {
             has_candidate: self.candidate.is_some(),
             loading: self.load_pending(),
             applying: self.is_applying(),
-            city: cfg.city.clone(),
+            city: city.cloned(),
+            weather_manual: cfg.weather_manual,
+            declared_location,
+            fallback_city: cfg.city.is_some(),
+            supports_frozen,
+            frozen_water,
             weather_tag,
-            net_status: self.net.status.clone(),
+            net_status: if self.net.status.is_empty() {
+                self.weather_status.clone()
+            } else {
+                self.net.status.clone()
+            },
             fps: cfg.fps,
             scale: cfg.scale,
             battery_full: cfg.battery_full,
@@ -1142,7 +1188,60 @@ impl Panel {
         }
     }
     pub fn start_restore(&self, id: String) -> loader::Session {
-        self.worker.start(loader::Request::Package(id))
+        self.start_restore_variant(id, false)
+    }
+    pub fn start_restore_variant(&self, id: String, frozen: bool) -> loader::Session {
+        self.worker
+            .start(loader::Request::PackageVariant(id, frozen))
+    }
+    pub fn draft_layers(&self) -> Option<&gpu::Layers> {
+        self.prepared_preview.as_ref().map(|p| &p.0)
+    }
+
+    /// Switch a prepared draft's complete visual/depth variant atomically.
+    /// Old textures, metadata and preview remain intact during decoding and on
+    /// failure. Fast changes cancel the obsolete variant generation.
+    pub unsafe fn ensure_preview_variant(&mut self, screen: &Screen, frozen: bool) {
+        let Some(draft) = &self.candidate else { return };
+        let Some(current) = &self.prepared_preview else {
+            return;
+        };
+        if draft.screen != screen.mon.id || draft.device != screen.gpu.device_key() {
+            return;
+        }
+        let desired = current.0.supports_frozen && frozen;
+        if self.preview_variant_target != Some(desired) {
+            self.preview_variant_failed = None;
+            if self
+                .pending_load
+                .as_ref()
+                .is_some_and(|l| l.kind == LoadKind::Variant)
+            {
+                self.pending_load = None;
+            }
+        }
+        self.preview_variant_target = Some(desired);
+        if current.0.frozen_water == desired
+            || self.preview_variant_failed == Some(desired)
+            || self.pending_load.is_some()
+        {
+            return;
+        }
+        let Some(source) = self.preview_source.clone() else {
+            return;
+        };
+        if !source.current() {
+            self.preview_variant_failed = Some(desired);
+            self.notify("场景文件已更新，请取消后重新选择");
+            return;
+        }
+        self.pending_load = Some(ActiveLoad::new(
+            &self.worker,
+            LoadKind::Variant,
+            loader::Request::Exact(source.with_frozen(desired)),
+            vec![LoadTarget::new(self.index, screen)],
+        ));
+        self.invalidate();
     }
     pub fn load_pending(&self) -> bool {
         self.pending_load.is_some()
@@ -1159,6 +1258,8 @@ impl Panel {
         self.pending_load = None;
         self.prepared_preview = None;
         self.preview_source = None;
+        self.preview_variant_target = None;
+        self.preview_variant_failed = None;
         self.candidate = None;
     }
     // The selected monitor's preview is on its own immediate context. Retain the
@@ -1181,10 +1282,11 @@ impl Panel {
                 .or_else(|| pack::builtin(&scene.package).map(|b| b.name.to_owned()))
                 .unwrap_or_else(|| scene.package.clone())
         };
+        let fixed_ice = scene.mode == 2 && scene.season == 4 && scene.frozen_water;
         let req = if let Some(data) = &imported {
-            loader::Request::Exact(loader::Source::imported(data.clone()))
+            loader::Request::Exact(loader::Source::imported(data.clone()).with_frozen(fixed_ice))
         } else {
-            loader::Request::Package(scene.package.clone())
+            loader::Request::PackageVariant(scene.package.clone(), fixed_ice)
         };
         if self.preview.is_none() {
             self.preview_pending = true;
@@ -1231,12 +1333,17 @@ impl Panel {
                 false
             }
             Ok(Some(result)) => {
-                if kind == LoadKind::Preview {
+                if matches!(kind, LoadKind::Preview | LoadKind::Variant) {
                     if let Some((_, prepared)) = result.scenes.into_iter().next() {
                         let name = prepared.0.name.clone();
                         if let Some(draft) = &mut self.candidate {
-                            draft.name = name
+                            draft.name = name;
+                            if !prepared.0.supports_frozen {
+                                draft.scene.frozen_water = false;
+                            }
                         }
+                        self.preview_variant_target = Some(prepared.0.frozen_water);
+                        self.preview_variant_failed = None;
                         self.preview_source = Some(result.source);
                         self.prepared_preview = Some(prepared.clone());
                         self.thumbs = prepared.1.clone();
@@ -1246,8 +1353,12 @@ impl Panel {
                         } else {
                             self.preview_pending = true
                         }
-                        self.transition = Some(Instant::now());
-                        self.sim = Simulation::default();
+                        // Frozen/liquid color, masks and depth switch together,
+                        // without the usual preview blend that could ghost ice.
+                        self.transition = (kind == LoadKind::Preview).then(Instant::now);
+                        if kind == LoadKind::Preview {
+                            self.sim = Simulation::default();
+                        }
                         self.invalidate();
                     }
                 } else if let Err(e) = self.commit_draft(cfg, list, result.scenes) {
@@ -1259,6 +1370,10 @@ impl Panel {
                 if kind == LoadKind::Preview {
                     self.cancel_draft();
                     self.refresh(&list[self.index.min(list.len() - 1)]);
+                } else if kind == LoadKind::Variant {
+                    self.preview_variant_failed = self.preview_variant_target;
+                    // Keep the previous complete preview; a mismatched draft
+                    // cannot be committed until its intended variant is ready.
                 }
                 self.notify(&format!("加载失败：{e}"));
                 true
@@ -3177,6 +3292,9 @@ impl Panel {
         let season = match sc.mode {
             1 => "流转",
             3 => "随机",
+            _ if sc.mode == 2 && sc.season == 4 && sc.frozen_water && self.snap.supports_frozen => {
+                "冬季 · 冻河"
+            }
             _ => season_label(sc.season),
         };
         self.draw_dropdown(cv, field(0.), "季节", season, 15, s);
@@ -3560,7 +3678,13 @@ impl Panel {
             cv,
             x + w - s(172.),
             y + s(9.),
-            "所有显示器共用城市",
+            if self.snap.weather_manual {
+                "手动指定 · 共用城市"
+            } else if self.snap.declared_location {
+                "跟随场景位置"
+            } else {
+                "跟随场景 · 备用城市"
+            },
             ACCENT,
             BG_ACCENT_SOFT,
             None,
@@ -3649,7 +3773,7 @@ impl Panel {
                 c.latitude, c.longitude, c.timezone
             )
         } else {
-            "搜索城市以获取当地天气和日出日落时间".into()
+            "场景未声明位置；可手动搜索城市，或使用离线模拟".into()
         };
         cv.text_single(
             &note,
@@ -3698,7 +3822,7 @@ impl Panel {
         self.draw_button(
             cv,
             BoxF::new(right - s(132.), input, s(132.), s(38.)),
-            "搜索城市",
+            "手动选城市",
             HitId::Cmd(20),
             BtnKind::Primary,
             !busy,
@@ -3733,9 +3857,18 @@ impl Panel {
         let follow = self.snap.scene.kind == 0 && self.snap.scene.mode == 0;
         let current = format!("当前画面   ·   {}", self.weather_title());
         let source = format!(
-            "{}    ·    {}",
+            "{}    ·    {}{}",
             self.snap.weather_tag,
-            scene_title(&self.snap.scene)
+            scene_title(&self.snap.scene),
+            if self.snap.supports_frozen {
+                if self.snap.frozen_water {
+                    " · 河面已结冰"
+                } else {
+                    " · 河面未结冰"
+                }
+            } else {
+                ""
+            }
         );
         self.paint_row(
             cv,
@@ -3769,35 +3902,64 @@ impl Panel {
                 hint,
                 Some((38, follow)),
             );
+        }
+        let action_y = r.bottom() + s(11.);
+        if self.snap.weather_manual {
             self.link(
                 cv,
-                BoxF::new(x + w - s(200.), r.bottom() + s(22.), s(200.), s(38.)),
-                "清除城市并离线",
+                BoxF::new(right - s(198.), action_y, s(198.), s(32.)),
+                "恢复跟随场景",
                 HitId::Cmd(21),
+                DT_RIGHT,
+            );
+        } else if self.snap.fallback_city {
+            self.link(
+                cv,
+                BoxF::new(right - s(198.), action_y, s(198.), s(32.)),
+                "清除备用城市",
+                HitId::Cmd(43),
                 DT_RIGHT,
             );
         }
         cv.text_single(
-            "城市搜索与真实天气由 Open-Meteo 提供。使用真实天气时每 30 分钟更新一次。",
+            if self.snap.weather_manual {
+                "手动选定的位置适用于所有显示器。"
+            } else {
+                "各显示器跟随自身场景位置；未声明时使用备用城市。"
+            },
             x,
-            r.bottom() + s(20.),
-            s(750.),
+            action_y + s(4.),
+            (w - s(210.)).max(s(100.)),
+            s(24.),
+            self.fonts.small,
+            TEXT_MUTED,
+            DT_LEFT,
+        );
+        cv.text_single(
+            "Open-Meteo 提供天气与城市检索；实时天气约每 30 分钟更新。",
+            x,
+            r.bottom() + s(49.),
+            w,
             s(22.),
             self.fonts.small,
             TEXT_MUTED,
             DT_LEFT,
         );
         cv.text_single(
-            "积雪和水珠根据近 72 小时降水估算。清除城市时同时删除本地预报缓存。",
+            if self.snap.supports_frozen {
+                "河面冻融根据持续温度历史判断，与积雪和瞬时天气独立。"
+            } else {
+                "积雪和水珠仍根据近 72 小时天气估算。"
+            },
             x,
-            r.bottom() + s(44.),
-            s(750.),
+            r.bottom() + s(73.),
+            w,
             s(22.),
             self.fonts.small,
             TEXT_MUTED,
             DT_LEFT,
         );
-        r.bottom() + s(68.)
+        r.bottom() + s(100.)
     }
     fn paint_page_display(
         &mut self,
@@ -4240,6 +4402,18 @@ impl Panel {
         }
         let draft = self.candidate.as_ref().ok_or("请先预览")?;
         let source = self.preview_source.clone().ok_or("场景资源尚未加载")?;
+        let actual = &self.prepared_preview.as_ref().ok_or("场景资源尚未准备")?.0;
+        let fixed_ice =
+            draft.scene.mode == 2 && draft.scene.season == 4 && draft.scene.frozen_water;
+        let fixed_mismatch =
+            draft.scene.mode == 2 && actual.supports_frozen && actual.frozen_water != fixed_ice;
+        let target_mismatch = self
+            .preview_variant_target
+            .is_some_and(|target| actual.frozen_water != target);
+        if fixed_mismatch || target_mismatch {
+            self.notify("正在准备对应河面状态，请稍候");
+            return Ok(());
+        }
         if !source.current() {
             return Err("场景文件已更新，请取消后重新选择".into());
         }
@@ -4295,6 +4469,15 @@ impl Panel {
             return Err("场景文件已更新，请重新选择".into());
         }
         let current = self.prepared_preview.clone().ok_or("场景资源尚未准备")?;
+        if self
+            .preview_variant_target
+            .is_some_and(|target| current.0.frozen_water != target)
+            || (current.0.supports_frozen
+                && draft.scene.mode == 2
+                && current.0.frozen_water != (draft.scene.season == 4 && draft.scene.frozen_water))
+        {
+            return Err("河面状态已变化，请等待场景准备完毕后再应用".into());
+        }
         let mut next = cfg.clone();
         *next.edit(&list[selected].mon.id) = draft.scene.clone();
         prepared.push((selected, current.clone()));
@@ -4583,6 +4766,18 @@ impl Panel {
             .as_ref()
             .map_or_else(|| cfg.scene(&id).clone(), |d| d.scene.clone());
 
+        let supports_frozen = if self.candidate.is_some() {
+            self.draft_layers().is_some_and(|l| l.supports_frozen)
+        } else {
+            list[self.index].gpu.layers.supports_frozen
+        };
+        let active_location = if self.candidate.is_some() {
+            self.draft_layers().and_then(|l| l.location.clone())
+        } else {
+            list[self.index].gpu.layers.location.clone()
+        };
+        let active_city = cfg.effective_city(active_location.as_ref()).cloned();
+
         a = match a {
             10 => {
                 let labels = list
@@ -4599,6 +4794,18 @@ impl Panel {
             12 => self.menu_at(12, 200, &MODES),
             13 => self.menu_at(13, 210, &PICKS),
             14 => self.menu_at(14, 240, &[&["自动"][..], &NAMES].concat()),
+            15 if supports_frozen && sc.mode == 2 => self.menu_at(
+                15,
+                260,
+                &[
+                    "自动",
+                    "夏季",
+                    "春季",
+                    "秋季",
+                    "冬季（液水）",
+                    "冬季（河面冻结）",
+                ],
+            ),
             15 => self.menu_at(15, 260, &["自动", "夏季", "春季", "秋季", "冬季"]),
             16 => {
                 let mut v = vec!["自动".to_string()];
@@ -4695,7 +4902,10 @@ impl Panel {
             }
             38 => {
                 if sc.kind == 0 && sc.mode == 0 {
-                    241 + cfg.forecast().map_or(4, |f| f.kind.min(13)) as usize
+                    241 + active_city
+                        .as_ref()
+                        .and_then(|c| cfg.forecast_for(c))
+                        .map_or(4, |f| f.kind.min(13)) as usize
                 } else {
                     240
                 }
@@ -4755,8 +4965,11 @@ impl Panel {
             self.change_scene(a, cfg, list)?;
             return Ok(false);
         }
-        if matches!(a,6|7|26|200..=203|210..=229|240..=254|260..=264|270..=294|300..=308|320..=324)
+        if matches!(a,6|7|26|200..=203|210..=229|240..=254|260..=265|270..=294|300..=308|320..=324)
         {
+            if a == 265 && (!supports_frozen || sc.mode != 2) {
+                return Ok(false);
+            }
             if self.is_applying() {
                 self.notify("正在应用，稍候调整环境或取消");
                 return Ok(false);
@@ -4862,11 +5075,29 @@ impl Panel {
                 return Ok(false);
             }
             21 => {
-                if cfg.city.is_none() || MessageBoxW(h,w("将清除所有显示器共用的城市与天气缓存，跟随当地天气的壁纸将切换为离线模拟。继续？").as_ptr(),w("清除城市并离线").as_ptr(),MB_YESNO|MB_DEFBUTTON2|MB_ICONWARNING)!=IDYES{return Ok(false)}
-
+                cfg.follow_scene_weather();
+                self.weather_refresh = None;
+                self.notify("已恢复跟随场景位置");
+            }
+            43 => {
+                if cfg.weather_manual || cfg.city.is_none() {
+                    return Ok(false);
+                }
+                if MessageBoxW(
+                    h,
+                    w("未声明位置的场景将使用离线模拟；声明位置的场景不受影响。清除备用城市？")
+                        .as_ptr(),
+                    w("清除备用城市").as_ptr(),
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                ) != IDYES
+                {
+                    return Ok(false);
+                }
+                // Clear the legacy fallback, not matching keyed forecasts that
+                // declared-location scenes may still currently use.
                 cfg.city = None;
                 cfg.cache = None;
-                self.net = Network::new();
+                self.weather_refresh = None;
             }
 
             22 => {
@@ -4924,10 +5155,9 @@ impl Panel {
                     return Ok(false);
                 }
 
-                if cfg.city.is_some() {
-                    self.net.request(cfg.city.clone(), String::new());
-                    self.net.status = "正在刷新预报…".into();
-                    self.net.next = chrono::Utc::now().timestamp() + 1800;
+                if let Some(city) = active_city {
+                    self.weather_refresh = Some(city);
+                    self.weather_status = "正在刷新预报…".into();
                 }
                 return Ok(false);
             }
@@ -5037,8 +5267,18 @@ fn edit_environment(s: &mut Scene, a: usize, date: &str) -> Result<(), String> {
         }
         260..=264 => {
             s.season = (a - 260) as u8;
+            s.frozen_water = false;
             if s.mode == 1 {
                 s.mode = 0
+            }
+        }
+        265 => {
+            s.mode = 2;
+            s.season = 4;
+            s.frozen_water = true;
+            s.hour.get_or_insert(12.);
+            if s.kind == 0 {
+                s.kind = 1;
             }
         }
         270..=294 => {
@@ -5058,6 +5298,9 @@ fn edit_environment(s: &mut Scene, a: usize, date: &str) -> Result<(), String> {
             }
         }
         _ => unreachable!(),
+    }
+    if s.mode != 2 || s.season != 4 {
+        s.frozen_water = false;
     }
     Ok(())
 }
@@ -5610,6 +5853,531 @@ mod tests {
         cfg.refresh_named_presets();
         assert_eq!(cfg.common.kind, 11);
     }
+    // Isolated native test only. Insert into ui.rs::tests in the test checkout.
+    #[test]
+    #[ignore = "Actual external format6 pack, isolated LOCALAPPDATA and hidden D3D11 windows"]
+    fn actual_format6_weather_ice_native_import_preview_apply() {
+        use std::path::PathBuf;
+        let root = std::env::var_os("ATMOSPHERE_PALACE_UI_SANDBOX").expect("isolated root");
+        assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
+        let root = PathBuf::from(root);
+        assert!(root.ends_with("format6-ui-sandbox"));
+        assert_eq!(
+            std::fs::read_to_string(root.join("qa-marker.txt"))
+                .unwrap()
+                .trim(),
+            "atmosphere-format6-native-qa"
+        );
+        let out = PathBuf::from(
+            std::env::var_os("ATMOSPHERE_PALACE_UI_OUTPUT").expect("isolated actual output"),
+        );
+        assert!(out.is_dir() && std::fs::read_dir(&out).unwrap().next().is_none());
+        assert!(installed().unwrap().is_empty() && !path("settings.json").exists());
+        let pack_file = PathBuf::from(
+            std::env::var_os("ATMOSPHERE_PALACE_PACK").expect("actual format6 package"),
+        );
+        let imported = read_package(&pack_file.to_string_lossy()).unwrap();
+        let manifest = pack::parse(&imported).unwrap().0;
+        let expected = std::env::var("ATMOSPHERE_PALACE_EXPECTED_ID").expect("candidate ID");
+        assert_eq!(manifest.format, 6);
+        assert_eq!(manifest.id, expected);
+        assert!(pack::builtin(&manifest.id).is_none());
+        validate_import(&manifest).unwrap();
+        let city = manifest
+            .location
+            .clone()
+            .expect("declared Beijing palace location");
+        assert_eq!(city.timezone, "Asia/Shanghai");
+        assert!((city.latitude - 39.9207918361198).abs() < 1e-7);
+        assert!((city.longitude - 116.38632237911224).abs() < 1e-7);
+        let frozen = pack::frozen_package(&imported, &manifest).expect("validated frozen variant");
+        let fm = pack::parse(frozen).unwrap().0;
+        assert_eq!(fm.format, 5);
+        assert_eq!(fm.id, manifest.id);
+        let maps_for = |data: &[u8], m: &pack::Manifest| {
+            let a = pack::depth_attachments(data, m);
+            assert!(a.iter().all(Option::is_some));
+            a.iter()
+                .map(|x| {
+                    let (blob, crc) = x.unwrap();
+                    crate::depth::DepthMap::parse(blob, crc).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let liquid_maps = maps_for(&imported, &manifest);
+        let frozen_maps = maps_for(frozen, &fm);
+        assert!(
+            liquid_maps
+                .iter()
+                .chain(&frozen_maps)
+                .all(|x| x.width == 960 && x.height == 540 && x.same_calibration(&liquid_maps[0]))
+        );
+        assert!(
+            liquid_maps
+                .iter()
+                .all(|m| m.semantic.iter().any(|&x| x == 4))
+        );
+        assert!(
+            frozen_maps
+                .iter()
+                .all(|m| !m.semantic.iter().any(|&x| x == 4) && m.semantic.iter().any(|&x| x == 2))
+        );
+        let viewport = std::env::var("ATMOSPHERE_PALACE_VIEWPORT").expect("960x540 or 3440x1440");
+        let (ww, hh): (u32, u32) = match viewport.as_str() {
+            "960x540" => (960, 540),
+            "3440x1440" => (3440, 1440),
+            _ => panic!("unapproved viewport"),
+        };
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let layer = w("AtmosphereLayer");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: layer.as_ptr(),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                0,
+                w("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1096,
+                674,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let background = CreateWindowExW(
+                0,
+                w("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                ww as i32,
+                hh as i32,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!background.is_null());
+            assert_eq!(IsWindowVisible(hwnd), 0);
+            assert_eq!(IsWindowVisible(background), 0);
+            let mut list = [Screen {
+                h: background,
+                mon: Monitor {
+                    rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: ww as i32,
+                        bottom: hh as i32,
+                    },
+                    id: "format6-native-qa".into(),
+                },
+                gpu: gpu::Renderer::new(background, ww, hh).unwrap(),
+                thumbs: Rc::default(),
+                layers_changed: false,
+                frames: 0,
+                t: 0.,
+                last: None,
+                quiet_since: None,
+                restore_retry: None,
+                reason: "QA hidden isolated format6 import".into(),
+                sim: Simulation::default(),
+            }];
+            let initial = list[0].prepare("").unwrap();
+            list[0].apply(initial);
+            let old_texture = list[0].gpu.texture_key();
+            let mut cfg = Config {
+                fps: 60,
+                scale: 100,
+                disable_accent_sync: true,
+                disable_icon_weather: true,
+                disable_taskbar_weather: true,
+                disable_update_check: true,
+                ..Default::default()
+            };
+            cfg.common = Scene::preset(5);
+            cfg.store().unwrap();
+            let old_settings = std::fs::read(path("settings.json")).unwrap();
+            let mut panel = Panel::new(hwnd);
+            panel.refresh(&list[0]);
+            panel.reload_library().unwrap();
+            let mut staged = cfg.common.clone();
+            staged.package = pack::selection_id(&manifest.id).to_owned();
+            let installed_file = path(&format!("scene-{}.atmos", manifest.id));
+            assert!(!installed_file.exists());
+            let start = Instant::now();
+            panel
+                .stage(&list[0], staged, Some(imported.clone()))
+                .unwrap();
+            panel.set_page(0);
+            assert!(panel.load_pending());
+            let wait = Instant::now();
+            while panel.load_pending() {
+                panel.poll_scene_load(&mut cfg, &mut list);
+                assert_eq!(list[0].gpu.texture_key(), old_texture);
+                assert!(wait.elapsed() < Duration::from_secs(90));
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            let layers = panel.draft_layers().expect("prepared liquid preview");
+            assert!(layers.supports_frozen && !layers.frozen_water);
+            assert!(layers.location.as_ref().unwrap().same_site(&city));
+            assert_eq!(
+                panel.preview_source.as_ref().unwrap().bytes(),
+                imported.as_slice()
+            );
+            assert_eq!(cfg.common.package, "");
+            assert_eq!(std::fs::read(path("settings.json")).unwrap(), old_settings);
+            assert!(!installed_file.exists());
+
+            // UI location state is from the actual draft's validated manifest.
+            let mut paused = false;
+            panel.status(&cfg, &list, false);
+            assert!(!panel.snap.weather_manual && panel.snap.declared_location);
+            assert!(panel.snap.city.as_ref().unwrap().same_site(&city));
+            let wuxi = City {
+                name: "无锡 · 江苏".into(),
+                latitude: 31.57,
+                longitude: 120.3,
+                timezone: "Asia/Shanghai".into(),
+            };
+            cfg.set_manual_city(wuxi.clone()); // real geocoding selection uses this same Config method.
+            panel.status(&cfg, &list, false);
+            assert!(panel.snap.weather_manual);
+            assert!(panel.snap.city.as_ref().unwrap().same_site(&wuxi));
+            assert!(panel.command(21, &mut cfg, &mut list, &mut paused).unwrap());
+            panel.status(&cfg, &list, false);
+            assert!(!panel.snap.weather_manual);
+            assert!(panel.snap.city.as_ref().unwrap().same_site(&city));
+
+            // Select fixed ice through the actual environment command; Apply
+            // before complete variant preparation cannot publish old liquid.
+            panel
+                .command(265, &mut cfg, &mut list, &mut paused)
+                .unwrap();
+            assert!(panel.candidate.as_ref().unwrap().scene.frozen_water);
+            panel.command(23, &mut cfg, &mut list, &mut paused).unwrap();
+            assert!(panel.candidate.is_some() && !installed_file.exists());
+            let previous = panel.preview.as_ref().unwrap().texture_key();
+            panel.ensure_preview_variant(&list[0], true);
+            assert!(panel.load_pending() && !panel.draft_layers().unwrap().frozen_water);
+            // Rapid reversal before that generation completes must cancel it.
+            panel
+                .command(264, &mut cfg, &mut list, &mut paused)
+                .unwrap();
+            panel.ensure_preview_variant(&list[0], false);
+            assert!(!panel.load_pending() && !panel.draft_layers().unwrap().frozen_water);
+            assert_eq!(panel.preview.as_ref().unwrap().texture_key(), previous);
+            panel
+                .command(265, &mut cfg, &mut list, &mut paused)
+                .unwrap();
+            panel.ensure_preview_variant(&list[0], true);
+            let wait = Instant::now();
+            while panel.load_pending() {
+                panel.poll_scene_load(&mut cfg, &mut list);
+                assert_eq!(list[0].gpu.texture_key(), old_texture);
+                if panel.load_pending() {
+                    assert_eq!(panel.preview.as_ref().unwrap().texture_key(), previous);
+                    assert!(!panel.draft_layers().unwrap().frozen_water);
+                }
+                assert!(wait.elapsed() < Duration::from_secs(90));
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            let layers = panel
+                .draft_layers()
+                .expect("prepared actual frozen preview");
+            assert!(layers.supports_frozen && layers.frozen_water);
+            assert!(layers.location.as_ref().unwrap().same_site(&city));
+            assert!(
+                !layers
+                    .depth
+                    .as_ref()
+                    .unwrap()
+                    .semantic
+                    .iter()
+                    .any(|&x| x == 4)
+            );
+            assert!(
+                panel.transition.is_none(),
+                "liquid/ice preview must not crossfade"
+            );
+            assert_eq!(
+                panel.preview_source.as_ref().unwrap().bytes(),
+                imported.as_slice()
+            );
+            panel.status(&cfg, &list, false);
+            assert!(panel.snap.frozen_water);
+            panel.set_page(3);
+            let hdc = GetDC(hwnd);
+            assert!(!hdc.is_null());
+            let cv = panel.render(hdc).unwrap();
+            let mut ppm = format!("P6\n{} {}\n255\n", cv.w, cv.h).into_bytes();
+            for px in cv.pixels_at(0, 0).chunks_exact(4) {
+                ppm.extend_from_slice(&[px[2], px[1], px[0]])
+            }
+            std::fs::write(out.join("native-location-ice-panel.ppm"), ppm).unwrap();
+            drop(cv);
+            panel.set_page(0);
+            let mut sim = Simulation::default();
+            sim.tick_for(
+                &panel.candidate.as_ref().unwrap().scene,
+                &cfg,
+                Some(&city),
+                0.,
+            );
+            let mut p = sim.params;
+            p[22] = -1.;
+            let preview = panel.preview.as_mut().unwrap();
+            let ice_key = preview.texture_key();
+            preview.draw(p, false).unwrap();
+            let shot = preview.capture_rgba8().unwrap();
+            assert!(!shot.is_empty() && shot.iter().any(|&x| x > 10));
+            std::fs::write(out.join("native-frozen-preview.rgba"), shot).unwrap();
+
+            // Apply reuses exact complete frozen texture set, but saves the WHOLE
+            // format6 outer package (never the selected internal format5 payload).
+            panel.command(23, &mut cfg, &mut list, &mut paused).unwrap();
+            assert!(panel.candidate.is_none() && !panel.load_pending());
+            assert_eq!(list[0].gpu.texture_key(), ice_key);
+            assert!(list[0].gpu.layers.frozen_water);
+            assert_eq!(cfg.common.package, manifest.id);
+            let restored = Config::load();
+            assert!(restored.common.frozen_water && !restored.weather_manual);
+            assert!(
+                restored
+                    .effective_city(Some(&city))
+                    .unwrap()
+                    .same_site(&city)
+            );
+            assert_eq!(std::fs::read(&installed_file).unwrap(), imported);
+            assert!(
+                installed()
+                    .unwrap()
+                    .iter()
+                    .any(|(id, _)| id == &manifest.id)
+            );
+
+            let render_roles = |screen: &mut Screen, cfg: &Config, ice: bool| {
+                let mut bare = Scene::preset(15);
+                bare.pick = 0;
+                bare.season = 4;
+                bare.kind = 1;
+                bare.hour = Some(12.);
+                bare.absolute_hour = true;
+                bare.weather_override = true;
+                let roles = if ice {
+                    vec![
+                        ("winter-ice", bare, 0.),
+                        ("ice-thin", Scene::preset(17), 0.25),
+                        ("ice-mid", Scene::preset(16), 0.5),
+                        ("ice-thick", Scene::preset(15), 1.),
+                    ]
+                } else {
+                    vec![
+                        ("clear", Scene::preset(5), 0.),
+                        ("winter-liquid", bare, 0.),
+                        ("liquid-thin", Scene::preset(17), 0.25),
+                        ("liquid-mid", Scene::preset(16), 0.5),
+                        ("liquid-thick", Scene::preset(15), 1.),
+                    ]
+                };
+                let mut hashes = Vec::new();
+                for (label, mut scene, amount) in roles {
+                    scene.package = manifest.id.clone();
+                    scene.frozen_water = ice;
+                    screen.gpu.reset_weather_for_scene();
+                    let mut sim = Simulation::default();
+                    sim.tick_for(&scene, cfg, Some(&city), 0.);
+                    let mut p = sim.params;
+                    p[22] = -1.;
+                    assert!(
+                        (p[11] - amount).abs() < 1e-5,
+                        "unexpected snow amount: {label}"
+                    );
+                    screen.gpu.draw(p, false).unwrap();
+                    let frame = screen.gpu.capture_rgba8().unwrap();
+                    assert_eq!(frame.len(), ww as usize * hh as usize * 4);
+                    assert!(
+                        frame
+                            .chunks_exact(4)
+                            .any(|x| x[0] > 20 || x[1] > 20 || x[2] > 20)
+                    );
+                    assert!(
+                        frame
+                            .chunks_exact(4)
+                            .any(|x| x[0] < 100 || x[1] < 100 || x[2] < 100)
+                    );
+                    hashes.push(crc32fast::hash(&frame));
+                    std::fs::write(out.join(format!("{viewport}-{label}.rgba")), frame).unwrap();
+                }
+                assert!(hashes.windows(2).all(|x| x[0] != x[1]));
+                hashes
+            };
+            let ih = render_roles(&mut list[0], &cfg, true);
+
+            // Reload the installed whole pack in the opposite fixed state;
+            // desktop retains complete frozen frame/resources until actual Apply.
+            let mut liquid = cfg.common.clone();
+            liquid.frozen_water = false;
+            panel.stage(&list[0], liquid, None).unwrap();
+            let wait = Instant::now();
+            while panel.load_pending() {
+                panel.poll_scene_load(&mut cfg, &mut list);
+                assert_eq!(list[0].gpu.texture_key(), ice_key);
+                assert!(wait.elapsed() < Duration::from_secs(90));
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            let layers = panel.draft_layers().unwrap();
+            assert!(!layers.frozen_water && layers.supports_frozen);
+            assert!(
+                layers
+                    .depth
+                    .as_ref()
+                    .unwrap()
+                    .semantic
+                    .iter()
+                    .any(|&x| x == 4)
+            );
+            assert_eq!(
+                panel.preview_source.as_ref().unwrap().bytes(),
+                imported.as_slice()
+            );
+            let liquid_key = panel.preview.as_ref().unwrap().texture_key();
+            panel.command(23, &mut cfg, &mut list, &mut paused).unwrap();
+            assert_eq!(list[0].gpu.texture_key(), liquid_key);
+            assert!(!list[0].gpu.layers.frozen_water);
+            assert!(!Config::load().common.frozen_water);
+            assert_eq!(std::fs::read(&installed_file).unwrap(), imported);
+            let lh = render_roles(&mut list[0], &cfg, false);
+            assert!(ih.iter().zip(&lh[1..]).all(|(a, b)| a != b));
+
+            // Exercise the production runtime WakeLoad path (not just the explicit
+            // UI preview) on controlled chronological cold -> warm history.
+            let mut live = Scene::default();
+            live.package = manifest.id.clone();
+            live.season = 4;
+            cfg.common = live;
+            let policy = manifest.freeze_policy().unwrap();
+            let key = crate::freeze::location_key(&manifest.id, &city, policy);
+            let stamp = chrono::Utc::now().timestamp();
+            let last = stamp.div_euclid(3600) * 3600 - 3600;
+            let cold = (0..policy.freeze_hours)
+                .map(|i| crate::weather::TemperatureHour {
+                    at: last - (policy.freeze_hours - 1 - i) as i64 * 3600,
+                    temp: -5.,
+                })
+                .collect::<Vec<_>>();
+            let mut state = crate::freeze::State::default();
+            assert!(state.update(&key, policy, &cold, stamp));
+            cfg.freeze_states.insert(key.clone(), state.clone());
+            cfg.store().unwrap();
+            cfg = Config::load();
+            assert!(crate::scene_runtime::desired_frozen(
+                &cfg.common,
+                &cfg,
+                &list[0].gpu.layers.meta(),
+                stamp
+            ));
+            let previous_frame = list[0].gpu.capture_rgba8().unwrap();
+            let previous_key = list[0].gpu.texture_key();
+            let mut wake =
+                crate::WakeLoad::new_variant(0, &list[0], manifest.id.clone(), true, &panel);
+            assert!(wake.valid(&list[0], &manifest.id, true));
+            let wait = Instant::now();
+            loop {
+                if let Some(prepared) = wake.poll(&list).unwrap() {
+                    assert!(prepared.0.frozen_water);
+                    assert_ne!(prepared.0.source_key, list[0].gpu.layers.source_key);
+                    assert_eq!(list[0].gpu.capture_rgba8().unwrap(), previous_frame);
+                    list[0].restore(prepared);
+                    break;
+                }
+                assert_eq!(list[0].gpu.texture_key(), previous_key);
+                assert!(wait.elapsed() < Duration::from_secs(90));
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            assert!(!wake.valid(&list[0], &manifest.id, true));
+            assert!(list[0].gpu.layers.frozen_water);
+            assert!(
+                !list[0]
+                    .gpu
+                    .layers
+                    .depth
+                    .as_ref()
+                    .unwrap()
+                    .semantic
+                    .contains(&4)
+            );
+            drop(wake);
+            // The existing state is stable on missing history and survives restart;
+            // only a complete warm window switches it back.
+            assert!(state.update(&key, policy, &[], stamp + 3600));
+            let warm = (1..=policy.thaw_hours)
+                .map(|i| crate::weather::TemperatureHour {
+                    at: last + i as i64 * 3600,
+                    temp: 7.,
+                })
+                .collect::<Vec<_>>();
+            let later = stamp + policy.thaw_hours as i64 * 3600;
+            assert!(!state.update(&key, policy, &warm, later));
+            cfg.freeze_states.insert(key.clone(), state);
+            cfg.store().unwrap();
+            cfg = Config::load();
+            assert!(!crate::scene_runtime::desired_frozen(
+                &cfg.common,
+                &cfg,
+                &list[0].gpu.layers.meta(),
+                later
+            ));
+            let mut wake =
+                crate::WakeLoad::new_variant(0, &list[0], manifest.id.clone(), false, &panel);
+            assert!(wake.valid(&list[0], &manifest.id, false));
+            let old_key = list[0].gpu.texture_key();
+            let wait = Instant::now();
+            loop {
+                if let Some(prepared) = wake.poll(&list).unwrap() {
+                    assert!(!prepared.0.frozen_water);
+                    list[0].restore(prepared);
+                    break;
+                }
+                assert_eq!(list[0].gpu.texture_key(), old_key);
+                assert!(wait.elapsed() < Duration::from_secs(90));
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            assert!(
+                list[0]
+                    .gpu
+                    .layers
+                    .depth
+                    .as_ref()
+                    .unwrap()
+                    .semantic
+                    .contains(&4)
+            );
+            println!(
+                "FORMAT6_AUTO_STATE actual runtime atomic cold/thaw WakeLoad, restart and cache gap OK"
+            );
+            println!(
+                "FORMAT6_NATIVE_UI {} {}x{}: location follow/manual/restore, canceled stale ice draft, atomic complete variant swap, exact preview/apply+whole package, restart flag, 4+5 actual GPU frames, elapsed {:?}",
+                manifest.id,
+                ww,
+                hh,
+                start.elapsed()
+            );
+            ReleaseDC(hwnd, hdc);
+            drop(panel);
+            drop(list);
+            DestroyWindow(background);
+            DestroyWindow(hwnd);
+        }
+    }
 }
 impl Drop for Panel {
     fn drop(&mut self) {
@@ -5630,4 +6398,38 @@ enum BtnKind {
     Secondary,
     Subtle,
     AccentSoft,
+}
+
+#[cfg(test)]
+mod fixed_ice_environment_tests {
+    use super::*;
+    #[test]
+    fn fixed_ice_selection_is_explicit_and_resets_in_other_modes() {
+        let mut sc = Scene {
+            mode: 2,
+            package: "sample".into(),
+            ..Scene::default()
+        };
+        edit_environment(&mut sc, 265, "").unwrap();
+        assert_eq!(sc.mode, 2);
+        assert_eq!(sc.season, 4);
+        assert!(sc.frozen_water);
+        assert!(scene_title(&sc).contains("冻河"));
+        edit_environment(&mut sc, 241, "").unwrap();
+        assert!(sc.frozen_water);
+        edit_environment(&mut sc, 264, "").unwrap();
+        assert!(!sc.frozen_water);
+        edit_environment(&mut sc, 265, "").unwrap();
+        edit_environment(&mut sc, 240, "").unwrap();
+        assert!(!sc.frozen_water);
+        assert_eq!(sc.mode, 0);
+        edit_environment(&mut sc, 265, "").unwrap();
+        edit_environment(&mut sc, 225, "").unwrap();
+        assert!(!sc.frozen_water);
+        assert_eq!(sc.season, 4);
+        let json = serde_json::to_vec(&sc).unwrap();
+        let legacy: Scene = serde_json::from_str("{\"mode\":2,\"season\":4}").unwrap();
+        assert!(!legacy.frozen_water);
+        assert!(serde_json::from_slice::<Scene>(&json).unwrap() == sc);
+    }
 }

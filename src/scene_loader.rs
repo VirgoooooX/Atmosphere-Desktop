@@ -31,12 +31,16 @@ fn stamp(path: &PathBuf) -> Option<Stamp> {
 pub struct Source {
     bytes: Bytes,
     watch: Option<(PathBuf, Option<Stamp>)>,
+    frozen_water: bool,
+    meta: Option<gpu::SceneMeta>,
 }
 impl Source {
     pub fn imported(data: Arc<[u8]>) -> Self {
         Self {
             bytes: Bytes::Owned(data),
             watch: None,
+            frozen_water: false,
+            meta: None,
         }
     }
     pub fn bytes(&self) -> &[u8] {
@@ -45,12 +49,24 @@ impl Source {
             Bytes::Owned(b) => b,
         }
     }
+    pub fn with_frozen(mut self, requested: bool) -> Self {
+        self.frozen_water = requested;
+        self.meta = None;
+        self
+    }
+    pub fn frozen(&self) -> bool {
+        self.frozen_water
+    }
+    pub fn meta(&self) -> Option<&gpu::SceneMeta> {
+        self.meta.as_ref()
+    }
     pub fn current(&self) -> bool {
         self.watch.as_ref().is_none_or(|(p, s)| stamp(p) == *s)
     }
 }
 pub enum Request {
     Package(String),
+    PackageVariant(String, bool),
     Exact(Source),
 }
 pub enum Event {
@@ -179,14 +195,32 @@ impl Job {
                 Cow::Owned(x) => Bytes::Owned(x.into()),
             },
             watch: Some((path, after)),
+            frozen_water: false,
+            meta: None,
         })
     }
-    fn decode(&self, source: Source) -> Result<(), String> {
+    fn decode(&self, mut source: Source) -> Result<(), String> {
         if self.cancelled() {
             return Err("cancelled".into());
         }
-        let data = source.bytes();
-        let (m, layers) = pack::parse(data)?;
+        // Clone only the Arc/static byte reference; decode selected payload in the
+        // worker. Keep the full outer package in Source for Apply/install fidelity.
+        let original = source.clone();
+        let data = original.bytes();
+        let (outer, primary) = pack::parse(data)?;
+        let ice = if source.frozen_water {
+            pack::frozen_package(data, &outer)
+        } else {
+            None
+        };
+        source.frozen_water = ice.is_some();
+        source.meta = Some(gpu::SceneMeta::new(data, &outer, source.frozen_water));
+        let (selected, m, layers) = if let Some(ice) = ice {
+            let (m, layers) = pack::parse(ice)?;
+            (ice, m, layers)
+        } else {
+            (data, outer, primary)
+        };
         self.send(Event::Begin {
             format: m.format,
             exposure: m.exposure,
@@ -240,29 +274,35 @@ impl Job {
         if self.cancelled() {
             return Err("cancelled".into());
         }
-        let depth = gpu::prepare_depth(data, &m);
+        let depth = gpu::prepare_depth(selected, &m);
         self.send(Event::Done { depth, thumbs })
     }
     fn run(&self) {
         let result = match &self.request {
             Request::Exact(source) => self.decode(source.clone()),
-            Request::Package(id) => self.package(id).and_then(|source| {
-                let loaded = self.decode(source.clone());
-                if loaded.is_err()
-                    && !self.cancelled()
-                    && matches!(&source.bytes, Bytes::Owned(_))
-                    && let Some(b) = pack::builtin(id)
-                {
-                    // A corrupt newer local override must never mix layers with the builtin.
-                    // A new Begin event atomically drops any partially uploaded old data.
-                    self.decode(Source {
-                        bytes: Bytes::Static(b.bytes),
-                        watch: source.watch,
-                    })
-                } else {
-                    loaded
-                }
-            }),
+            Request::Package(id) | Request::PackageVariant(id, _) => {
+                self.package(id).and_then(|source| {
+                    let requested = matches!(&self.request, Request::PackageVariant(_, true));
+                    let source = source.with_frozen(requested);
+                    let loaded = self.decode(source.clone());
+                    if loaded.is_err()
+                        && !self.cancelled()
+                        && matches!(&source.bytes, Bytes::Owned(_))
+                        && let Some(b) = pack::builtin(id)
+                    {
+                        // A corrupt newer local override must never mix layers with the builtin.
+                        // A new Begin event atomically drops any partially uploaded old data.
+                        self.decode(Source {
+                            bytes: Bytes::Static(b.bytes),
+                            watch: source.watch,
+                            frozen_water: false,
+                            meta: None,
+                        })
+                    } else {
+                        loaded
+                    }
+                })
+            }
         };
         if let Err(e) = result {
             if !self.cancelled() {

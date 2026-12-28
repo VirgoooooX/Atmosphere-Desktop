@@ -56,6 +56,9 @@ pub struct Scene {
     pub date: Option<NaiveDate>,
     pub day: u32,
     pub package: String,
+    /// Explicit ice rendering for fixed winter mode, only on supported scenes.
+    /// Live freezing uses real temperature state, not this preset field.
+    pub frozen_water: bool,
 }
 impl Scene {
     pub fn solar_pick(&self) -> u8 {
@@ -127,6 +130,11 @@ pub struct Config {
     pub favorites: Vec<Scene>,
     pub city: Option<City>,
     pub cache: Option<Forecast>,
+    /// Old configurations migrate to follow-scene; city remains their
+    /// fallback for packages with no declared geographic location.
+    pub weather_manual: bool,
+    pub weather_caches: BTreeMap<String, Forecast>,
+    pub freeze_states: BTreeMap<String, crate::freeze::State>,
     pub fps: u32,
     pub scale: u32,
     pub battery_full: bool,
@@ -320,6 +328,7 @@ impl Config {
         {
             if scene.package.eq_ignore_ascii_case(id) {
                 scene.package.clear();
+                scene.frozen_water = false;
             }
         }
     }
@@ -370,11 +379,86 @@ impl Config {
             &mut self.common
         }
     }
+    pub fn effective_city<'a>(&'a self, location: Option<&'a City>) -> Option<&'a City> {
+        if self.weather_manual {
+            self.city.as_ref()
+        } else {
+            location.or(self.city.as_ref())
+        }
+    }
+
+    pub fn set_manual_city(&mut self, city: City) {
+        self.city = Some(city);
+        self.weather_manual = true;
+    }
+    pub fn follow_scene_weather(&mut self) {
+        self.weather_manual = false;
+    }
+
+    /// Weather is indexed by physical site, not by display label or package.
+    /// The old single-cache setting remains readable and serves as fallback.
+    pub fn cached_for(&self, city: &City) -> Option<&Forecast> {
+        self.weather_caches
+            .get(&city.key())
+            .filter(|f| f.city.same_site(city))
+            .into_iter()
+            .chain(self.cache.iter().filter(|f| f.city.same_site(city)))
+            .max_by_key(|f| (f.at, f.history_attempted))
+    }
+    pub fn utc_offset_for(&self, city: Option<&City>) -> i32 {
+        city.and_then(|c| self.cached_for(c).map(|f| f.offset))
+            .or_else(|| {
+                city.and_then(|c| match c.timezone.as_str() {
+                    "Asia/Shanghai" | "Asia/Hong_Kong" | "Asia/Taipei" => Some(8 * 3600),
+                    "GMT" | "UTC" | "Etc/UTC" => Some(0),
+                    _ => None,
+                })
+            })
+            .unwrap_or_else(|| Local::now().offset().local_minus_utc())
+            .clamp(-50400, 50400)
+    }
+    pub fn forecast_for(&self, city: &City) -> Option<&Forecast> {
+        let now = Utc::now().timestamp();
+        self.cached_for(city)
+            .filter(|f| (0..7200).contains(&now.saturating_sub(f.at)))
+    }
+
+    /// Caller must establish that this request is still the current generation
+    /// for its site; reject misrouted results, future and out-of-order data.
+    pub fn accept_forecast(&mut self, expected: &City, forecast: Forecast) -> bool {
+        let now = Utc::now().timestamp();
+        if !forecast.city.same_site(expected)
+            || !forecast.temp.is_finite()
+            || !(0..7200).contains(&now.saturating_sub(forecast.at))
+            || self
+                .cached_for(expected)
+                .is_some_and(|old| old.at > forecast.at)
+        {
+            return false;
+        }
+        // Keep legacy single-cache functionality for scenes without metadata.
+        if self.city.as_ref().is_some_and(|c| c.same_site(expected)) {
+            self.cache = Some(forecast.clone());
+        }
+        self.weather_caches.insert(expected.key(), forecast);
+        // Independent displays can have different sites. Retain a bounded
+        // copy of recent weather; never grow settings indefinitely.
+        while self.weather_caches.len() > 32 {
+            let Some(key) = self
+                .weather_caches
+                .iter()
+                .min_by_key(|(_, f)| f.at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.weather_caches.remove(&key);
+        }
+        true
+    }
     pub fn forecast(&self) -> Option<&Forecast> {
-        self.cache.as_ref().filter(|c| {
-            Some(&c.city) == self.city.as_ref()
-                && Utc::now().timestamp().saturating_sub(c.at) < 7200
-        })
+        self.effective_city(None)
+            .and_then(|city| self.forecast_for(city))
     }
 }
 #[derive(Default, Clone)]
@@ -436,20 +520,19 @@ impl Simulation {
     }
 
     pub fn tick(&mut self, scene: &Scene, cfg: &Config, dt: f32) {
+        self.tick_for(scene, cfg, None, dt);
+    }
+
+    pub fn tick_for(&mut self, scene: &Scene, cfg: &Config, location: Option<&City>, dt: f32) {
         if !self.initialized {
             self.seed = Utc::now().timestamp_millis() as u32;
         }
         self.elapsed += dt as f64;
         let t = self.elapsed as f32;
         let mut target = [0.; 32];
-        let forecast = cfg.forecast();
-        let offset = cfg
-            .cache
-            .as_ref()
-            .filter(|c| Some(&c.city) == cfg.city.as_ref())
-            .map(|f| f.offset)
-            .unwrap_or_else(|| Local::now().offset().local_minus_utc())
-            .clamp(-50400, 50400);
+        let site = cfg.effective_city(location);
+        let forecast = site.and_then(|city| cfg.forecast_for(city));
+        let offset = cfg.utc_offset_for(site);
         let now = Utc::now().naive_utc() + chrono::Duration::seconds(offset as _);
         let date = scene.date.unwrap_or(now.date());
         let random = scene.mode == 3;
@@ -1275,4 +1358,102 @@ fn old_meadow_override_becomes_embedded_without_settings_loss() {
     println!(
         "actual old meadow v1 + configuration: one embedded v3, no mutation, stable selected ID/favorites"
     );
+}
+
+#[cfg(test)]
+mod weather_site_tests {
+    use super::*;
+    fn city(name: &str, lat: f64, lon: f64, tz: &str) -> City {
+        City {
+            name: name.into(),
+            latitude: lat,
+            longitude: lon,
+            timezone: tz.into(),
+        }
+    }
+    fn forecast(city: &City, at: i64, kind: u8) -> Forecast {
+        Forecast {
+            city: city.clone(),
+            at,
+            offset: 28800,
+            kind,
+            depth: 0.,
+            residue: 0.,
+            rainbow: 0.,
+            temp: -4.,
+            air: None,
+            daylight: None,
+            history: Vec::new(),
+            history_attempted: false,
+        }
+    }
+    #[test]
+    fn old_city_is_fallback_and_declared_sites_follow_by_default() {
+        let old = city("无锡", 31.5, 120.3, "Asia/Shanghai");
+        let palace = city("故宫", 39.92, 116.38, "Asia/Shanghai");
+        let cfg_old = serde_json::json!({"city":old,"cache":{
+            "city":old,"at":Utc::now().timestamp(),"offset":28800,"kind":2,"depth":0.0,"temp":2.0
+        },"fps":90,"scale":75});
+        let mut cfg: Config = serde_json::from_value(cfg_old).unwrap();
+        assert!(!cfg.weather_manual);
+        assert!(cfg.effective_city(None).unwrap().same_site(&old));
+        assert!(
+            cfg.effective_city(Some(&palace))
+                .unwrap()
+                .same_site(&palace)
+        );
+        assert_eq!(cfg.forecast().unwrap().kind, 2);
+        assert!(cfg.forecast_for(&palace).is_none());
+        assert!(cfg.forecast().unwrap().history.is_empty());
+        assert_eq!(cfg.fps, 90);
+        assert_eq!(cfg.scale, 75);
+        cfg.set_manual_city(old.clone());
+        assert!(cfg.effective_city(Some(&palace)).unwrap().same_site(&old));
+        let blob = serde_json::to_vec(&cfg).unwrap();
+        let mut loaded: Config = serde_json::from_slice(&blob).unwrap();
+        assert!(loaded.weather_manual);
+        loaded.follow_scene_weather();
+        assert!(
+            loaded
+                .effective_city(Some(&palace))
+                .unwrap()
+                .same_site(&palace)
+        );
+        assert!(loaded.effective_city(None).unwrap().same_site(&old));
+    }
+
+    #[test]
+    fn weather_cache_identity_order_freshness_and_multisite_isolation() {
+        let a = city("北京", 39.92, 116.38, "Asia/Shanghai");
+        let b = city("无锡", 31.5, 120.3, "Asia/Shanghai");
+        let mut alias = a.clone();
+        alias.name = "故宫".into();
+        let now = Utc::now().timestamp();
+        let mut cfg = Config::default();
+        assert!(cfg.accept_forecast(&a, forecast(&a, now - 5, 10)));
+        assert!(cfg.accept_forecast(&b, forecast(&b, now - 4, 1)));
+        assert!(!cfg.accept_forecast(&b, forecast(&a, now, 7)));
+        assert!(!cfg.accept_forecast(&a, forecast(&a, now - 6, 5)));
+        assert!(!cfg.accept_forecast(&a, forecast(&a, now + 3600, 4)));
+        assert_eq!(cfg.forecast_for(&alias).unwrap().kind, 10);
+        assert_eq!(cfg.forecast_for(&b).unwrap().kind, 1);
+        assert_eq!(cfg.utc_offset_for(Some(&a)), 28800);
+        let mut fresh = Simulation::default();
+        let sc = Scene::default();
+        fresh.tick_for(&sc, &cfg, Some(&a), 0.);
+        let pa = fresh.params;
+        let mut other = Simulation::default();
+        other.tick_for(&sc, &cfg, Some(&b), 0.);
+        assert_ne!(
+            pa[9], other.params[9],
+            "independent scenes use independent current weather"
+        );
+        cfg.set_manual_city(b.clone());
+        assert_eq!(cfg.effective_city(Some(&a)).unwrap().key(), b.key());
+        for i in 0..40 {
+            let c = city("another", i as f64, 0., "UTC");
+            assert!(cfg.accept_forecast(&c, forecast(&c, now, 2)));
+        }
+        assert!(cfg.weather_caches.len() <= 32);
+    }
 }

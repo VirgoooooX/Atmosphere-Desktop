@@ -5,11 +5,13 @@ mod depth;
 mod desktop;
 #[cfg(test)]
 mod distribution_qa;
+mod freeze;
 mod icon_snow;
 mod model;
 mod moon;
 mod particles;
 mod scene_loader;
+mod scene_runtime;
 mod ui;
 mod ui_draw;
 mod update;
@@ -354,6 +356,28 @@ impl Screen {
         }
     }
 
+    unsafe fn prepare_for_cfg(
+        &self,
+        id: &str,
+        scene: &Scene,
+        cfg: &Config,
+    ) -> Result<ui::PreparedScene, String> {
+        let bytes = package(id)?;
+        let manifest = pack::parse(bytes.as_ref())?.0;
+        let meta = gpu::SceneMeta::new(bytes.as_ref(), &manifest, false);
+        let frozen =
+            scene_runtime::desired_frozen(scene, cfg, &meta, chrono::Utc::now().timestamp());
+        match ui::prepare_scene_variant(&self.gpu, bytes.as_ref(), frozen) {
+            Err(e)
+                if matches!(bytes, std::borrow::Cow::Owned(_)) && pack::builtin(id).is_some() =>
+            {
+                eprintln!("本地场景更新无法解码，恢复同 ID 内置场景：{e}");
+                ui::prepare_scene(&self.gpu, pack::builtin(id).unwrap().bytes)
+            }
+            result => result,
+        }
+    }
+
     fn apply(&mut self, scene: ui::PreparedScene) {
         (self.gpu.layers, self.thumbs) = scene;
         self.gpu.reset_weather_for_scene();
@@ -411,27 +435,40 @@ struct WakeLoad {
     monitor: String,
     device: usize,
     id: String,
+    frozen_water: bool,
     session: scene_loader::Session,
     source: Option<scene_loader::Source>,
     builder: Option<gpu::SceneUpload>,
 }
 impl WakeLoad {
+    #[cfg(test)]
     fn new(index: usize, screen: &Screen, id: String, panel: &ui::Panel) -> Self {
+        Self::new_variant(index, screen, id, false, panel)
+    }
+    fn new_variant(
+        index: usize,
+        screen: &Screen,
+        id: String,
+        frozen_water: bool,
+        panel: &ui::Panel,
+    ) -> Self {
         Self {
             index,
             monitor: screen.mon.id.clone(),
             device: screen.gpu.device_key(),
-            session: panel.start_restore(id.clone()),
+            session: panel.start_restore_variant(id.clone(), frozen_water),
             id,
+            frozen_water,
             source: None,
             builder: None,
         }
     }
-    fn valid(&self, screen: &Screen, id: &str) -> bool {
+    fn valid(&self, screen: &Screen, id: &str, desired: bool) -> bool {
         self.monitor == screen.mon.id
             && self.device == screen.gpu.device_key()
             && self.id == id
-            && !screen.gpu.scene_resident()
+            && self.frozen_water == desired
+            && (!screen.gpu.scene_resident() || screen.gpu.layers.frozen_water != desired)
     }
     unsafe fn poll(&mut self, list: &[Screen]) -> Result<Option<ui::PreparedScene>, String> {
         use scene_loader::Event;
@@ -444,7 +481,11 @@ impl WakeLoad {
                 source,
             }) => {
                 let mut b = gpu::SceneUpload::new(format, exposure, name);
-                b.bind_source(source.bytes());
+                b.bind_meta(
+                    source
+                        .meta()
+                        .ok_or("restore missing validated scene identity")?,
+                );
                 // A peer may still be playing this exact revision. Dropping the
                 // session cancels further decoding and leaves its clock untouched.
                 if let Some(peer) = list.iter().find(|other| {
@@ -559,13 +600,19 @@ unsafe fn screens(cfg: &mut Config, rebuilding: bool) -> Result<Vec<Screen>, Str
         if let Some(other) = out.iter().find(|other| {
             other.gpu.device_key() == s.gpu.device_key()
                 && pack::same_scene(&cfg.scene(&other.mon.id).package, id)
+                && scene_runtime::desired_frozen(
+                    cfg.scene(&s.mon.id),
+                    cfg,
+                    &other.gpu.layers.meta(),
+                    chrono::Utc::now().timestamp(),
+                ) == other.gpu.layers.frozen_water
                 && !fallback.contains(&other.mon.id)
         }) {
             s.apply((other.gpu.layers.clone(), other.thumbs.clone()));
             out.push(s);
             continue;
         }
-        let scene = match s.prepare(id) {
+        let scene = match s.prepare_for_cfg(id, cfg.scene(&s.mon.id), cfg) {
             Ok(scene) => scene,
             Err(e) if !id.is_empty() => {
                 eprintln!("{} 场景加载失败，恢复内置山谷林海：{e}", s.mon.id);
@@ -683,9 +730,8 @@ unsafe fn run(
     } else {
         accent::Sync::new()
     };
-    if let Some(f) = cfg.forecast() {
-        panel.net.next = f.at.saturating_add(1800);
-    }
+    let mut weather_queue = scene_runtime::WeatherQueue::new();
+    let mut weather_check = Instant::now();
     let mut update = Instant::now();
     let mut shared = Simulation::default();
     let mut playing = None;
@@ -703,6 +749,7 @@ unsafe fn run(
     let mut stage = 0;
     let mut wake_load: Option<WakeLoad> = None;
     let mut wake_needed = Vec::new();
+    let mut wake_variants = Vec::new();
     loop {
         let mut msg = MSG::default();
         let mut rebuild = false;
@@ -808,6 +855,8 @@ unsafe fn run(
                 if let Some(old) = list.iter().find(|old| old.mon.id == screen.mon.id) {
                     screen.sim = old.sim.clone();
                     screen.thumbs = old.thumbs.clone();
+                    screen.gpu.layers.set_meta(&old.gpu.layers.meta());
+                    screen.gpu.layers.name.clone_from(&old.gpu.layers.name);
                     screen.gpu.keep_frame(screen.h, &old.gpu);
                 }
             }
@@ -884,7 +933,7 @@ unsafe fn run(
             },
         );
         let mut active = false;
-        let mut weather_needed = false;
+        let stamp = chrono::Utc::now().timestamp();
         if prev_mode != cfg.independent {
             shared = list[panel.index].sim.clone();
             prev_mode = cfg.independent;
@@ -900,6 +949,7 @@ unsafe fn run(
             !panel_hidden && panel.preview_active() && panel.candidate.is_none();
         wake_needed.resize(list.len(), false);
         wake_needed.fill(false);
+        wake_variants.resize(list.len(), false);
         for (i, s) in list.iter_mut().enumerate() {
             let playback =
                 playback_reason(s.mon.rect, blocker, cfg.always, paused, FLAGS.load(Relaxed));
@@ -915,7 +965,12 @@ unsafe fn run(
                 next = next.min(deadline);
             }
             let resident = s.gpu.scene_resident();
-            wake_needed[i] = !resident && (!frozen || preview_wants_scene);
+            let desired =
+                scene_runtime::desired_layers(cfg.scene(&s.mon.id), &cfg, &s.gpu.layers, stamp);
+            wake_variants[i] = desired;
+            let variant_needed =
+                resident && s.gpu.layers.supports_frozen && s.gpu.layers.frozen_water != desired;
+            wake_needed[i] = (!resident || variant_needed) && (!frozen || preview_wants_scene);
             if !resident
                 && !wake_needed[i]
                 && can_park
@@ -924,7 +979,15 @@ unsafe fn run(
             {
                 s.gpu.sleep(s.h);
             }
-            let reason = if !resident && !frozen {
+            let reason = if variant_needed && !frozen {
+                if s.restore_retry.is_some_and(|t| t > now) {
+                    "冻河状态切换失败 · 等待重试"
+                } else if desired {
+                    "正在切换冻结河面"
+                } else {
+                    "正在切换液态河面"
+                }
+            } else if !resident && !frozen {
                 if s.restore_retry.is_some_and(|t| t > now) {
                     "恢复失败 · 等待重试"
                 } else {
@@ -944,7 +1007,10 @@ unsafe fn run(
                 s.reason = reason.into();
                 changed = true;
             }
-            if frozen || !resident {
+            // During a geometric water-state transition retain the last submitted
+            // complete frame. Never blend the old liquid/ice geometry or draw
+            // with a mismatched depth set. Once loaded, resume without dt replay.
+            if frozen || !resident || variant_needed {
                 s.last = None;
                 continue;
             }
@@ -958,7 +1024,6 @@ unsafe fn run(
             }
             let scene = cfg.scene(&s.mon.id);
             active = true;
-            weather_needed |= scene.kind == 0 && scene.mode == 0;
             let mut dt = 0.;
             if let Some(last) = s.last {
                 if last + interval > now {
@@ -969,10 +1034,16 @@ unsafe fn run(
                 s.t += dt as f64;
             }
             if cfg.independent {
-                s.sim.tick(scene, &cfg, dt);
+                s.sim
+                    .tick_for(scene, &cfg, s.gpu.layers.location.as_ref(), dt);
             } else {
                 if !shared_updated {
-                    shared.tick(scene, &cfg, frame_step(now, playing));
+                    shared.tick_for(
+                        scene,
+                        &cfg,
+                        s.gpu.layers.location.as_ref(),
+                        frame_step(now, playing),
+                    );
                     playing = Some(now);
                     shared_updated = true;
                 }
@@ -1061,6 +1132,33 @@ unsafe fn run(
                         }
                     }
                 }
+                // Apply may have changed package, site, mode and requested
+                // water variant in this very iteration. Recompute targets
+                // before accepting an older WakeLoad or sharing its views.
+                for (i, s) in list.iter().enumerate() {
+                    let desired = scene_runtime::desired_layers(
+                        cfg.scene(&s.mon.id),
+                        &cfg,
+                        &s.gpu.layers,
+                        stamp,
+                    );
+                    wake_variants[i] = desired;
+                    let paused_frame = s.frames > 0
+                        && playback_reason(
+                            s.mon.rect,
+                            blocker,
+                            cfg.always,
+                            paused,
+                            FLAGS.load(Relaxed),
+                        ) != "播放中";
+                    let preview_wants = !panel_hidden
+                        && panel.index == i
+                        && panel.preview_active()
+                        && panel.candidate.is_none();
+                    wake_needed[i] = (!s.gpu.scene_resident()
+                        || s.gpu.layers.frozen_water != desired)
+                        && (!paused_frame || preview_wants);
+                }
             }
             if panel.load_pending() {
                 next = next.min(Instant::now() + Duration::from_millis(8));
@@ -1071,9 +1169,9 @@ unsafe fn run(
         if let Some(mut load) = wake_load.take()
             && !panel.load_pending()
             && wake_needed.get(load.index) == Some(&true)
-            && list
-                .get(load.index)
-                .is_some_and(|s| load.valid(s, &cfg.scene(&s.mon.id).package))
+            && list.get(load.index).is_some_and(|s| {
+                load.valid(s, &cfg.scene(&s.mon.id).package, wake_variants[load.index])
+            })
         {
             let i = load.index;
             match load.poll(&list) {
@@ -1082,6 +1180,7 @@ unsafe fn run(
                     let device = list[i].gpu.device_key();
                     for (j, &needed) in wake_needed.iter().enumerate() {
                         if needed
+                            && wake_variants[j] == load.frozen_water
                             && list[j].gpu.device_key() == 0
                             && pack::same_scene(&cfg.scene(&list[j].mon.id).package, &load.id)
                             && let Err(e) = wake_device(&mut list, j)
@@ -1093,6 +1192,7 @@ unsafe fn run(
                     for (j, screen) in list.iter_mut().enumerate() {
                         if j != i
                             && wake_needed[j]
+                            && wake_variants[j] == load.frozen_water
                             && screen.gpu.device_key() == device
                             && pack::same_scene(&cfg.scene(&screen.mon.id).package, &load.id)
                         {
@@ -1122,7 +1222,7 @@ unsafe fn run(
         if wake_load.is_none() && !panel.load_pending() {
             for i in 0..list.len() {
                 let s = &list[i];
-                if wake_needed[i] && !s.gpu.scene_resident() {
+                if wake_needed[i] {
                     if let Some(retry) = s.restore_retry
                         && retry > now
                     {
@@ -1137,10 +1237,11 @@ unsafe fn run(
                         continue;
                     }
                     let s = &list[i];
-                    wake_load = Some(WakeLoad::new(
+                    wake_load = Some(WakeLoad::new_variant(
                         i,
                         s,
                         cfg.scene(&s.mon.id).package.clone(),
+                        wake_variants[i],
                         &panel,
                     ));
                     break;
@@ -1154,6 +1255,12 @@ unsafe fn run(
         if preview_active && let Err(e) = panel.prepare_preview(&list[panel.index]) {
             alert(&e);
         }
+        if preview_active
+            && let (Some(draft), Some(layers)) = (panel.candidate.as_ref(), panel.draft_layers())
+        {
+            let wanted = scene_runtime::desired_layers(&draft.scene, &cfg, layers, stamp);
+            panel.ensure_preview_variant(&list[panel.index], wanted);
+        }
         let waiting = panel.preview_waiting();
         if preview_active && let Some(preview) = &mut panel.preview {
             let sc = if waiting {
@@ -1164,9 +1271,19 @@ unsafe fn run(
                     .as_ref()
                     .map_or_else(|| cfg.scene(&list[panel.index].mon.id), |d| &d.scene)
             };
-            weather_needed |= sc.kind == 0 && sc.mode == 0;
-            if now >= panel.last + Duration::from_millis(33) || !panel.sim.initialized {
-                panel.sim.tick(sc, &cfg, frame_step(now, Some(panel.last)));
+            let preview_variant_pending = preview.layers.supports_frozen
+                && preview.layers.frozen_water
+                    != scene_runtime::desired_layers(sc, &cfg, &preview.layers, stamp);
+            if preview_variant_pending {
+                // Preserve previous preview while a full alternate is decoded.
+                panel.last = now;
+            } else if now >= panel.last + Duration::from_millis(33) || !panel.sim.initialized {
+                panel.sim.tick_for(
+                    sc,
+                    &cfg,
+                    preview.layers.location.as_ref(),
+                    frame_step(now, Some(panel.last)),
+                );
                 let mut p = panel.sim.params;
                 p[2] = panel.sim.elapsed as _;
                 // Negative values keep the diagnostic counter off. The overlay fades in over 200 ms.
@@ -1201,20 +1318,14 @@ unsafe fn run(
                 update_notice(h, &tag);
             }
         }
-        let stamp = chrono::Utc::now().timestamp();
         if let Some(reply) = panel.net.poll() {
             changed = true;
             match reply {
                 Reply::Failed => {
-                    panel.net.status = "网络不可用 · 使用缓存或模拟".into();
-                    panel.net.next = stamp + 300;
+                    panel.net.status = "城市搜索网络不可用".into();
                 }
-                Reply::Weather(f) => {
-                    if cfg.city.as_ref() == Some(&f.city) {
-                        cfg.cache = Some(f);
-                        persist(&cfg);
-                    }
-                }
+                // The panel network only handles the explicit city search.
+                Reply::Weather(_) => {}
                 Reply::Cities(v) => {
                     if v.is_empty() {
                         panel.net.status = "没有匹配的城市".into()
@@ -1222,23 +1333,68 @@ unsafe fn run(
                         let i = panel
                             .city_options(&v.iter().map(|c| c.name.as_str()).collect::<Vec<_>>());
                         if i != 0 {
-                            cfg.city = Some(v[i - 1].clone());
-                            cfg.cache = None;
-                            panel.net.next = 0;
+                            cfg.set_manual_city(v[i - 1].clone());
+                            weather_check = Instant::now();
                             persist(&cfg);
                         }
                     }
                 }
             }
         }
-        if panel.net.pending.is_none()
-            && cfg.city.is_some()
-            && weather_needed
-            && stamp >= panel.net.next
-        {
-            panel.net.request(cfg.city.clone(), String::new());
-            panel.net.next = stamp + 1800;
+        // Resolve only actual loaded scene metadata. Per-location cache and
+        // one latest-relevant network request are independent from geocoding.
+        if now >= weather_check || changed || panel.weather_refresh.is_some() {
+            let mut sites = scene_runtime::Sites::new();
+            for s in &list {
+                let sc = cfg.scene(&s.mon.id);
+                let visible =
+                    playback_reason(s.mon.rect, blocker, cfg.always, paused, FLAGS.load(Relaxed))
+                        == "播放中";
+                scene_runtime::add_site(&mut sites, &cfg, sc, &s.gpu.layers.meta(), visible);
+            }
+            if let (Some(draft), Some(layers)) = (panel.candidate.as_ref(), panel.draft_layers()) {
+                scene_runtime::add_site(
+                    &mut sites,
+                    &cfg,
+                    &draft.scene,
+                    &layers.meta(),
+                    preview_active,
+                );
+            } else if preview_active {
+                let s = &list[panel.index];
+                scene_runtime::add_site(
+                    &mut sites,
+                    &cfg,
+                    cfg.scene(&s.mon.id),
+                    &s.gpu.layers.meta(),
+                    true,
+                );
+            }
+            let mut saved =
+                weather_queue.step(&mut cfg, &sites, panel.weather_refresh.take(), stamp);
+            for s in &list {
+                let sc = cfg.scene(&s.mon.id).clone();
+                saved |= scene_runtime::evaluate_freeze(&mut cfg, &sc, &s.gpu.layers.meta(), stamp);
+            }
+            if let (Some(draft), Some(layers)) = (panel.candidate.as_ref(), panel.draft_layers()) {
+                saved |=
+                    scene_runtime::evaluate_freeze(&mut cfg, &draft.scene, &layers.meta(), stamp);
+            }
+            if saved {
+                persist(&cfg);
+                changed = true;
+            }
+            let location = panel
+                .draft_layers()
+                .unwrap_or(&list[panel.index].gpu.layers)
+                .location
+                .as_ref();
+            let status = weather_queue.status(cfg.effective_city(location));
+            changed |= status != panel.weather_status;
+            panel.weather_status = status;
+            weather_check = now + Duration::from_millis(500);
         }
+        next = next.min(weather_check);
         if !panel_hidden && (changed || now >= update) {
             panel.status(&cfg, &list, paused);
             update = now + Duration::from_secs(1);

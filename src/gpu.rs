@@ -1,4 +1,5 @@
 use crate::pack;
+use crate::{freeze::Policy, weather::City};
 use std::ffi::c_void;
 use windows::{
     Win32::{
@@ -12,6 +13,30 @@ use windows::{
     core::Result,
 };
 
+// Lightweight scene identity travels with the immutable, selected texture set.
+// It remains available while textures are parked, and is prepared on the CPU worker.
+#[derive(Clone, Default)]
+pub struct SceneMeta {
+    pub source_key: (usize, u32),
+    pub scene_id: String,
+    pub location: Option<City>,
+    pub freeze_policy: Option<Policy>,
+    pub frozen_water: bool,
+}
+impl SceneMeta {
+    pub fn new(data: &[u8], manifest: &pack::Manifest, frozen_water: bool) -> Self {
+        let crc = u32::from_le_bytes(data[..4].try_into().unwrap());
+        Self {
+            // Preserve all old source keys; the same outer revision has a distinct ice key.
+            source_key: (data.len(), crc ^ if frozen_water { 0xa4e6_7b31 } else { 0 }),
+            scene_id: manifest.id.clone(),
+            location: manifest.location.clone(),
+            freeze_policy: manifest.freeze_policy(),
+            frozen_water,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct Layers {
     legacy: bool,
@@ -20,6 +45,11 @@ pub struct Layers {
     exposure: f32,
     pub name: String,
     pub source_key: (usize, u32),
+    pub scene_id: String,
+    pub location: Option<City>,
+    pub freeze_policy: Option<Policy>,
+    pub supports_frozen: bool,
+    pub frozen_water: bool,
     pub depth: Option<std::sync::Arc<crate::depth::DepthMap>>,
     depth_view: Option<ID3D11ShaderResourceView>,
     snow_depths: [Option<std::sync::Arc<crate::depth::DepthMap>>; 3],
@@ -27,6 +57,24 @@ pub struct Layers {
     multi_depth: bool,
 }
 impl Layers {
+    pub fn meta(&self) -> SceneMeta {
+        SceneMeta {
+            source_key: self.source_key,
+            scene_id: self.scene_id.clone(),
+            location: self.location.clone(),
+            freeze_policy: self.freeze_policy,
+            frozen_water: self.frozen_water,
+        }
+    }
+    // Rebuilt/parked screens retain only identity, never old device resources.
+    pub fn set_meta(&mut self, meta: &SceneMeta) {
+        self.source_key = meta.source_key;
+        self.scene_id.clone_from(&meta.scene_id);
+        self.location.clone_from(&meta.location);
+        self.freeze_policy = meta.freeze_policy;
+        self.supports_frozen = meta.freeze_policy.is_some();
+        self.frozen_water = meta.frozen_water;
+    }
     fn depth_at(&self, index: usize) -> Option<std::sync::Arc<crate::depth::DepthMap>> {
         if index == 0 {
             self.depth.clone()
@@ -92,6 +140,7 @@ pub struct SceneUpload {
     exposure: f32,
     name: String,
     pub source_key: (usize, u32),
+    meta: SceneMeta,
     views: Vec<Option<ID3D11ShaderResourceView>>,
 }
 impl SceneUpload {
@@ -101,14 +150,13 @@ impl SceneUpload {
             exposure,
             name,
             source_key: (0, 0),
+            meta: SceneMeta::default(),
             views: vec![None; pack::PARTS],
         }
     }
-    pub fn bind_source(&mut self, bytes: &[u8]) {
-        self.source_key = (
-            bytes.len(),
-            u32::from_le_bytes(bytes[..4].try_into().unwrap()),
-        );
+    pub fn bind_meta(&mut self, meta: &SceneMeta) {
+        self.source_key = meta.source_key;
+        self.meta = meta.clone();
     }
     pub unsafe fn layer(
         &mut self,
@@ -176,6 +224,11 @@ impl SceneUpload {
                 *map = None
             }
         }
+        // A declared frozen capability is never allowed to silently lose true depth
+        // during upload and then expose mutually inconsistent ice/particle surfaces.
+        if self.meta.freeze_policy.is_some() && maps.iter().any(Option::is_none) {
+            return Err("冻结场景所需的真实深度上传失败".into());
+        }
         Ok(Layers {
             depth: maps[0].take(),
             depth_view: depth_views[0].take(),
@@ -185,7 +238,12 @@ impl SceneUpload {
                 depth_views[2].take(),
                 depth_views[3].take(),
             ],
-            multi_depth: self.format == 5,
+            multi_depth: self.format >= 5,
+            scene_id: self.meta.scene_id,
+            location: self.meta.location,
+            freeze_policy: self.meta.freeze_policy,
+            supports_frozen: self.meta.freeze_policy.is_some(),
+            frozen_water: self.meta.frozen_water,
             views: self.views,
             legacy: self.format == 1,
             rich_snow: self.format >= 3,
@@ -607,11 +665,31 @@ impl Renderer {
     pub unsafe fn prepare_layers(
         &self,
         data: &[u8],
+        on_layer: impl FnMut(usize, u32, u32, &[u8]),
+    ) -> std::result::Result<Layers, String> {
+        self.prepare_layers_variant(data, false, on_layer)
+    }
+    pub unsafe fn prepare_layers_variant(
+        &self,
+        data: &[u8],
+        frozen: bool,
         mut on_layer: impl FnMut(usize, u32, u32, &[u8]),
     ) -> std::result::Result<Layers, String> {
-        let (m, layers) = pack::parse(data)?;
+        let (outer, primary) = pack::parse(data)?;
+        let ice = if frozen {
+            pack::frozen_package(data, &outer)
+        } else {
+            None
+        };
+        let meta = SceneMeta::new(data, &outer, ice.is_some());
+        let (selected, m, layers) = if let Some(ice) = ice {
+            let (m, layers) = pack::parse(ice)?;
+            (ice, m, layers)
+        } else {
+            (data, outer, primary)
+        };
         let mut building = SceneUpload::new(m.format, m.exposure, m.name.clone());
-        building.bind_source(data);
+        building.bind_meta(&meta);
         for (i, b) in layers.into_iter().enumerate() {
             if b.is_empty() {
                 continue;
@@ -621,7 +699,7 @@ impl Renderer {
             prepare_pixels(i, m.format, w, h, &mut p);
             building.layer(self, i, w, h, &p)?;
         }
-        building.finish(self, prepare_depth(data, &m))
+        building.finish(self, prepare_depth(selected, &m))
     }
     pub fn scene_resident(&self) -> bool {
         self.layers
@@ -873,6 +951,17 @@ impl Renderer {
         sample: bool,
         timing: Option<(&ID3D11Query, &ID3D11Query, &ID3D11Query)>,
     ) -> Result<Option<u32>> {
+        // The selected ice texture set never samples a liquid warm-season image.
+        // This also gives particles the same winter material/season as the depth set.
+        // Snow, light, fog and time retain their ordinary independent interpolation.
+        if self.layers.frozen_water {
+            params[4..8].copy_from_slice(&[0., 0., 0., 1.]);
+            // Explicit warm-season preset flags can survive a manual season
+            // selection. A real winter ice set must not emit summer fireflies
+            // or spring petals/autumn leaf wind on the bare winter crowns.
+            params[30] = 0.;
+            params[31] = 0.;
+        }
         let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
         gpu.ctx
             .OMSetRenderTargets(Some(std::slice::from_ref(&gpu.target)), None);
@@ -1868,6 +1957,8 @@ fn alpine_meadow_render_all_modes_and_optics() {
             temp: 11.,
             air: Some([82., 18., 90., 8000.]),
             daylight: Some([360., 1080.]),
+            history: Vec::new(),
+            history_attempted: false,
         }),
         disable_accent_sync: true,
         disable_update_check: true,
@@ -2875,13 +2966,16 @@ fn runtime_freeze_reclaim_probe() {
                 monitor: screen.mon.id.clone(),
                 device: screen.gpu.device_key(),
                 id: "lighthouse-coast".into(),
+                frozen_water: false,
                 session: worker.start(crate::scene_loader::Request::Package(
                     "lighthouse-coast".into(),
                 )),
                 source: None,
                 builder: None,
             };
-            assert!(wake.valid(&screen, "lighthouse-coast") && !wake.valid(&screen, ""));
+            assert!(
+                wake.valid(&screen, "lighthouse-coast", false) && !wake.valid(&screen, "", false)
+            );
             let mut max_ms = 0.0f64;
             let mut count = 0;
             let mut frozen_checks = 0;
@@ -2903,7 +2997,7 @@ fn runtime_freeze_reclaim_probe() {
                 std::thread::sleep(Duration::from_millis(8));
             }
             assert!(screen.gpu.scene_resident() && secondary.scene_resident());
-            assert!(!wake.valid(&screen, "lighthouse-coast"));
+            assert!(!wake.valid(&screen, "lighthouse-coast", false));
             assert_eq!(screen.gpu.still.as_ref().unwrap().rgba(), saved);
             assert_eq!(screen.gpu.weather.qa_depth_binding(), contact);
             assert_eq!(screen.frames, 90);
@@ -2931,6 +3025,183 @@ fn runtime_freeze_reclaim_probe() {
             drop(secondary);
             DestroyWindow(second);
             drop(screen);
+        }
+    }
+}
+
+#[test]
+#[ignore = "Actual private format6 and original format5; hidden D3D11 windows"]
+fn actual_format6_ice_particles_and_original_pixels() {
+    use crate::model::{Config, Scene, Simulation};
+    use std::path::PathBuf;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    struct Window(windows_sys::Win32::Foundation::HWND);
+    impl Drop for Window {
+        fn drop(&mut self) {
+            unsafe {
+                DestroyWindow(self.0);
+            }
+        }
+    }
+    let full = std::fs::read(std::env::var_os("ATMOSPHERE_PALACE_PACK").expect("format6")).unwrap();
+    let old =
+        std::fs::read(std::env::var_os("ATMOSPHERE_PALACE_ORIGINAL").expect("original format5"))
+            .unwrap();
+    let dir = PathBuf::from(std::env::var_os("ATMOSPHERE_DEPTH_QA_DIR").expect("isolated output"));
+    assert!(dir.is_dir());
+    let m = pack::parse(&full).unwrap().0;
+    let cfg = Config::default();
+    let city = m.location.as_ref();
+    unsafe {
+        for (w, h) in [(960, 540), (3440, 1440)] {
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!hwnd.is_null());
+            let _window = Window(hwnd);
+            let mut r = Renderer::new(hwnd, w, h).unwrap();
+            let mut conditions = vec![];
+            for pick in [1, 5, 10, 13, 15, 16, 17, 19] {
+                let mut sim = Simulation::default();
+                sim.tick_for(&Scene::preset(pick), &cfg, city, 0.);
+                let mut p = sim.params;
+                p[22] = -1.;
+                conditions.push(p);
+            }
+            r.layers = r.prepare_layers(&old, |_, _, _, _| {}).unwrap();
+            let mut reference = vec![];
+            for &p in &conditions {
+                r.reset_weather_for_scene();
+                r.weather.qa_seed(17);
+                r.draw(p, false).unwrap();
+                reference.push(r.capture_rgba8().unwrap());
+            }
+            // Format6's primary content and shader path must be byte-identical,
+            // including old snow depth/alpha and deterministic weather sprites.
+            let start = std::time::Instant::now();
+            r.layers = r.prepare_layers(&full, |_, _, _, _| {}).unwrap();
+            println!(
+                "FORMAT6_PRIMARY_LOAD {w}x{h} ms={:.1}",
+                start.elapsed().as_secs_f64() * 1000.
+            );
+            assert!(r.layers.supports_frozen && !r.layers.frozen_water);
+            for (&p, old_frame) in conditions.iter().zip(&reference) {
+                r.reset_weather_for_scene();
+                r.weather.qa_seed(17);
+                r.draw(p, false).unwrap();
+                assert!(
+                    r.capture_rgba8().unwrap() == *old_frame,
+                    "primary image changed"
+                );
+            }
+            drop(reference);
+            println!("FORMAT6_LEGACY_PIXEL_EXACT {w}x{h} fixed 8 roles");
+            for ice in [false, true] {
+                if ice {
+                    let t = std::time::Instant::now();
+                    r.layers = r
+                        .prepare_layers_variant(&full, true, |_, _, _, _| {})
+                        .unwrap();
+                    println!(
+                        "FORMAT6_ICE_LOAD {w}x{h} ms={:.1}",
+                        t.elapsed().as_secs_f64() * 1000.
+                    );
+                    let mut p = conditions[0];
+                    p[30] = 0.;
+                    p[31] = 0.;
+                    r.reset_weather_for_scene();
+                    r.weather.qa_seed(17);
+                    r.draw(p, false).unwrap();
+                    let winter_frame = r.capture_rgba8().unwrap();
+                    p[30] = 1.;
+                    p[31] = 14.;
+                    r.reset_weather_for_scene();
+                    r.weather.qa_seed(17);
+                    r.draw(p, false).unwrap();
+                    assert_eq!(
+                        r.capture_rgba8().unwrap(),
+                        winter_frame,
+                        "warm preset effects leaked into frozen winter"
+                    );
+                }
+                assert_eq!(r.layers.frozen_water, ice);
+                let map = r.layers.depth_at(0).unwrap();
+                assert_eq!(map.semantic.contains(&4), !ice);
+                assert!((0..4).all(|i| r.layers.depth_at(i).unwrap().same_calibration(&map)));
+                // Winter rain uses same actual snow/mist/light logic; only
+                // vertical collision geometry/class and authored ice differ.
+                let mut rain = Scene::preset(15);
+                rain.pick = 0;
+                rain.mode = 2;
+                rain.season = 4;
+                rain.kind = 7;
+                rain.hour = Some(12.);
+                rain.absolute_hour = true;
+                rain.weather_override = true;
+                rain.frozen_water = ice;
+                for (label, scene, anchor) in [
+                    ("rain", rain, 0usize),
+                    ("blizzard", Scene::preset(16), 2usize),
+                ] {
+                    let mut sim = Simulation::default();
+                    r.reset_weather_for_scene();
+                    r.weather.qa_seed(17);
+                    let mut max_ripple = 0;
+                    let mut times = vec![];
+                    for frame in 0..420 {
+                        sim.tick_for(&scene, &cfg, city, if frame == 0 { 0. } else { 1. / 30. });
+                        let mut p = sim.params;
+                        p[2] = sim.elapsed as f32;
+                        p[22] = -1.;
+                        if frame % 12 == 0 {
+                            if let Some(t) = r.draw_timed(p, false).unwrap().1 {
+                                times.push(t)
+                            }
+                        } else {
+                            r.draw(p, false).unwrap();
+                        }
+                        let expected = r.layers.depth_at(anchor).unwrap().identity();
+                        assert_eq!(r.weather.qa_depth_binding().0, Some(expected));
+                        max_ripple = max_ripple.max(r.weather.qa_water_ripples());
+                        if ice {
+                            assert_eq!(r.weather.qa_water_ripples(), 0);
+                        }
+                    }
+                    let counts = r.weather.depth_hit_classes().0;
+                    let contact = |class: usize| counts.iter().map(|g| g[class]).sum::<u64>();
+                    if ice {
+                        assert_eq!(contact(4), 0);
+                        assert!(contact(2) > 0, "no actual frozen-ground contact");
+                    } else {
+                        assert!(contact(4) > 0, "no actual liquid-water contact");
+                    }
+                    if label == "rain" && !ice {
+                        assert!(max_ripple > 0);
+                    }
+                    times.sort_by(f64::total_cmp);
+                    let p95 = times[times.len() * 95 / 100];
+                    println!(
+                        "FORMAT6_PARTICLES {w}x{h} ice={ice} {label} contacts {:?}, max_water_ripples={max_ripple}, gpu_p95_ms={p95:.4}",
+                        counts
+                    );
+                    std::fs::write(
+                        dir.join(format!("format6-{w}x{h}-{ice}-{label}.rgba")),
+                        r.capture_rgba8().unwrap(),
+                    )
+                    .unwrap();
+                }
+            }
         }
     }
 }

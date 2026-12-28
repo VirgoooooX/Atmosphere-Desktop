@@ -1497,6 +1497,10 @@ impl Weather {
         frame
     }
     #[cfg(test)]
+    pub(crate) fn qa_water_ripples(&self) -> usize {
+        self.surface.ripples.len()
+    }
+    #[cfg(test)]
     pub(crate) fn qa_depth_binding(&self) -> (Option<(u32, u32)>, Option<u8>, Option<(u32, u32)>) {
         (
             self.depth_identity,
