@@ -67,8 +67,9 @@ float digit(float2 p,float value){
 
 float2 crop(float2 screen){
  float aspect=size.x/size.y*.5625;
- // Match the centred Web cover scale without pointer parallax.
- return .5+(screen-.5)*min(1,float2(aspect,1/aspect))/1.035;
+ float2 scale=min(1,float2(aspect,1/aspect));
+ // Match Windows Fill: no overscan, centred horizontally, 1/3 top / 2/3 bottom vertically.
+ return float2(.5,1./3.)+(screen-float2(.5,1./3.))*scale;
 }
 float localSnow(float2 uv){
  float4 field=terrain.SampleLevel(s,uv,0);
@@ -171,7 +172,7 @@ float3 legacyBackground(float2 uv,float2 screen){
  float4 top=tint(float3(18,38,68),.22-night*.07+cloud*.06,warmth*.32,cold*.25);
  float4 mid=tint(float3(20,39,66),.16-night*.04+cloud*.05,warmth,cold*.13);
  float4 low=tint(float3(10,24,46),.14+night*.05,warmth*.06,cold*.06);
- float y=.5+(screen.y-.5)/1.035;
+ float y=screen.y;
  float4 tone=y<.48?lerp(top,mid,y/.48):lerp(mid,low,(y-.48)/.52);
  c=c*(1-tone.a)+tone.rgb;
  float brightness=lerp(.94+.09*noon-.03*bare-cloud*lerp(.07,.13,wet)+warmth*.4,
@@ -332,7 +333,6 @@ Vertex spriteVS(uint id:SV_VertexID,uint idx:SV_InstanceID){
  float2 d=v.q*v.dim*.5;
  float sn=sin(v.meta.x),cs=cos(v.meta.x);
  float2 uv=(a.rect.xy+float2(cs*d.x-sn*d.y,sn*d.x+cs*d.y))/viewport-.5;
- if(a.meta.y>=0)uv*=1.035; // The Web glass shares the photo transform.
  v.pos=float4(uv*float2(2,-2),0,1);
  return v;
 }
@@ -367,13 +367,13 @@ float4 spritePS(Vertex v):SV_Target{
  }
  [branch]if(tile>=0){
  float2 tc=float2(fmod(tile,4),floor(tile*.25))*.25+.125+q*.121;
- float diameter=max(1,min(v.dim.x*size.x/viewport.x,v.dim.y*size.y/viewport.y)*1.035);
+ float diameter=max(1,min(v.dim.x*size.x/viewport.x,v.dim.y*size.y/viewport.y));
  float4 normal=atlas.SampleLevel(s,tc,log2(247.808/diameter));
  clip(normal.a-.02);
  float2 n=normal.rg*2-1;
  float sn=sin(v.meta.x),cs=cos(v.meta.x);
  float2 rn=float2(n.x*cs-n.y*sn,n.x*sn+n.y*cs);
- float3 col=background(clamp(screen-rn*float2(size.y/size.x,1)*k*1.035,.002,.998));
+ float3 col=background(clamp(screen-rn*float2(size.y/size.x,1)*k,.002,.998));
  float rim=smoothstep(.5,.98,length(rn));
  float bottom=smoothstep(.12,.95,rn.y),top=smoothstep(.12,.95,-rn.y);
  col*=1+bottom*.20-top*.18;

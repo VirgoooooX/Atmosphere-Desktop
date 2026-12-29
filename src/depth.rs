@@ -448,15 +448,15 @@ impl DepthMap {
     pub fn screen_to_uv(screen: [f32; 2], viewport: [f32; 2]) -> [f32; 2] {
         let a = viewport[0] / viewport[1] * 9. / 16.;
         [
-            0.5 + (screen[0] / viewport[0] - 0.5) * a.min(1.) / 1.035,
-            0.5 + (screen[1] / viewport[1] - 0.5) * (1. / a).min(1.) / 1.035,
+            0.5 + (screen[0] / viewport[0] - 0.5) * a.min(1.),
+            (1. / 3.) + (screen[1] / viewport[1] - 1. / 3.) * (1. / a).min(1.),
         ]
     }
     pub fn uv_to_screen(uv: [f32; 2], viewport: [f32; 2]) -> [f32; 2] {
         let a = viewport[0] / viewport[1] * 9. / 16.;
         [
-            (0.5 + (uv[0] - 0.5) * 1.035 / a.min(1.)) * viewport[0],
-            (0.5 + (uv[1] - 0.5) * 1.035 / (1. / a).min(1.)) * viewport[1],
+            (0.5 + (uv[0] - 0.5) / a.min(1.)) * viewport[0],
+            ((1. / 3.) + (uv[1] - 1. / 3.) / (1. / a).min(1.)) * viewport[1],
         ]
     }
     fn sample(&self, x: usize, y: usize) -> Option<(Vec3, f32, u8)> {
@@ -776,6 +776,15 @@ mod tests {
             let q = d.project(p).unwrap();
             assert!((uv[0] - q[0]).abs() < 1e-6 && (uv[1] - q[1]).abs() < 1e-6);
         }
+        // Windows Fill: 16:9 has no crop; 21:9 crops 1/3 top and 2/3 bottom; portrait centres horizontally.
+        assert_eq!(DepthMap::screen_to_uv([0., 0.], [1920., 1080.]), [0., 0.]);
+        assert_eq!(DepthMap::screen_to_uv([1920., 1080.], [1920., 1080.]), [1., 1.]);
+        let top21 = DepthMap::screen_to_uv([0., 0.], [3440., 1440.]);
+        let bot21 = DepthMap::screen_to_uv([3440., 1440.], [3440., 1440.]);
+        let excess = 1. - (1440. / 3440.) * (16. / 9.);
+        assert!((top21[0] - 0.).abs() < 1e-6 && (bot21[0] - 1.).abs() < 1e-6);
+        assert!((top21[1] - excess / 3.).abs() < 1e-6);
+        assert!(((1. - bot21[1]) - excess * 2. / 3.).abs() < 1e-6);
         let c = d.swept([0., 0., 1.], [0., 0., -1.]).unwrap();
         assert!(c.position[2].abs() < 0.003);
         assert_eq!(c.class, GROUND);

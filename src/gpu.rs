@@ -2226,7 +2226,7 @@ fn alpine_meadow_render_all_modes_and_optics() {
             }
             println!("R31_SNOW_ACTIVE {w}x{h} contacts={:?}", r.depth_stats());
             // A/B actual capture of moon and rainbow. Sample real full-resolution
-            // sky masks using the same centred cover/1.035 crop as the shader.
+            // sky masks using the same Windows Fill crop as the shader.
             let optical_diff = |a: &[u8], b: &[u8], amount: f32| {
                 let mut clear = 0u64;
                 let mut opaque_changed = 0u64;
