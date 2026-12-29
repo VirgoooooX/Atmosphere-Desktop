@@ -89,6 +89,25 @@
 
 ### 🫧 桌面图标、任务栏与粒子深度交互
 
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/media/desktop-rain-interaction.gif" alt="桌面图标雨滴飞溅与任务栏底部溅水实拍" width="100%">
+      <br>
+      <strong>💧 桌面图标 & 任务栏雨滴飞溅（实机录屏）</strong>
+      <br>
+      <sub>雨滴命中桌面图标边缘与底部任务栏顶边产生实时飞溅，叠加玻璃折射水珠与护城河水波</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/media/desktop-snow-interaction.gif" alt="桌面图标渐进积雪与任务栏雪堆延时实拍" width="100%">
+      <br>
+      <strong>☃️ 桌面图标 & 任务栏渐进积雪（4× 延时实拍）</strong>
+      <br>
+      <sub>随降雪持续在桌面图标顶部与任务栏边缘自然堆叠起立体雪檐，并实时跟随图标移动与缩放</sub>
+    </td>
+  </tr>
+</table>
+
 | 交互维度 | 实机表现与机制 |
 |---|---|
 | **桌面图标天气** | 雨滴命中桌面图标边缘产生局部飞溅；降雪与低温时在图标顶部渐进堆积、融化积雪与霜露，并实时跟随图标拖动与缩放（可在设置或托盘独立开关） |
