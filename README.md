@@ -25,6 +25,8 @@
 <p>
   <a href="https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest"><strong>⬇ 下载最新版</strong></a>
   &nbsp;·&nbsp;
+  <a href="#-实机天气与粒子效果">天气与粒子</a>
+  &nbsp;·&nbsp;
   <a href="#-核心特性">核心特性</a>
   &nbsp;·&nbsp;
   <a href="#-4k-场景画廊">4K 场景</a>
@@ -43,6 +45,56 @@
 <sub>「故宫角楼」固定机位实景演进 · 盛夏活水 → 金秋晴日 → 薄雪初降 → 冻河厚雪 → 雪夜月色</sub>
 
 </div>
+
+---
+
+## 🎞️ 实机天气与粒子效果
+
+以下均为 **Direct3D 11 渲染引擎实机输出**，基于 Blender 导出的 16 位真实深度与语义遮罩（Format 5），粒子按真实物理距离分布并与场景几何自然遮挡、碰撞：
+
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/media/weather-rain.gif" alt="实时降雨与玻璃水珠、海面涟漪" width="100%">
+      <br>
+      <strong>🌧️ 实时降雨 · 玻璃水珠与海面涟漪</strong>
+      <br>
+      <sub>镜头玻璃折射水珠滑落留尾，雨滴真实触及海面激起短时涟漪</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/media/weather-snow.gif" alt="冬日降雪与3D真深度雪花" width="100%">
+      <br>
+      <strong>❄️ 冬日飘雪 · 3D 真深度透视雪花</strong>
+      <br>
+      <sub>远、中、近三层透视分布，在灯塔、屋檐与礁石前后自然遮挡</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/media/weather-spring.gif" alt="春日飞花与真实深度遮挡" width="100%">
+      <br>
+      <strong>🌸 春日飞花 · 微风飘落与空间层次</strong>
+      <br>
+      <sub>花瓣随风摇曳，结合场景真实深度在前景草坡与远景间自然穿行</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/media/weather-autumn.gif" alt="金秋落叶与斜面滑落" width="100%">
+      <br>
+      <strong>🍂 金秋落叶 · 物理接触与斜面滑落</strong>
+      <br>
+      <sub>秋叶随机尺度与姿态飘落，触及真实地表短暂停留或沿斜面滑落</sub>
+    </td>
+  </tr>
+</table>
+
+### 🫧 桌面图标、任务栏与粒子深度交互
+
+| 交互维度 | 实机表现与机制 |
+|---|---|
+| **桌面图标天气** | 雨滴命中桌面图标边缘产生局部飞溅；降雪与低温时在图标顶部渐进堆积、融化积雪与霜露，并实时跟随图标拖动与缩放（可在设置或托盘独立开关） |
+| **任务栏天气** | 底部任务栏顶边真实承接近景雨滴飞溅、雪花堆积与花叶飘落；当任务栏位于屏幕左右侧时，落点自动切换至屏幕底边（支持独立开关） |
+| **真实 3D 深度与语义接触** | 基于 16-bit 真实深度与语义遮罩，区分天空、建筑、植被、地表与水面；流萤在低空自由飞行、日间微尘受真实遮挡、雨滴触水激起涟漪 |
+| **原生系统融合** | 跟随主屏光影动态联动 **Windows 主题色**（关闭或退出自动恢复）；按显示器独立监测前景遮挡并暂停冻结最后一帧，长暂停自动释放纹理与 GPU 设备 |
 
 ---
 
@@ -90,14 +142,14 @@
 <table>
   <tr>
     <td width="33.3%" align="center" valign="top">
-      <img src="docs/media/scene-mountain.webp" alt="山谷林海" width="100%">
+      <img src="docs/media/showcase-mountain.gif" alt="山谷林海四季演进" width="100%">
       <br>
       <strong>山谷林海</strong> <code>mountain</code>
       <br>
       <sub>程序内置 · 18 层 4K 底图 · 四季晴阴雾夜与四档积雪</sub>
     </td>
     <td width="33.3%" align="center" valign="top">
-      <img src="docs/media/scene-lighthouse-coast.webp" alt="灯塔海岸" width="100%">
+      <img src="docs/media/showcase-lighthouse.gif" alt="灯塔海岸四季演进" width="100%">
       <br>
       <strong>灯塔海岸</strong> <code>lighthouse-coast</code>
       <br>
