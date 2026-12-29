@@ -1,58 +1,226 @@
-# Atmosphere Desktop
+<div align="center">
 
-Windows x64 动态桌面壁纸。一个 EXE 内置山谷林海、灯塔海岸和雪山草甸。固定机位的 4K 场景随季节、昼夜和天气变化。默认按显示器暂停，窗口挡住桌面时保留最后一帧。
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/brand/logos/horizontal-reverse.svg">
+  <source media="(prefers-color-scheme: light)" srcset="docs/brand/logos/horizontal-color.svg">
+  <img alt="Atmosphere Desktop" src="docs/brand/logos/horizontal-color.svg" width="340">
+</picture>
 
-**[下载 v0.7.0](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/v0.7.0)**（私有仓库，需要读取权限） · [版本变化](CHANGELOG.md) · [验收与限制](docs/validation.md) · [内部开发指南](docs/development.md)
+<h3>Windows 原生 4K 动态天气壁纸</h3>
 
-目标平台为 Windows 10 / 11 x64，使用 Direct3D 11。主要实测环境为 Windows 11 单屏。Windows 10、物理多屏、混合 DPI 和系统休眠恢复仍待实机验收。
+<p>
+  固定机位的 4K 实景，随四季流转、昼夜光影与实时天气自然呼吸。<br>
+  纯 Rust + Direct3D 11 原生构建，无 WebView / Electron 负担，遮挡即停，静默守候你的桌面。
+</p>
 
-## 第一次使用
+<p>
+  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest">
+    <img src="https://img.shields.io/badge/Release-v0.8.1-5669F1?style=flat-square" alt="Release v0.8.1">
+  </a>
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-252634?style=flat-square" alt="Windows 10/11 x64">
+  <img src="https://img.shields.io/badge/Engine-Rust%20%C2%B7%20Direct3D%2011-BC96FB?style=flat-square&labelColor=252634" alt="Rust Direct3D 11">
+  <img src="https://img.shields.io/badge/Visual-4K%20%C2%B7%20True%20Depth-ADC9FD?style=flat-square&labelColor=252634" alt="4K True Depth">
+</p>
 
-1. 从同一发布页下载 `Atmosphere-v0.7.0-windows-x64.exe` 和 `.exe.sha256`。用 PowerShell 执行 `Get-FileHash .\Atmosphere-v0.7.0-windows-x64.exe -Algorithm SHA256`，与校验文件及[发布记录](docs/validation.md#正式发布核对)比对。程序尚未做 Authenticode 签名。
-2. 将 EXE 放在当前用户可写的固定目录，双击启动。默认显示山谷林海，使用本地时间和离线模拟天气。无需安装 Blender 或下载场景。
-3. 左键单击托盘图标或再次运行程序打开设置。关闭窗口会停止预览，壁纸继续运行。右键托盘可暂停、继续、切换播放策略或退出。雨雪只在图标接触处显现。底部任务栏的顶边也会接住雨雪和花叶，任务栏在左右侧时落点移至屏幕底边。
+<p>
+  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest"><strong>⬇ 下载最新版</strong></a>
+  &nbsp;·&nbsp;
+  <a href="#-核心特性">核心特性</a>
+  &nbsp;·&nbsp;
+  <a href="#-官方-4k-场景">官方场景</a>
+  &nbsp;·&nbsp;
+  <a href="#-快速上手">快速上手</a>
+  &nbsp;·&nbsp;
+  <a href="CHANGELOG.md">更新日志</a>
+  &nbsp;·&nbsp;
+  <a href="#-文档导航">文档导航</a>
+</p>
 
-在「性能与常规 → 桌面天气交互」或托盘菜单中，可分别开关「桌面图标天气」与「任务栏天气」。两项默认开启，设置对所有显示器生效。关闭任务栏天气也会关闭侧边任务栏对应的屏幕底边效果。
+<br>
 
-| 设置页 | 在这里可以做什么 |
+<img src="docs/media/showcase-seasons.webp" alt="同一固定机位下的四季与昼夜演进：盛夏晴空、金秋草甸、厚雪冬日、静谧夜色" width="100%">
+
+<sub>同一固定机位下的四季与昼夜演进 · 盛夏晴空 / 金秋草甸 / 厚雪冬日 / 静谧夜色</sub>
+
+</div>
+
+---
+
+## ✨ 核心特性
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🌦️ 四季、昼夜与四档真实积雪</h4>
+      <p>每个官方场景均由 18 层原生 4K 底图驱动，覆盖春夏秋冬、晴阴雾夜与<strong>无 / 薄 / 中 / 厚四档真实积雪</strong>。积雪几何与光照、天气独立演进，跨档平滑过渡，不靠简单滤镜或贴图漂白。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🧊 真实 3D 深度粒子与物理接触</h4>
+      <p>支持基于 Blender 导出的 16 位真实深度与语义遮罩（Format 5）。雨雪、花叶、微尘与流萤按远中近真实透视分布，在山脊、建筑与林冠间自然遮挡，沿斜面滑落，雨滴触水激起细腻涟漪。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>🫧 桌面图标与任务栏天气交互</h4>
+      <p>雨滴会在桌面图标边缘飞溅，雪花与霜露在图标顶部渐进堆积与融化，并随图标拖动与缩放实时跟随；底部任务栏边缘真实承接近景雨雪与花叶（侧边任务栏自动切换至屏幕底边），两项均可独立开关。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🌍 实时天气与场景地点自动跟随</h4>
+      <p>默认跟随各场景声明的经纬度与时区同步当地真实天气（独立多屏各自跟随），也支持手动搜索城市覆盖或完全离线模拟。内置 <strong>20 组精选环境预设</strong>，支持实时同步、四季流转、固定场景与完全随机。</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h4>⚡ 极致克制的原生渲染与低开销</h4>
+      <p>纯 Rust + Win32 + Direct3D 11 打造，告别浏览器内核常驻内存。默认按显示器独立检测前景窗口遮挡并自动暂停，保留最后一帧；长暂停自动释放场景纹理与 GPU 设备，恢复时平滑衔接、不闪黑。</p>
+    </td>
+    <td width="50%" valign="top">
+      <h4>🎨 Windows 原生生态深度融合</h4>
+      <p>跟随主屏画面动态提取并联动 <strong>Windows 系统主题色</strong>（关闭或退出自动恢复原色）；支持多屏复制与独立配置、Windows Fill 比例裁剪、开机自启，以及应用内一键下载官方场景与静默更新。</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🏔️ 官方 4K 场景
+
+程序内置轻量化基础场景**「山谷林海」**，开箱即用；其余官方 4K 真实深度场景可在设置面板的「壁纸库」中**一键在线下载**（自动校验 SHA-256），同时支持导入自定义 `.atmos` 场景包。
+
+<table>
+  <tr>
+    <td width="33.3%" align="center" valign="top">
+      <img src="docs/media/scene-mountain.webp" alt="山谷林海" width="100%">
+      <br>
+      <strong>山谷林海</strong> <code>mountain</code>
+      <br>
+      <sub>程序内置 · 18 层 4K 底图 · 四季晴阴雾夜与四档积雪</sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <img src="docs/media/scene-lighthouse-coast.webp" alt="灯塔海岸" width="100%">
+      <br>
+      <strong>灯塔海岸</strong> <code>lighthouse-coast</code>
+      <br>
+      <sub>一键在线下载 · Blender 原生 4K · 四真深度锚与海面涟漪</sub>
+    </td>
+    <td width="33.3%" align="center" valign="top">
+      <img src="docs/media/scene-alpine-meadow.webp" alt="雪山草甸" width="100%">
+      <br>
+      <strong>雪山草甸</strong> <code>alpine-meadow</code>
+      <br>
+      <sub>一键在线下载 · Blender 原生 4K · 四真深度锚、密草与林冠</sub>
+    </td>
+  </tr>
+</table>
+
+> **扩展能力：** 播放器已支持 **Format 6 独立液水 / 冻河状态**。支持该能力的外部场景包可根据持续低温与回暖自然冻结与融化，并在「固定场景」中直接选择「冬季（河面冻结）」预览。
+
+---
+
+## 🚀 快速上手
+
+### 系统要求
+
+- **操作系统**：Windows 10 / 11 x64（Direct3D 11）
+- **实测说明**：当前主力实测环境为 Windows 11 单屏；Windows 10、物理多屏、混合 DPI 与系统休眠恢复持续完善中（详见 [验收与限制](docs/validation.md)）。
+
+### 下载与安装
+
+前往 **[GitHub Releases](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest)** 选择适合你的版本：
+
+| 分发形式 | 文件名 | 适用场景 |
+|---|---|---|
+| **安装版（推荐）** | `Atmosphere-v*-windows-x64-setup.exe` | 标准安装、开始菜单快捷方式、支持应用内**静默自动更新** |
+| **便携版** | `Atmosphere-v*-windows-x64-portable.zip` | 解压到任意用户可写目录即用，支持应用内 **ZIP 自动更新** |
+
+<details>
+<summary>🔐 可选：核对下载文件的 SHA-256 校验值</summary>
+
+程序目前尚未进行 Authenticode 代码签名。下载时可同步获取同名 `.sha256` 校验文件，并在 PowerShell 中核对：
+
+```powershell
+Get-FileHash .\Atmosphere-v0.8.1-windows-x64-setup.exe -Algorithm SHA256
+```
+
+</details>
+
+### 首次使用
+
+1. **启动运行**：运行安装后的 Atmosphere（或便携版 `Atmosphere.exe`），默认显示「山谷林海」，采用本地时间与离线模拟天气，无需安装 Blender 或额外运行库。
+2. **打开设置**：**左键单击**系统托盘图标（或再次启动程序）打开原生设置面板。关闭设置窗口仅停止预览，桌面壁纸继续运行。
+3. **快捷控制**：**右键单击**托盘图标，可随时暂停/继续、切换播放策略、单独开关「桌面图标天气」与「任务栏天气」、检查更新或退出程序。
+4. **获取更多场景**：进入设置中的「壁纸库」，即可一键下载官方 4K 场景，或点击「导入壁纸」加载本地 `.atmos` 场景包。
+
+---
+
+## 🎛️ 设置面板一览
+
+| 设置页 | 核心功能 |
 |---|---|
-| 我的壁纸 | 查看当前画面，快速切换和预览壁纸 |
-| 壁纸库 | 选择内置场景，导入或移除本地壁纸 |
-| 环境模拟 | 选择实时同步、四季流转、固定场景或完全随机，使用 20 组精选、收藏或单独调整天气和时刻 |
-| 天气与位置 | 默认跟随场景声明地点，查看实际天气位置；搜索手动城市覆盖，恢复跟随或清除备用城市 |
-| 显示器与播放 | 在多屏间复制或独立配置，选择「遮挡时暂停」或「遮挡时继续」 |
-| 性能与常规 | 调整帧率、渲染比例、电池策略、Windows 主题色联动、开机启动和软件更新 |
+| **我的壁纸** | 查看当前生效画面，快速切换、实时预览并应用壁纸 |
+| **壁纸库** | 浏览内置与官方在线场景库，一键下载、导入或移除本地 `.atmos` 场景包 |
+| **环境模拟** | 切换「实时同步 / 四季流转 / 固定场景 / 完全随机」，使用 20 组精选预设、收藏夹或自由微调天气与时刻 |
+| **天气与位置** | 默认跟随场景声明地点，查看实际天气来源；支持搜索城市手动覆盖、恢复跟随或清除备用城市 |
+| **显示器与播放** | 在多屏间复制或独立配置场景，选择「遮挡时暂停」或「遮挡时继续」 |
+| **性能与常规** | 调节帧率、渲染比例、电池策略、桌面天气交互开关、Windows 主题色联动、开机启动与软件更新 |
 
-**画面为什么停了？** 默认只看前台应用窗口与各屏的交集。点击桌面恢复，桌面右键和刷新不触发暂停。「遮挡时继续」仍服从手动暂停、锁屏和息屏。长时间暂停后，程序会尝试保留最后一帧并释放场景纹理和图形设备。恢复时会短暂保留原画面，等资源就绪再继续。
+---
 
-**为什么系统颜色变了？** 默认跟随主屏画面取色。可在「性能与常规」关闭「联动 Windows 主题色」。关闭联动或从托盘正常退出时，程序会尝试恢复原色。
+## ❓ 常见问题与细节说明
 
-## 切换与管理场景
+<details>
+<summary><strong>为什么画面会自动暂停？长暂停时如何节省显存？</strong></summary>
 
-复制模式下应用到全部屏幕。只改一屏时，先在「显示器与播放」选择「独立配置」和目标屏幕。
+默认策略仅监测前台应用窗口与各显示器的交集：窗口遮挡桌面时自动暂停并冻结最后一帧，点击桌面即刻恢复（桌面右键与刷新不会触发误暂停）。即使选择「遮挡时继续」，仍会服从手动暂停、锁屏与息屏。长时间暂停后，程序会自动释放场景纹理与图形设备以节省内存与显存；恢复时短暂保留原画面，待资源异步就绪后无缝继续。
 
-- 在「我的壁纸」或「壁纸库」选择场景。加载期间保留原画面，预览完成后点「应用壁纸」或「应用到全部」。取消预览会保留原设置。
-- 在「壁纸库」点「导入壁纸」，选择 `.atmos` 文件。内置同 ID 只接受比当前有效版本更新的包。纯外部场景可更新或手动降级。
-- 有可移除的本地副本时，先结束预览，再点「移除本地壁纸」。删除本地更新会回到同名内置版本。移除纯外部场景后，关联屏幕和收藏改用山谷林海，保留模拟参数。内置场景不能移除。
+</details>
 
-## 数据与更新
+<details>
+<summary><strong>为什么 Windows 系统主题色变化了？</strong></summary>
 
-配置、收藏、按地点缓存的天气、可选冻河状态和外部场景安装副本保存在 `%LOCALAPPDATA%\Atmosphere\`。内置场景随 EXE 提供。升级程序会保留本地数据。
+Atmosphere 默认开启「联动 Windows 主题色」，根据主屏当前场景的光影动态取色。你可以随时在「性能与常规」中关闭该功能；关闭联动或从托盘正常退出程序时，会自动尝试恢复你原先的系统主题色。
 
-- **天气**　默认跟随场景声明的经纬度和时区，未声明地点的旧场景仍使用原先选择的备用城市。设置「天气与位置」搜索并选择城市可手动覆盖，恢复跟随场景可还原实际地点。独立显示器分别遵循各自场景位置，预报缓存按地点隔离；断网时使用有效缓存或模拟。搜索时向 Open-Meteo 发送输入的地名，不读取设备实际 GPS。
-- **冻河（可选外部场景）**　v0.7.0 支持 Format6 独立液水/冰面状态。只有明确声明该能力并提供同相机独立图像、遮罩和真实深度的场景才根据持续低温/回暖切换；冰与积雪独立，切换无叠化。“固定场景”的季节菜单中，支持冰态的场景可选择「冬季（河面冻结）」直接展示。默认阈值是视觉近似，不是冰厚、通行或现场冰情预测。三套内置场景不增加冰/河面数据。
-- **更新**　天气离线时，程序仍会按「自动检查更新」开关检查 GitHub 正式版。默认在启动约 6 秒后及每 24 小时检查，失败约 1 小时后重试。可以在「性能与常规 → 关于与更新」关闭自动检查，也可以从这里或托盘手动检查。
-- **私有版本**　程序不内置凭证。一键更新需要在标准安装位置安装 [GitHub CLI](https://cli.github.com/)，并通过 `gh auth login` 登录有仓库读取权限的账号。v0.1.0 没有更新器，首次升级请手动下载并在退出后替换旧 EXE。
-- **安装**　发现更高的稳定版后点击「立即更新」。程序核对 Windows x64 资产、发布摘要、校验文件和程序版本，在同目录替换并重启。新版未完成首帧时尝试回滚旧 EXE。
+</details>
 
-## 文档导航
+<details>
+<summary><strong>数据保存位置与网络隐私</strong></summary>
 
-| 要做的事 | 阅读入口 |
+- **本地数据**：配置、收藏、按地点隔离的天气缓存、冻河状态及外部/在线下载的场景包均保存在 `%LOCALAPPDATA%\Atmosphere\`，升级程序时完整保留。
+- **天气接口**：仅在启用在线天气或搜索城市时向 [Open-Meteo](https://open-meteo.com/) 发送查询地名或场景声明坐标，**绝不读取设备真实 GPS**；断网时自动使用有效缓存或回退离线模拟。
+
+</details>
+
+<details>
+<summary><strong>软件更新机制（含私有仓库说明）</strong></summary>
+
+程序默认在启动约 6 秒后及每 24 小时检查 GitHub 正式版更新（可在「性能与常规 → 关于与更新」关闭或手动检查）。发现新版后点击「立即更新」，程序会核对发布资产、SHA-256 校验值与版本号，并按当前安装形态自动执行静默安装更新或便携版替换重启；若新版首帧失败会尝试回滚。
+
+> 若当前仓库处于私有状态，程序不内置任何凭证，一键更新需在标准安装路径安装 [GitHub CLI](https://cli.github.com/) 并执行 `gh auth login` 登录具备读取权限的账号。
+
+</details>
+
+---
+
+## 🛠️ 技术栈
+
+- **核心语言与渲染**：Rust (Edition 2024) · Win32 API · Direct3D 11 · DirectWrite / Direct2D
+- **场景与管线**：Blender 离线 4K 渲染 · 16-bit 深度与语义遮罩（`.atmos` 容器）· WebP 无损/高质解码
+- **分发与工程**：Inno Setup 安装包 · Portable ZIP · GitHub Actions 自动构建与 SHA-256 校验
+
+---
+
+## 📚 文档导航
+
+| 主题 | 文档入口 |
 |---|---|
-| 确认当前阶段和下一步 | [开发计划](docs/plan.md) · [长期路线图](docs/roadmap.md) |
-| 修改程序、定位模块、运行测试或准备发布 | [内部开发指南](docs/development.md) · [品牌与图标](docs/brand/README.md) |
-| 新建场景或维护正式素材 | [场景制作与验收](docs/scene-development.md) · [Blender 建模](docs/blender-scene-modeling.md) · [真实深度与粒子](docs/depth-particles.md) · [场景气象位置与冻河格式](docs/scene-weather-location-ice.md) |
-| 复现已有场景 | [三套场景及源文件入口](docs/scene-development.md#内置场景与复现入口) |
-| 排查性能或画面变化 | [切换延迟](docs/scene-switch-performance.md) · [暂停与 GPU 开销](docs/runtime-performance.md) · [粒子远近分布](docs/particle-depth-distribution.md) |
-| 确认测试范围与版本历史 | [验收记录](docs/validation.md) · [项目档案](docs/project-log.md) · [变更日志](CHANGELOG.md) |
-| 追溯早期方案 | [讨论备忘](docs/discussion.md) · [最初的 P0～P9 计划](docs/archive/2026-12-24-original-plan.md) · [早期验收存档](docs/archive/validation-v0.1-v0.4.md) |
+| 阶段规划与愿景 | [开发计划](docs/plan.md) · [长期路线图](docs/roadmap.md) · [项目档案](docs/project-log.md) |
+| 开发与品牌规范 | [内部开发指南](docs/development.md) · [品牌与图标规范](docs/brand/README.md) · [变更日志](CHANGELOG.md) |
+| 场景制作与格式 | [场景制作与验收](docs/scene-development.md) · [Blender 建模指南](docs/blender-scene-modeling.md) · [真实深度与粒子](docs/depth-particles.md) · [气象位置与冻河格式](docs/scene-weather-location-ice.md) |
+| 性能与渲染原理 | [切换延迟优化](docs/scene-switch-performance.md) · [暂停与 GPU 开销](docs/runtime-performance.md) · [粒子远近分布](docs/particle-depth-distribution.md) |
+| 验收与历史存档 | [验收与限制](docs/validation.md) · [讨论备忘](docs/discussion.md) · [早期 P0～P9 计划](docs/archive/2026-12-24-original-plan.md) · [早期验收存档](docs/archive/validation-v0.1-v0.4.md) |
+
+---
+
+<div align="center">
+  <sub>Made with Rust &amp; Direct3D 11 · 让桌面拥有呼吸感</sub>
+</div>
