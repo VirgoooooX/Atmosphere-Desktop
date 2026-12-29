@@ -1,3 +1,12 @@
+## v0.8.0 · 2026-12-29
+
+- feat: slim builtin binary, add online official scene downloads, and ship installer/portable builds (7338ce9)
+- feat: align wallpaper framing with Windows Fill crop logic (d4ee6bd)
+- Record v0.7.0 official release verification (06e10d1)
+- docs: 记录场景地点与持续冷暖冻融规范、原生回归及旧包兼容 (ba8731b)
+- feat: 支持场景天气地点自动跟随、手动覆盖与 Format6 独立冻融状态 (241e75a)
+- 记录 v0.6.1 正式包校验及旧版更新器下载测试 (626eab3)
+
 ## v0.7.0 · 2026-12-29
 
 - docs: 记录场景地点与持续冷暖冻融规范、原生回归及旧包兼容 (ba8731b)
