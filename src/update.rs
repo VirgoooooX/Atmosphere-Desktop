@@ -44,19 +44,41 @@ enum Source {
     Public,
     Cli(PathBuf),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UpdateKind {
+    Installer,
+    Portable,
+}
 #[derive(Clone, Debug)]
 struct Available {
     tag: String,
+    kind: UpdateKind,
     asset: Asset,
     checksum: Asset,
     source: Source,
 }
-struct Staged {
-    dir: PathBuf,
-    target: PathBuf,
-    tag: String,
-    digest: String,
-    size: usize,
+enum Staged {
+    Portable {
+        dir: PathBuf,
+        target: PathBuf,
+        tag: String,
+        digest: String,
+        size: usize,
+    },
+    Installer {
+        setup: PathBuf,
+        install_dir: PathBuf,
+    },
+}
+impl Staged {
+    fn cleanup(&self) {
+        match self {
+            Staged::Portable { dir, .. } => clean(dir),
+            Staged::Installer { setup, .. } => {
+                let _ = fs::remove_file(setup);
+            }
+        }
+    }
 }
 enum Reply {
     Check(Result<Option<Available>>),
@@ -140,7 +162,7 @@ impl Updater {
                 if let Err(mpsc::SendError(Reply::Download(Ok(staged)))) =
                     tx.send(Reply::Download(result))
                 {
-                    clean(&staged.dir);
+                    staged.cleanup();
                 }
             });
         } else {
@@ -187,7 +209,7 @@ impl Updater {
             Reply::Download(Ok(staged)) => match launch_helper(&staged) {
                 Ok(()) => return Some(true),
                 Err(e) => {
-                    clean(&staged.dir);
+                    staged.cleanup();
                     self.status = "无法启动更新 · 原版未变".into();
                     self.detail = e;
                     self.next = Instant::now() + RETRY_PERIOD;
@@ -221,19 +243,33 @@ fn sha_hex(digest: &str) -> Option<String> {
     (value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
         .then(|| value.to_ascii_lowercase())
 }
-fn asset_name(tag: &str) -> Result<String> {
+fn current_update_kind() -> UpdateKind {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.join("unins000.exe").is_file()
+    {
+        UpdateKind::Installer
+    } else {
+        UpdateKind::Portable
+    }
+}
+fn asset_name(tag: &str, kind: UpdateKind) -> Result<String> {
     if !cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         return Err("当前架构不支持自动更新".into());
     }
     if stable_version(tag).is_none() {
         return Err("无效正式版版本号".into());
     }
-    Ok(format!("{RELEASE_PREFIX}{tag}-windows-x64.exe"))
+    Ok(match kind {
+        UpdateKind::Installer => format!("{RELEASE_PREFIX}{tag}-windows-x64-setup.exe"),
+        UpdateKind::Portable => format!("{RELEASE_PREFIX}{tag}-windows-x64-portable.zip"),
+    })
 }
 fn release_candidate(
     release: Release,
     current: [u64; 3],
     source: Source,
+    kind: UpdateKind,
 ) -> Result<Option<Available>> {
     let Some(version) = stable_version(&release.tag_name) else {
         return Ok(None);
@@ -241,7 +277,7 @@ fn release_candidate(
     if release.draft || release.prerelease || version <= current {
         return Ok(None);
     }
-    let name = asset_name(&release.tag_name)?;
+    let name = asset_name(&release.tag_name, kind)?;
     let select = |name: &str, min, max| -> Result<Asset> {
         let mut items = release.assets.iter().filter(|a| a.name == name);
         let asset = items.next().ok_or("正式版尚缺更新文件")?;
@@ -258,6 +294,7 @@ fn release_candidate(
     let checksum = select(&format!("{name}.sha256"), 64, 4096)?;
     Ok(Some(Available {
         tag: release.tag_name,
+        kind,
         asset,
         checksum,
         source,
@@ -382,7 +419,7 @@ fn check() -> Result<Option<Available>> {
     let release: Release = serde_json::from_slice(&bytes).map_err(|_| "GitHub 正式版数据无效")?;
     let current = stable_version(concat!("v", env!("CARGO_PKG_VERSION")))
         .ok_or("不支持当前开发版自动更新")?;
-    release_candidate(release, current, source)
+    release_candidate(release, current, source, current_update_kind())
 }
 pub(crate) fn sha256(data: &[u8]) -> Result<String> {
     let mut provider = std::ptr::null_mut();
@@ -430,6 +467,18 @@ fn verify_checksum(data: &[u8], name: &str, digest: &str) -> Result<()> {
     }
     Ok(())
 }
+fn pe_exe(data: &[u8]) -> bool {
+    if !data.starts_with(b"MZ") {
+        return false;
+    }
+    let Some(offset) = data
+        .get(60..64)
+        .map(|s| u32::from_le_bytes(s.try_into().unwrap()) as usize)
+    else {
+        return false;
+    };
+    data.get(offset..offset.saturating_add(4)) == Some(b"PE\0\0")
+}
 fn pe_x64(data: &[u8]) -> bool {
     if !data.starts_with(b"MZ") {
         return false;
@@ -441,6 +490,38 @@ fn pe_x64(data: &[u8]) -> bool {
         return false;
     };
     data.get(offset..offset.saturating_add(6)) == Some(b"PE\0\0\x64\x86")
+}
+fn extract_portable_exe(zip_bytes: &[u8], stage_dir: &Path) -> Result<Vec<u8>> {
+    let zip_path = stage_dir.join("portable.zip");
+    let extract_dir = stage_dir.join("extract");
+    write_new(&zip_path, zip_bytes)?;
+    fs::create_dir(&extract_dir).map_err(|e| e.to_string())?;
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()))
+        .join("System32")
+        .join("tar.exe");
+    let mut child = Command::new(&tar)
+        .arg("-xf")
+        .arg(&zip_path)
+        .arg("-C")
+        .arg(&extract_dir)
+        .arg("Atmosphere.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("无法解压便携版更新包：{e}"))?;
+    let ok = wait_child(&mut child, Duration::from_secs(30))?;
+    let exe_path = extract_dir.join("Atmosphere.exe");
+    let result = if ok && exe_path.is_file() {
+        read_exe(&exe_path)
+    } else {
+        Err("便携版更新包中未找到 Atmosphere.exe".into())
+    };
+    let _ = fs::remove_file(&exe_path);
+    let _ = fs::remove_dir(&extract_dir);
+    let _ = fs::remove_file(&zip_path);
+    result
 }
 fn fetch_asset(a: &Available, asset: &Asset) -> Result<Vec<u8>> {
     let max = asset.size;
@@ -488,46 +569,94 @@ fn write_new(file: &Path, data: &[u8]) -> Result<()> {
 }
 fn stage(a: Available) -> Result<Staged> {
     let target = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = create_stage(&target)?;
-    let result = (|| {
-        let checksum = fetch_asset(&a, &a.checksum)?;
-        let digest = a
-            .asset
-            .digest
-            .as_deref()
-            .and_then(sha_hex)
-            .ok_or("缺少 SHA-256")?;
-        verify_checksum(&checksum, &a.asset.name, &digest)?;
-        let data = fetch_asset(&a, &a.asset)?;
-        if !pe_x64(&data) {
-            return Err("发布文件不是 Windows x64 EXE".into());
+    let checksum = fetch_asset(&a, &a.checksum)?;
+    let digest = a
+        .asset
+        .digest
+        .as_deref()
+        .and_then(sha_hex)
+        .ok_or("缺少 SHA-256")?;
+    verify_checksum(&checksum, &a.asset.name, &digest)?;
+    let data = fetch_asset(&a, &a.asset)?;
+
+    match a.kind {
+        UpdateKind::Installer => {
+            if !pe_exe(&data) {
+                return Err("发布文件不是有效的 Windows 安装程序".into());
+            }
+            let install_dir = target
+                .parent()
+                .ok_or("无法定位安装目录")?
+                .to_path_buf();
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_err(|_| "时钟无效")?
+                .as_nanos();
+            let setup = std::env::temp_dir().join(format!(
+                "Atmosphere-setup-{}-{stamp}.exe",
+                std::process::id()
+            ));
+            write_new(&setup, &data)?;
+            Ok(Staged::Installer { setup, install_dir })
         }
-        write_new(&dir.join("new.exe"), &data)?;
-        fs::copy(&target, dir.join("helper.exe")).map_err(|e| e.to_string())?;
-        Ok(Staged {
-            dir: dir.clone(),
-            target,
-            tag: a.tag,
-            digest,
-            size: a.asset.size,
-        })
-    })();
-    if result.is_err() {
-        clean(&dir);
+        UpdateKind::Portable => {
+            let dir = create_stage(&target)?;
+            let result = (|| {
+                let exe_data = extract_portable_exe(&data, &dir)?;
+                if !pe_x64(&exe_data) {
+                    return Err("更新包中的程序不是 Windows x64 EXE".into());
+                }
+                let exe_digest = sha256(&exe_data)?;
+                let exe_size = exe_data.len();
+                write_new(&dir.join("new.exe"), &exe_data)?;
+                fs::copy(&target, dir.join("helper.exe")).map_err(|e| e.to_string())?;
+                Ok(Staged::Portable {
+                    dir: dir.clone(),
+                    target,
+                    tag: a.tag,
+                    digest: exe_digest,
+                    size: exe_size,
+                })
+            })();
+            if result.is_err() {
+                clean(&dir);
+            }
+            result
+        }
     }
-    result
 }
 fn launch_helper(s: &Staged) -> Result<()> {
-    Command::new(s.dir.join("helper.exe"))
-        .arg("--apply-update")
-        .arg(&s.target)
-        .arg(std::process::id().to_string())
-        .arg(&s.tag)
-        .arg(&s.digest)
-        .arg(s.size.to_string())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("更新程序无法启动：{e}"))?;
+    match s {
+        Staged::Portable {
+            dir,
+            target,
+            tag,
+            digest,
+            size,
+        } => {
+            Command::new(dir.join("helper.exe"))
+                .arg("--apply-update")
+                .arg(target)
+                .arg(std::process::id().to_string())
+                .arg(tag)
+                .arg(digest)
+                .arg(size.to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .map_err(|e| format!("更新程序无法启动：{e}"))?;
+        }
+        Staged::Installer { setup, install_dir } => {
+            Command::new(setup)
+                .arg("/VERYSILENT")
+                .arg("/SUPPRESSMSGBOXES")
+                .arg("/NORESTART")
+                .arg("/CLOSEAPPLICATIONS")
+                .arg("/SP-")
+                .arg(format!("/DIR={}", install_dir.display()))
+                .spawn()
+                .map_err(|e| format!("安装程序无法启动：{e}"))?;
+        }
+    }
     Ok(())
 }
 fn path_w(p: &Path) -> Vec<u16> {
@@ -751,7 +880,8 @@ pub fn startup_ready(dir: PathBuf, pid: u32) -> Result<()> {
 mod tests {
     use super::*;
     fn sample(tag: &str, draft: bool, prerelease: bool) -> Release {
-        let name = format!("{RELEASE_PREFIX}{tag}-windows-x64.exe");
+        let setup = format!("{RELEASE_PREFIX}{tag}-windows-x64-setup.exe");
+        let portable = format!("{RELEASE_PREFIX}{tag}-windows-x64-portable.zip");
         Release {
             tag_name: tag.into(),
             draft,
@@ -759,15 +889,27 @@ mod tests {
             assets: vec![
                 Asset {
                     id: 1,
-                    name: name.clone(),
+                    name: setup.clone(),
                     size: 5000,
                     digest: Some(format!("sha256:{}", "ab".repeat(32))),
                 },
                 Asset {
                     id: 2,
-                    name: format!("{name}.sha256"),
+                    name: format!("{setup}.sha256"),
                     size: 100,
                     digest: Some(format!("sha256:{}", "cd".repeat(32))),
+                },
+                Asset {
+                    id: 3,
+                    name: portable.clone(),
+                    size: 5000,
+                    digest: Some(format!("sha256:{}", "ef".repeat(32))),
+                },
+                Asset {
+                    id: 4,
+                    name: format!("{portable}.sha256"),
+                    size: 100,
+                    digest: Some(format!("sha256:{}", "12".repeat(32))),
                 },
             ],
         }
@@ -785,14 +927,14 @@ mod tests {
         )
         .unwrap();
         let release: Release = serde_json::from_slice(&bytes).unwrap();
-        let a = release_candidate(release, [0, 0, 0], Source::Cli(gh))
+        let a = release_candidate(release, [0, 0, 0], Source::Cli(gh), UpdateKind::Installer)
             .unwrap()
             .expect("published release");
         let checksum = fetch_asset(&a, &a.checksum).unwrap();
         let digest = a.asset.digest.as_deref().and_then(sha_hex).unwrap();
         verify_checksum(&checksum, &a.asset.name, &digest).unwrap();
         let exe = fetch_asset(&a, &a.asset).unwrap();
-        assert!(pe_x64(&exe));
+        assert!(pe_exe(&exe));
         eprintln!("official {} bytes={} sha256={digest}", a.tag, exe.len());
     }
     #[test]
@@ -816,19 +958,36 @@ mod tests {
             sample("v1.10.0-rc.1", false, false),
         ] {
             assert!(
-                release_candidate(r, [1, 9, 0], Source::Public)
+                release_candidate(r, [1, 9, 0], Source::Public, UpdateKind::Installer)
                     .unwrap()
                     .is_none()
             );
         }
         assert!(
-            release_candidate(sample("v1.10.0", false, false), [1, 9, 0], Source::Public)
-                .unwrap()
-                .is_some()
+            release_candidate(
+                sample("v1.10.0", false, false),
+                [1, 9, 0],
+                Source::Public,
+                UpdateKind::Installer,
+            )
+            .unwrap()
+            .is_some_and(|a| a.asset.name.ends_with("-setup.exe"))
+        );
+        assert!(
+            release_candidate(
+                sample("v1.10.0", false, false),
+                [1, 9, 0],
+                Source::Public,
+                UpdateKind::Portable,
+            )
+            .unwrap()
+            .is_some_and(|a| a.asset.name.ends_with("-portable.zip"))
         );
         let mut bad = sample("v2.0.0", false, false);
         bad.assets[0].digest = None;
-        assert!(release_candidate(bad, [1, 9, 0], Source::Public).is_err());
+        assert!(
+            release_candidate(bad, [1, 9, 0], Source::Public, UpdateKind::Installer).is_err()
+        );
     }
     #[test]
     fn sha_and_checksum_reject_tampering() {

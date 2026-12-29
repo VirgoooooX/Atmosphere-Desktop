@@ -55,4 +55,4 @@ Name: "{autodesktop}\Atmosphere Desktop"; Filename: "{app}\Atmosphere.exe"; Task
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "AtmosphereDesktop"; ValueData: """{app}\Atmosphere.exe"""; Flags: uninsdeletevalue; Tasks: startup
 
 [Run]
-Filename: "{app}\Atmosphere.exe"; Description: "Launch Atmosphere Desktop"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Atmosphere.exe"; Description: "Launch Atmosphere Desktop"; Flags: nowait postinstall
