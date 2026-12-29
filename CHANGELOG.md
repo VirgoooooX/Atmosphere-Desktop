@@ -1,3 +1,7 @@
+## v0.8.3 · 2026-12-29
+
+- fix: poll catalog/download in main loop and switch distribution to public releases repo (2735117)
+
 ## v0.8.2 · 2026-12-29
 
 - fix: decode preview covers, add library refresh button and private-repo gh fallback (4ed4d82)
