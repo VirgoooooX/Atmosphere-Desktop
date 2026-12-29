@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | 山谷林海 `mountain` | 程序内置 | v5 / 3 | 默认二维场景，18 张色图、三遮罩和四档雪景，无真实深度 | 本机 `scene-sources/mountain/v5/` · [暂停的三维重建研究](scenes/mountain-modeling-research.md) |
 | 灯塔海岸 `lighthouse-coast` | 官方在线下载 | v4 / 5 | 18 张色图、三遮罩、四个真实深度锚，含水面语义 | [复包与重渲](../scripts/scenes/lighthouse-coast/README.md) · [许可](scenes/lighthouse-coast-licenses.txt) |
-| 雪山草甸 `alpine-meadow` | 官方在线下载 | v3 / 5 | 18 张色图、三遮罩、四个真实深度锚，含密草与林冠 | [复包与重渲](../scripts/scenes/alpine-meadow/README.md) · [R31 交接](scenes/alpine-meadow-handoff.zh-CN.md) · [许可](scenes/alpine-meadow-licenses.txt) |
+| 雪山草甸 `alpine-meadow` | 官方在线下载 | v4 / 5 | 18 张色图（含四季与降雪高山雪线）、三遮罩、四个真实深度锚，适配 16∶9 与 21∶9 | [复包与重渲](../scripts/scenes/alpine-meadow/README.md) · [交接与复盘](scenes/alpine-meadow-handoff.zh-CN.md) · [许可](scenes/alpine-meadow-licenses.txt) |
 | 故宫角楼 `forbidden-city-corner-tower` | 官方在线下载 | v5 / 6 | 30 层 4K 底图、四真深度锚、地理天气与活水 / 冻河双变体 | 本机 `scene-sources/forbidden-city-corner-tower/README.md` |
 
 - 内置默认包在 [assets/scenes](../assets/scenes/)，登记在 [BUILTINS](../src/pack.rs)。山谷林海在配置中兼容空 ID。维护它的 [sky 源](../assets/scenes/mountain-sky.webp) 时，核对 `sky` 与 `snow-sky` 和源文件逐字节一致。官方外置场景的 320×180 轻量封面位于 `assets/scenes/previews/`。
