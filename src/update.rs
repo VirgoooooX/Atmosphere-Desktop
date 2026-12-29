@@ -328,7 +328,7 @@ fn http_get(
         .limit(max as u64)
         .read_to_vec()
 }
-fn gh_path() -> Option<PathBuf> {
+pub(crate) fn gh_path() -> Option<PathBuf> {
     // Do not run gh.exe from the wallpaper directory or arbitrary current directory.
     ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"]
         .iter()
@@ -353,7 +353,7 @@ fn wait_child(child: &mut Child, timeout: Duration) -> Result<bool> {
     let _ = child.wait();
     Err("连接或进程超时".into())
 }
-fn gh_get(
+pub(crate) fn gh_get(
     gh: &Path,
     endpoint: &str,
     accept: &str,

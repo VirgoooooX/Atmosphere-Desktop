@@ -26,6 +26,8 @@ const MAX_SCENE_BYTES: u64 = 128 * 1024 * 1024;
 const EMBEDDED_CATALOG: &str = include_str!("../assets/scenes/official-catalog.json");
 const PREVIEW_LIGHTHOUSE: &[u8] = include_bytes!("../assets/scenes/previews/lighthouse-coast.webp");
 const PREVIEW_ALPINE: &[u8] = include_bytes!("../assets/scenes/previews/alpine-meadow.webp");
+const PREVIEW_CORNER_TOWER: &[u8] =
+    include_bytes!("../assets/scenes/previews/forbidden-city-corner-tower.webp");
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct OfficialScene {
@@ -115,9 +117,43 @@ pub fn embedded_preview(id: &str) -> Option<&'static [u8]> {
         Some(PREVIEW_LIGHTHOUSE)
     } else if id.eq_ignore_ascii_case("alpine-meadow") {
         Some(PREVIEW_ALPINE)
+    } else if id.eq_ignore_ascii_case("forbidden-city-corner-tower") {
+        Some(PREVIEW_CORNER_TOWER)
     } else {
         None
     }
+}
+
+#[derive(Deserialize)]
+struct GhRelease {
+    assets: Vec<GhAsset>,
+}
+#[derive(Deserialize)]
+struct GhAsset {
+    id: u64,
+    name: String,
+    size: u64,
+}
+
+fn gh_find_scene_asset(gh: &std::path::Path, asset_name: &str) -> Result<GhAsset, String> {
+    let bytes = update::gh_get(
+        gh,
+        &format!("repos/{REPO}/releases/tags/scenes"),
+        "application/vnd.github+json",
+        MAX_CATALOG_BYTES,
+        Duration::from_secs(20),
+    )?;
+    let release: GhRelease =
+        serde_json::from_slice(&bytes).map_err(|_| "GitHub 场景发布数据无效")?;
+    release
+        .assets
+        .into_iter()
+        .find(|a| a.name.eq_ignore_ascii_case(asset_name))
+        .ok_or_else(|| format!("未在 scenes 发布中找到资产 {asset_name}"))
+}
+
+fn url_asset_name(url: &str) -> Option<&str> {
+    url.rsplit('/').next().filter(|s| !s.is_empty())
 }
 
 fn preview_cache_path(id: &str) -> PathBuf {
@@ -155,12 +191,27 @@ pub fn fetch_preview(scene: &OfficialScene) -> Option<Vec<u8>> {
         .get(&scene.preview_url)
         .header("User-Agent", "Atmosphere-Desktop")
         .call()
-        .ok()?
-        .body_mut()
-        .with_config()
-        .limit(MAX_PREVIEW_BYTES as u64)
-        .read_to_vec()
-        .ok()?;
+        .ok()
+        .and_then(|mut r| {
+            r.body_mut()
+                .with_config()
+                .limit(MAX_PREVIEW_BYTES as u64)
+                .read_to_vec()
+                .ok()
+        })
+        .or_else(|| {
+            let gh = update::gh_path()?;
+            let name = url_asset_name(&scene.preview_url)?;
+            let asset = gh_find_scene_asset(&gh, name).ok()?;
+            update::gh_get(
+                &gh,
+                &format!("repos/{REPO}/releases/assets/{}", asset.id),
+                "application/octet-stream",
+                MAX_PREVIEW_BYTES,
+                Duration::from_secs(20),
+            )
+            .ok()
+        })?;
     if bytes.is_empty() {
         return None;
     }
@@ -171,63 +222,108 @@ pub fn fetch_preview(scene: &OfficialScene) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+pub enum CatalogPoll {
+    None,
+    Updated {
+        list: Vec<OfficialScene>,
+        manual: bool,
+    },
+    Failed {
+        error: String,
+        manual: bool,
+    },
+}
+
 pub struct CatalogSync {
-    pending: Option<Receiver<Vec<OfficialScene>>>,
-    started: bool,
+    pending: Option<(Receiver<Result<Vec<OfficialScene>, String>>, bool)>,
+    succeeded: bool,
 }
 
 impl CatalogSync {
     pub fn new() -> Self {
         Self {
             pending: None,
-            started: false,
+            succeeded: false,
         }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub fn ensure_started(&mut self) {
-        if self.started {
+        if self.succeeded || self.pending.is_some() {
             return;
         }
-        self.started = true;
+        self.refresh(false);
+    }
+
+    pub fn refresh(&mut self, manual: bool) {
+        if self.pending.is_some() {
+            return;
+        }
         let (tx, rx) = mpsc::channel();
-        self.pending = Some(rx);
+        self.pending = Some((rx, manual));
         std::thread::spawn(move || {
-            let Ok(mut resp) = http_agent(Duration::from_secs(12))
-                .get(CATALOG_URL)
-                .header("User-Agent", "Atmosphere-Desktop")
-                .header("Accept", "application/json")
-                .call()
-            else {
-                return;
-            };
-            let Ok(bytes) = resp
-                .body_mut()
-                .with_config()
-                .limit(MAX_CATALOG_BYTES as u64)
-                .read_to_vec()
-            else {
-                return;
-            };
-            let Some(online) = parse_catalog(&bytes) else {
-                return;
-            };
-            let _ = model::save(CATALOG_FILE, &bytes);
-            let merged = merge_catalog(embedded_catalog(), online);
-            let _ = tx.send(merged);
+            let res = (|| -> Result<Vec<OfficialScene>, String> {
+                let public = http_agent(Duration::from_secs(12))
+                    .get(CATALOG_URL)
+                    .header("User-Agent", "Atmosphere-Desktop")
+                    .header("Accept", "application/json")
+                    .call()
+                    .ok()
+                    .and_then(|mut resp| {
+                        resp.body_mut()
+                            .with_config()
+                            .limit(MAX_CATALOG_BYTES as u64)
+                            .read_to_vec()
+                            .ok()
+                    });
+                let bytes = match public {
+                    Some(b) => b,
+                    None => {
+                        let gh = update::gh_path()
+                            .ok_or("无法读取在线壁纸清单；私有仓库需安装 GitHub CLI 并登录")?;
+                        let asset = gh_find_scene_asset(&gh, "scenes-catalog.json")?;
+                        update::gh_get(
+                            &gh,
+                            &format!("repos/{REPO}/releases/assets/{}", asset.id),
+                            "application/octet-stream",
+                            MAX_CATALOG_BYTES,
+                            Duration::from_secs(20),
+                        )?
+                    }
+                };
+                let online = parse_catalog(&bytes).ok_or("在线场景清单格式无效")?;
+                let _ = model::save(CATALOG_FILE, &bytes);
+                Ok(merge_catalog(embedded_catalog(), online))
+            })();
+            let _ = tx.send(res);
         });
     }
 
-    pub fn poll(&mut self) -> Option<Vec<OfficialScene>> {
-        let rx = self.pending.as_ref()?;
+    pub fn poll(&mut self) -> CatalogPoll {
+        let Some((rx, manual)) = &self.pending else {
+            return CatalogPoll::None;
+        };
+        let manual = *manual;
         match rx.try_recv() {
-            Ok(list) => {
+            Ok(Ok(list)) => {
                 self.pending = None;
-                Some(list)
+                self.succeeded = true;
+                CatalogPoll::Updated { list, manual }
             }
-            Err(TryRecvError::Empty) => None,
+            Ok(Err(error)) => {
+                self.pending = None;
+                CatalogPoll::Failed { error, manual }
+            }
+            Err(TryRecvError::Empty) => CatalogPoll::None,
             Err(TryRecvError::Disconnected) => {
                 self.pending = None;
-                None
+                CatalogPoll::Failed {
+                    error: "刷新任务异常中断".into(),
+                    manual,
+                }
             }
         }
     }
@@ -389,64 +485,109 @@ fn download_and_install(
         let _ = fs::remove_file(p);
     };
 
-    let resp = http_agent(Duration::from_secs(300))
+    let stream_to_part = |reader: &mut dyn Read, content_len: u64| -> Result<(), String> {
+        if content_len > MAX_SCENE_BYTES {
+            return Err("场景包体积超过安全限制".into());
+        }
+        let mut file = fs::File::create(&part).map_err(|e| format!("无法创建临时文件：{e}"))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut downloaded = 0u64;
+        let mut last_report = 0u64;
+        loop {
+            if cancelled.load(Ordering::Acquire) {
+                drop(file);
+                cleanup(&part);
+                return Err("cancelled".into());
+            }
+            let n = reader.read(&mut buf).map_err(|e| {
+                cleanup(&part);
+                format!("下载中断：{e}")
+            })?;
+            if n == 0 {
+                break;
+            }
+            downloaded = downloaded.saturating_add(n as u64);
+            if downloaded > MAX_SCENE_BYTES {
+                drop(file);
+                cleanup(&part);
+                return Err("下载文件超过安全大小限制".into());
+            }
+            file.write_all(&buf[..n]).map_err(|e| {
+                cleanup(&part);
+                format!("写入临时文件失败：{e}")
+            })?;
+            if downloaded.saturating_sub(last_report) >= 256 * 1024 || downloaded == content_len {
+                last_report = downloaded;
+                let _ = tx.send(WorkerMsg::Progress {
+                    downloaded,
+                    total: content_len.max(downloaded),
+                });
+            }
+        }
+        file.flush().map_err(|e| {
+            cleanup(&part);
+            format!("落盘失败：{e}")
+        })?;
+        Ok(())
+    };
+
+    match http_agent(Duration::from_secs(300))
         .get(&scene.url)
         .header("User-Agent", "Atmosphere-Desktop")
         .header("Accept", "application/octet-stream")
         .call()
-        .map_err(|e| format!("连接 GitHub Releases 失败（{REPO}）：{e}"))?;
-
-    let content_len = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(scene.size);
-    if content_len > MAX_SCENE_BYTES {
-        return Err("场景包体积超过安全限制".into());
+    {
+        Ok(resp) => {
+            let content_len = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(scene.size);
+            let mut reader = resp.into_body().into_reader();
+            stream_to_part(&mut reader, content_len)?;
+        }
+        Err(http_err) => {
+            use std::os::windows::process::CommandExt;
+            use std::process::{Command, Stdio};
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            let gh = update::gh_path().ok_or_else(|| {
+                format!("连接 GitHub Releases 失败（{REPO}）：{http_err}")
+            })?;
+            let asset_name = url_asset_name(&scene.url).ok_or("场景包 URL 无效")?;
+            let asset = gh_find_scene_asset(&gh, asset_name)?;
+            let mut child = Command::new(&gh)
+                .args([
+                    "api",
+                    "--hostname",
+                    "github.com",
+                    &format!("repos/{REPO}/releases/assets/{}", asset.id),
+                    "-H",
+                    "Accept: application/octet-stream",
+                ])
+                .env("GH_PROMPT_DISABLED", "1")
+                .env("GH_NO_UPDATE_NOTIFIER", "1")
+                .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|_| "GitHub CLI 无法启动".to_string())?;
+            let mut pipe = child.stdout.take().ok_or("GitHub CLI 输出不可用")?;
+            let res = stream_to_part(&mut pipe, asset.size.max(scene.size));
+            if res.is_err() {
+                let _ = child.kill();
+                let _ = child.wait();
+                return res;
+            }
+            let status = child.wait().map_err(|e| e.to_string())?;
+            if !status.success() {
+                cleanup(&part);
+                return Err("GitHub CLI 下载失败；私有版请运行 gh auth login".into());
+            }
+        }
     }
-
-    let mut reader = resp.into_body().into_reader();
-    let mut file = fs::File::create(&part).map_err(|e| format!("无法创建临时文件：{e}"))?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut downloaded = 0u64;
-    let mut last_report = 0u64;
-    loop {
-        if cancelled.load(Ordering::Acquire) {
-            drop(file);
-            cleanup(&part);
-            return Err("cancelled".into());
-        }
-        let n = reader.read(&mut buf).map_err(|e| {
-            cleanup(&part);
-            format!("下载中断：{e}")
-        })?;
-        if n == 0 {
-            break;
-        }
-        downloaded = downloaded.saturating_add(n as u64);
-        if downloaded > MAX_SCENE_BYTES {
-            drop(file);
-            cleanup(&part);
-            return Err("下载文件超过安全大小限制".into());
-        }
-        file.write_all(&buf[..n]).map_err(|e| {
-            cleanup(&part);
-            format!("写入临时文件失败：{e}")
-        })?;
-        if downloaded.saturating_sub(last_report) >= 256 * 1024 || downloaded == content_len {
-            last_report = downloaded;
-            let _ = tx.send(WorkerMsg::Progress {
-                downloaded,
-                total: content_len.max(downloaded),
-            });
-        }
-    }
-    file.flush().map_err(|e| {
-        cleanup(&part);
-        format!("落盘失败：{e}")
-    })?;
-    drop(file);
 
     if cancelled.load(Ordering::Acquire) {
         cleanup(&part);
@@ -500,35 +641,39 @@ mod tests {
     #[test]
     fn embedded_catalog_is_valid() {
         let list = embedded_catalog();
-        assert_eq!(list.len(), 2);
+        assert!(list.len() >= 2);
         assert_eq!(list[0].id, "lighthouse-coast");
         assert_eq!(list[1].id, "alpine-meadow");
         for item in &list {
             assert!(valid_scene(item));
-            assert!(embedded_preview(&item.id).is_some());
+            let preview = embedded_preview(&item.id).expect("embedded preview");
+            let (w, h, rgba) = pack::decode_preview(preview).expect("decode embedded preview");
+            assert_eq!((w, h), (320, 180));
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
         }
     }
 
     #[test]
     fn merge_updates_existing_and_appends_new() {
         let base = embedded_catalog();
+        let initial_len = base.len();
         let mut updated = base[0].clone();
         updated.version += 1;
         updated.description = "新版灯塔".into();
         let extra = OfficialScene {
-            id: "corner-tower".into(),
-            name: "故宫角楼".into(),
-            description: "红墙金瓦与护城河".into(),
+            id: "test-extra-scene".into(),
+            name: "测试新场景".into(),
+            description: "测试说明".into(),
             version: 1,
             size: 42 * 1024 * 1024,
             sha256: String::new(),
-            url: "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/corner-tower.atmos".into(),
+            url: "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/test-extra-scene.atmos".into(),
             preview_url: String::new(),
         };
         let merged = merge_catalog(base, vec![updated.clone(), extra.clone()]);
-        assert_eq!(merged.len(), 3);
+        assert_eq!(merged.len(), initial_len + 1);
         assert_eq!(merged[0].version, updated.version);
         assert_eq!(merged[0].description, "新版灯塔");
-        assert_eq!(merged[2].id, "corner-tower");
+        assert_eq!(merged.last().unwrap().id, "test-extra-scene");
     }
 }

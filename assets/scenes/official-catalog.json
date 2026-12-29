@@ -20,6 +20,16 @@
       "sha256": "916159e8981f35d01cc3f981ecbe48ed6b2b7404bf645f0f01d4d3951cf4badc",
       "url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/alpine-meadow.atmos",
       "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/alpine-meadow-preview.webp"
+    },
+    {
+      "id": "forbidden-city-corner-tower",
+      "name": "故宫角楼",
+      "description": "紫禁城角楼与护城河",
+      "version": 5,
+      "size": 45408227,
+      "sha256": "e7e5ff705b3f5f52b78a56882e9f0075538b54134f864f219579d599c9e77be7",
+      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/forbidden-city-corner-tower.atmos",
+      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/forbidden-city-corner-tower-preview.webp"
     }
   ]
 }

@@ -523,7 +523,6 @@ impl ActiveLoad {
 struct Wallpaper {
     id: String,
     name: String,
-    description: String,
     cover: Option<Thumbnail>,
     removable: bool,
     installed: bool,
@@ -1159,15 +1158,10 @@ impl Panel {
                 .iter()
                 .find(|s| pack::same_scene(&s.id, &id))
                 .cloned();
-            let description = official
-                .as_ref()
-                .map(|s| s.description.clone())
-                .unwrap_or_default();
             tasks.push(CoverTask::Installed(id.clone()));
             library.push(Wallpaper {
                 id,
                 name,
-                description,
                 cover: None,
                 removable,
                 installed: true,
@@ -1182,7 +1176,6 @@ impl Panel {
             library.push(Wallpaper {
                 id: scene.id.clone(),
                 name: scene.name.clone(),
-                description: scene.description.clone(),
                 cover: None,
                 removable: false,
                 installed: false,
@@ -1215,7 +1208,7 @@ impl Panel {
                         let Some(bytes) = crate::catalog::fetch_preview(&scene) else {
                             continue;
                         };
-                        if let Ok((w, h, rgba)) = pack::decode(&bytes, false)
+                        if let Ok((w, h, rgba)) = pack::decode_preview(&bytes)
                             && send.send((j, Thumbnail::sample(w, h, &rgba))).is_err()
                         {
                             break;
@@ -1381,16 +1374,30 @@ impl Panel {
     // when the bounded CPU channel has no ready data.
     pub unsafe fn poll_scene_load(&mut self, cfg: &mut Config, list: &mut [Screen]) -> bool {
         let mut activity = false;
-        if let Some(online) = self.catalog_sync.poll()
-            && online != self.official_catalog
-        {
-            self.official_catalog = online;
-            self.library.clear();
-            if let Err(e) = self.reload_library() {
-                eprintln!("刷新官方壁纸库：{e}");
+        match self.catalog_sync.poll() {
+            crate::catalog::CatalogPoll::None => {}
+            crate::catalog::CatalogPoll::Updated { list: online, manual } => {
+                let changed = online != self.official_catalog;
+                self.official_catalog = online;
+                if changed || manual {
+                    self.library.clear();
+                    if let Err(e) = self.reload_library() {
+                        eprintln!("刷新官方壁纸库：{e}");
+                    }
+                }
+                if manual {
+                    self.notify(&format!("壁纸库已刷新（共 {} 张）", self.library.len()));
+                }
+                self.invalidate();
+                activity = true;
             }
-            self.invalidate();
-            activity = true;
+            crate::catalog::CatalogPoll::Failed { error, manual } => {
+                if manual {
+                    self.notify(&format!("刷新官方壁纸库失败：{error}"));
+                    self.invalidate();
+                    activity = true;
+                }
+            }
         }
         match self.downloader.poll() {
             crate::catalog::DownloadEvent::None => {}
@@ -3159,14 +3166,27 @@ impl Panel {
                 HitId::Open(1),
                 DT_LEFT,
             );
-        } else if !self.snap.has_candidate && self.library.iter().any(|v| v.removable) {
+        } else {
             self.link(
                 cv,
-                BoxF::new(x + s(160.), y + s(8.), s(130.), s(38.)),
-                "移除本地壁纸",
-                HitId::CmdAt(31),
+                BoxF::new(x + s(156.), y + s(8.), s(92.), s(38.)),
+                if self.catalog_sync.busy() {
+                    "刷新中…"
+                } else {
+                    "刷新列表"
+                },
+                HitId::Cmd(36),
                 DT_LEFT,
             );
+            if !self.snap.has_candidate && self.library.iter().any(|v| v.removable) {
+                self.link(
+                    cv,
+                    BoxF::new(x + s(252.), y + s(8.), s(130.), s(38.)),
+                    "移除本地壁纸",
+                    HitId::CmdAt(31),
+                    DT_LEFT,
+                );
+            }
         }
         let mut inset = 0.;
         if home && pages > 1 {
@@ -3306,10 +3326,10 @@ impl Panel {
                         .as_ref()
                         .map(|o| crate::catalog::format_size(o.size))
                         .unwrap_or_default();
-                    if entry.description.is_empty() {
-                        format!("官方壁纸 · {size}")
+                    if size.is_empty() {
+                        "官方壁纸".into()
                     } else {
-                        format!("{} · {size}", entry.description)
+                        format!("官方 · {size}")
                     }
                 } else if test {
                     "正在预览".into()
@@ -5302,6 +5322,18 @@ impl Panel {
                 if !cfg.disable_update_check {
                     self.updater.check();
                 }
+            }
+            36 => {
+                self.library.clear();
+                if let Err(e) = self.reload_library() {
+                    eprintln!("刷新本地壁纸库：{e}");
+                }
+                if !self.catalog_sync.busy() {
+                    self.catalog_sync.refresh(true);
+                    self.notify("正在刷新壁纸库…");
+                }
+                self.invalidate();
+                return Ok(false);
             }
             32 => {
                 self.cancel_draft();

@@ -557,6 +557,21 @@ pub fn decode(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
     {
         return Err(format!("无效图层 {w}×{h}"));
     }
+    decode_webp_rgba(&mut dec, w, h)
+}
+pub fn decode_preview(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut dec = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
+    let (w, h) = dec.dimensions();
+    if dec.is_animated() || w == 0 || h == 0 || w > 1280 || h > 720 {
+        return Err(format!("无效预览图 {w}×{h}"));
+    }
+    decode_webp_rgba(&mut dec, w, h)
+}
+fn decode_webp_rgba<R: std::io::BufRead + std::io::Seek>(
+    dec: &mut image_webp::WebPDecoder<R>,
+    w: u32,
+    h: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
     dec.set_memory_limit(128 << 20);
     let mut pixels = vec![0; (w * h * 4) as usize];
     let n = dec.output_buffer_size().ok_or("WebP")?;
