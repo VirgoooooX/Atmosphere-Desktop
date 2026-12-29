@@ -1108,6 +1108,12 @@ unsafe fn run(
         // Process the preview only after servicing input and the settings window's first paint.
         // Advance a single GPU upload only after input and existing desktop draw.
         // Never wait for a decoder or submit uploads to an intentionally frozen desktop.
+        if panel.poll_catalog(&mut cfg, &mut list) {
+            changed = true;
+        }
+        if panel.catalog_busy() {
+            next = next.min(Instant::now() + Duration::from_millis(100));
+        }
         if panel.load_pending()
             && (IsWindowVisible(h) == 0 || IsIconic(h) != 0 || FLAGS.load(Relaxed) != 0)
         {

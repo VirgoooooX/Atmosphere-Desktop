@@ -1370,13 +1370,17 @@ impl Panel {
         self.invalidate();
         Ok(())
     }
-    // Called from the Win32 loop, after input and desktop draw. Returns immediately
-    // when the bounded CPU channel has no ready data.
-    pub unsafe fn poll_scene_load(&mut self, cfg: &mut Config, list: &mut [Screen]) -> bool {
+    pub fn catalog_busy(&self) -> bool {
+        self.catalog_sync.busy() || self.downloader.active_id().is_some()
+    }
+    pub unsafe fn poll_catalog(&mut self, cfg: &mut Config, list: &mut [Screen]) -> bool {
         let mut activity = false;
         match self.catalog_sync.poll() {
             crate::catalog::CatalogPoll::None => {}
-            crate::catalog::CatalogPoll::Updated { list: online, manual } => {
+            crate::catalog::CatalogPoll::Updated {
+                list: online,
+                manual,
+            } => {
                 let changed = online != self.official_catalog;
                 self.official_catalog = online;
                 if changed || manual {
@@ -1394,9 +1398,9 @@ impl Panel {
             crate::catalog::CatalogPoll::Failed { error, manual } => {
                 if manual {
                     self.notify(&format!("刷新官方壁纸库失败：{error}"));
-                    self.invalidate();
-                    activity = true;
                 }
+                self.invalidate();
+                activity = true;
             }
         }
         match self.downloader.poll() {
@@ -1415,9 +1419,9 @@ impl Panel {
                     let idx = self.index.min(list.len() - 1);
                     let mut scene = cfg.scene(&list[idx].mon.id).clone();
                     scene.package = id;
-                    if let Err(e) = wake_device(list, idx).and_then(|()| {
-                        self.stage(&list[idx], scene, None)
-                    }) {
+                    if let Err(e) =
+                        wake_device(list, idx).and_then(|()| self.stage(&list[idx], scene, None))
+                    {
                         eprintln!("预览已下载壁纸失败：{e}");
                     } else {
                         self.set_page(0);
@@ -1426,19 +1430,24 @@ impl Panel {
                 self.invalidate();
                 activity = true;
             }
-            crate::catalog::DownloadEvent::Cancelled { name, .. } => {
+            crate::catalog::DownloadEvent::Cancelled { name } => {
                 self.notify(&format!("已取消下载「{name}」"));
                 self.invalidate();
                 activity = true;
             }
-            crate::catalog::DownloadEvent::Failed { name, error, .. } => {
+            crate::catalog::DownloadEvent::Failed { name, error } => {
                 self.notify(&format!("下载「{name}」失败：{error}"));
                 self.invalidate();
                 activity = true;
             }
         }
+        activity
+    }
+    // Called from the Win32 loop, after input and desktop draw. Returns immediately
+    // when the bounded CPU channel has no ready data.
+    pub unsafe fn poll_scene_load(&mut self, cfg: &mut Config, list: &mut [Screen]) -> bool {
         let Some(mut load) = self.pending_load.take() else {
-            return activity;
+            return false;
         };
         let kind = load.kind;
         match load.poll(list) {
@@ -3319,7 +3328,7 @@ impl Panel {
                 );
                 let subtitle = if let Some((done, total)) = dl_progress {
                     let pct = ((done.saturating_mul(100)) / total.max(1)).min(100);
-                    format!("下载中 {pct}% · 点击取消")
+                    format!("下载 {pct}% · 取消")
                 } else if !entry.installed {
                     let size = entry
                         .official

@@ -15,9 +15,9 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 
-const REPO: &str = "VirgoooooX/Atmosphere-Desktop";
+const REPO: &str = "VirgoooooX/Atmosphere-Desktop-Releases";
 const CATALOG_URL: &str =
-    "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/scenes-catalog.json";
+    "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/scenes-catalog.json";
 const CATALOG_FILE: &str = "scenes-catalog.json";
 const MAX_CATALOG_BYTES: usize = 512 * 1024;
 const MAX_PREVIEW_BYTES: usize = 512 * 1024;
@@ -164,6 +164,8 @@ fn http_agent(timeout: Duration) -> ureq::Agent {
     use ureq::tls::{TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
         .https_only(true)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_recv_response(Some(Duration::from_secs(15)))
         .timeout_global(Some(timeout))
         .tls_config(
             TlsConfig::builder()
@@ -667,7 +669,7 @@ mod tests {
             version: 1,
             size: 42 * 1024 * 1024,
             sha256: String::new(),
-            url: "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/test-extra-scene.atmos".into(),
+            url: "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/test-extra-scene.atmos".into(),
             preview_url: String::new(),
         };
         let merged = merge_catalog(base, vec![updated.clone(), extra.clone()]);

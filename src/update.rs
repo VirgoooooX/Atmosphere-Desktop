@@ -16,7 +16,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW},
     System::Threading::{CREATE_NO_WINDOW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
 };
-const REPO: &str = "VirgoooooX/Atmosphere-Desktop";
+const REPO: &str = "VirgoooooX/Atmosphere-Desktop-Releases";
 const RELEASE_PREFIX: &str = "Atmosphere-";
 const STAGE_PREFIX: &str = ".atmosphere-update-";
 const MAX_EXE: usize = 128 * 1024 * 1024;

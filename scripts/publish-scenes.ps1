@@ -1,6 +1,6 @@
 #requires -Version 5.1
 param(
-    [string]$Repo = 'VirgoooooX/Atmosphere-Desktop',
+    [string]$Repo = 'VirgoooooX/Atmosphere-Desktop-Releases',
     [string]$Tag = 'scenes',
     [switch]$DryRun
 )
