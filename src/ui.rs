@@ -3184,7 +3184,7 @@ impl Panel {
                 } else {
                     "刷新列表"
                 },
-                HitId::Cmd(36),
+                HitId::Cmd(37),
                 DT_LEFT,
             );
             if !self.snap.has_candidate && self.library.iter().any(|v| v.removable) {
@@ -5332,7 +5332,7 @@ impl Panel {
                     self.updater.check();
                 }
             }
-            36 => {
+            37 => {
                 self.library.clear();
                 if let Err(e) = self.reload_library() {
                     eprintln!("刷新本地壁纸库：{e}");
