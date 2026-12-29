@@ -328,11 +328,113 @@ unsafe fn update_notice(h: HWND, tag: &str) {
         Shell_NotifyIconW(NIM_MODIFY, &n);
     }
 }
+pub(crate) const GRACE_PAUSED: u64 = 5;
+pub(crate) const GRACE_SUSPENDED: u64 = 10;
+pub(crate) const GRACE_OCCLUDED: u64 = 15;
+const GRACE_STATIC_CONTENT: u64 = 5;
+
+#[derive(Default, Clone)]
+struct StaticState {
+    since: Option<Instant>,
+    last_params: Option<[f32; 32]>,
+    snapshot: [f32; 32],
+    asleep: bool,
+    last_check: Option<Instant>,
+}
+
+fn params_changed(a: &[f32; 32], b: &[f32; 32], eps: f32) -> bool {
+    for i in 0..32 {
+        // Render time and the debug frame counter are not scene inputs.
+        if matches!(i, 2 | 22) {
+            continue;
+        }
+        if (a[i] - b[i]).abs() > eps {
+            return true;
+        }
+    }
+    false
+}
+
+impl StaticState {
+    fn clear_day(scene: &Scene, sim: &Simulation) -> bool {
+        let p = &sim.params;
+        matches!(scene.mode, 0 | 2)
+            && scene.day == 0
+            && sim.is_settled()
+            && p[12] == 0. // clear weather
+            && p[8] <= 0.001 // no stars or moon
+            && p[28] <= 0.01 // no moving clouds
+            && p[23] <= 0.08 // no rainbow
+            && p[15] == 0. // no residual drops
+            && p[30] == 0. && p[31] == 0. // no fireflies, leaves or petals
+            && (p[11] == 0. || (scene.pick != 0 && !scene.weather_override)
+                || (scene.mode == 0 && scene.kind == 0)) // simulated snow may still be melting
+    }
+
+    fn ready(&mut self, now: Instant, scene: &Scene, sim: &Simulation, idle: bool) -> bool {
+        let previous = self.last_params.replace(sim.params);
+        if !idle
+            || !Self::clear_day(scene, sim)
+            || previous.is_none_or(|p| params_changed(&p, &sim.params, 1e-4))
+        {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        now >= since + Duration::from_secs(GRACE_STATIC_CONTENT)
+    }
+
+    fn unchanged(
+        &self,
+        scene: &Scene,
+        sim: &Simulation,
+        cfg: &Config,
+        location: Option<&City>,
+    ) -> bool {
+        // A zero step leaves interpolated sunlight and weather at their old values.
+        // Probe the current target on a copy, without advancing the sleeping clock.
+        let mut probe = sim.clone();
+        probe.tick_for(scene, cfg, location, 1.);
+        Self::clear_day(scene, &probe) && !params_changed(&probe.params, &self.snapshot, 0.002)
+    }
+}
+
+#[test]
+fn idle_clear_day_wakes_for_light_and_weather_only() {
+    let cfg = Config::default();
+    let clear = Scene::preset(5);
+    let mut sim = Simulation::default();
+    sim.tick(&clear, &cfg, 0.);
+    let mut state = StaticState::default();
+    let now = Instant::now();
+    assert!(!state.ready(now, &clear, &sim, true));
+    assert!(!state.ready(now, &clear, &sim, true));
+    assert!(!state.ready(now + Duration::from_secs(4), &clear, &sim, true));
+    assert!(state.ready(now + Duration::from_secs(5), &clear, &sim, true));
+    state.snapshot = sim.params;
+    state.snapshot[2] = 90.;
+    state.snapshot[22] = -1.;
+    assert!(state.unchanged(&clear, &sim, &cfg, None));
+    assert!(!state.unchanged(&Scene::preset(6), &sim, &cfg, None));
+    let morning = Scene {
+        hour: Some(7.),
+        absolute_hour: true,
+        ..clear.clone()
+    };
+    assert!(!state.unchanged(&morning, &sim, &cfg, None));
+    for i in [2, 3, 4, 6, 7, 8, 9, 12, 13, 14, 16, 17, 19] {
+        let scene = Scene::preset(i);
+        let mut sim = Simulation::default();
+        sim.tick(&scene, &cfg, 0.);
+        assert!(!StaticState::clear_day(&scene, &sim), "preset {}", i + 1);
+    }
+}
+
 struct Screen {
     h: HWND,
     mon: Monitor,
     gpu: gpu::Renderer,
-    thumbs: Rc<[ui_draw::Thumbnail]>,
+    thumbs: ui::Thumbnails,
     layers_changed: bool,
     frames: u64,
     t: f64,
@@ -364,16 +466,42 @@ impl Screen {
         cfg: &Config,
     ) -> Result<ui::PreparedScene, String> {
         let bytes = package(id)?;
+        let real = pack::builtin(id).map_or(id, |b| b.id);
+        let backing_data = match &bytes {
+            std::borrow::Cow::Borrowed(static_bytes) => pack::BackingData::Static(static_bytes),
+            std::borrow::Cow::Owned(owned) => {
+                if let Some(path) = find_scene_file(real)
+                    && let Ok(meta) = std::fs::metadata(&path)
+                {
+                    pack::BackingData::File {
+                        path,
+                        len: meta.len(),
+                        modified: meta.modified().ok(),
+                    }
+                } else {
+                    pack::BackingData::Owned(std::sync::Arc::from(owned.as_slice()))
+                }
+            }
+        };
         let manifest = pack::parse(bytes.as_ref())?.0;
         let meta = gpu::SceneMeta::new(bytes.as_ref(), &manifest, false);
         let frozen =
             scene_runtime::desired_frozen(scene, cfg, &meta, chrono::Utc::now().timestamp());
-        match ui::prepare_scene_variant(&self.gpu, bytes.as_ref(), frozen) {
+        match ui::prepare_scene_for_cfg(&self.gpu, bytes.as_ref(), backing_data, scene, cfg, frozen)
+        {
             Err(e)
                 if matches!(bytes, std::borrow::Cow::Owned(_)) && pack::builtin(id).is_some() =>
             {
                 eprintln!("本地场景更新无法解码，恢复同 ID 内置场景：{e}");
-                ui::prepare_scene(&self.gpu, pack::builtin(id).unwrap().bytes)
+                let b = pack::builtin(id).unwrap().bytes;
+                ui::prepare_scene_for_cfg(
+                    &self.gpu,
+                    b,
+                    pack::BackingData::Static(b),
+                    scene,
+                    cfg,
+                    false,
+                )
             }
             result => result,
         }
@@ -402,11 +530,11 @@ impl Screen {
         }
         let since = *self.quiet_since.get_or_insert(now);
         let grace = if paused {
-            30
+            GRACE_PAUSED
         } else if system_suspended {
-            60
+            GRACE_SUSPENDED
         } else {
-            120
+            GRACE_OCCLUDED
         };
         let deadline = since + Duration::from_secs(grace);
         if self.gpu.scene_resident() && can_park {
@@ -442,23 +570,25 @@ struct WakeLoad {
     builder: Option<gpu::SceneUpload>,
 }
 impl WakeLoad {
-    #[cfg(test)]
-    fn new(index: usize, screen: &Screen, id: String, panel: &ui::Panel) -> Self {
-        Self::new_variant(index, screen, id, false, panel)
-    }
-    fn new_variant(
+    fn new(
         index: usize,
         screen: &Screen,
-        id: String,
         frozen_water: bool,
+        cfg: &Config,
         panel: &ui::Panel,
     ) -> Self {
+        let scene = cfg.scene(&screen.mon.id);
         Self {
             index,
             monitor: screen.mon.id.clone(),
             device: screen.gpu.device_key(),
-            session: panel.start_restore_variant(id.clone(), frozen_water),
-            id,
+            session: panel.start_restore_for(
+                scene.package.clone(),
+                frozen_water,
+                scene.clone(),
+                cfg.clone(),
+            ),
+            id: scene.package.clone(),
             frozen_water,
             source: None,
             builder: None,
@@ -480,6 +610,7 @@ impl WakeLoad {
                 exposure,
                 name,
                 source,
+                backing,
             }) => {
                 let mut b = gpu::SceneUpload::new(format, exposure, name);
                 b.bind_meta(
@@ -487,6 +618,7 @@ impl WakeLoad {
                         .meta()
                         .ok_or("restore missing validated scene identity")?,
                 );
+                b.bind_backing(backing);
                 // A peer may still be playing this exact revision. Dropping the
                 // session cancels further decoding and leaves its clock untouched.
                 if let Some(peer) = list.iter().find(|other| {
@@ -524,6 +656,7 @@ impl WakeLoad {
                     .take()
                     .ok_or("restore missing layers")?
                     .finish(&screen.gpu, depth)?;
+                screen.gpu.trim();
                 return Ok(Some((layers, thumbs.into())));
             }
             Ok(Event::Failed(e)) => return Err(e),
@@ -751,6 +884,9 @@ unsafe fn run(
     let mut wake_load: Option<WakeLoad> = None;
     let mut wake_needed = Vec::new();
     let mut wake_variants = Vec::new();
+    let streamer = scene_loader::LayerStreamer::new();
+    let mut static_states: Vec<StaticState> = Vec::new();
+    let mut last_evict = start;
     loop {
         let mut msg = MSG::default();
         let mut rebuild = false;
@@ -868,6 +1004,7 @@ unsafe fn run(
             playing = None;
             icons = None;
             list = replacement;
+            static_states.clear();
             panel.refresh(&list[panel.index]);
         }
         let now = Instant::now();
@@ -948,9 +1085,46 @@ unsafe fn run(
         }
         let preview_requested =
             !panel_hidden && panel.preview_active() && panel.candidate.is_none();
+        // Service at most one on-demand streamed layer/depth upload per loop tick.
+        if let Ok(ev) = streamer.poll() {
+            let matches =
+                |l: &gpu::Layers| l.pool_id() == ev.pool_id && l.source_key == ev.source_key;
+            let target = list
+                .iter_mut()
+                .map(|s| &mut s.gpu)
+                .chain(panel.preview.iter_mut())
+                .find(|g| matches(&g.layers));
+            let result = if let Some(target) = target {
+                ev.part.and_then(|part| target.upload_part(part))
+            } else if let Some(layers) = panel.draft_layers().filter(|l| matches(l)) {
+                // A DPI/layout refresh may drop the preview but retain its draft.
+                // Let the replacement request this slice again if still needed.
+                ev.part.map(|part| layers.finish_pending(&part))
+            } else {
+                Ok(())
+            };
+            if let Err(error) = result {
+                // Keep the last submitted frame. Discard the stale slice index and
+                // use the regular validated package restore with a bounded retry rate.
+                eprintln!("按需加载失败：{error}");
+                for s in list.iter_mut().filter(|s| matches(&s.gpu.layers)) {
+                    s.gpu.park_scene();
+                    s.last = None;
+                    s.restore_retry = Some(now + Duration::from_secs(3));
+                }
+                if panel.preview.as_ref().is_some_and(|g| matches(&g.layers))
+                    || panel.draft_layers().is_some_and(matches)
+                {
+                    panel.stream_failed(&list[panel.index], &error);
+                }
+                changed = true;
+            }
+            next = next.min(Instant::now() + Duration::from_millis(4));
+        }
         wake_needed.resize(list.len(), false);
         wake_needed.fill(false);
         wake_variants.resize(list.len(), false);
+        static_states.resize(list.len(), StaticState::default());
         for (i, s) in list.iter_mut().enumerate() {
             let playback =
                 playback_reason(s.mon.rect, blocker, cfg.always, paused, FLAGS.load(Relaxed));
@@ -960,6 +1134,12 @@ unsafe fn run(
                 && (panel.index != i
                     || (panel_hidden && panel.preview.is_none() && panel.candidate.is_none()));
             let was_resident = s.gpu.scene_resident();
+            if frozen {
+                static_states[i].since = None;
+            }
+            if was_resident {
+                static_states[i].asleep = false;
+            }
             if let Some(deadline) =
                 s.update_residency(now, frozen, paused, FLAGS.load(Relaxed) != 0, can_park)
             {
@@ -971,6 +1151,30 @@ unsafe fn run(
             wake_variants[i] = desired;
             let variant_needed =
                 resident && s.gpu.layers.supports_frozen && s.gpu.layers.frozen_water != desired;
+            if static_states[i].asleep && !resident && !frozen {
+                let state = &mut static_states[i];
+                let scene = cfg.scene(&s.mon.id);
+                let due = state
+                    .last_check
+                    .is_none_or(|t| now >= t + Duration::from_secs(1))
+                    || changed;
+                if preview_wants_scene
+                    || s.layers_changed
+                    || diagnostic
+                    || s.gpu.layers.frozen_water != desired
+                    || (due
+                        && !state.unchanged(scene, &s.sim, &cfg, s.gpu.layers.location.as_ref()))
+                {
+                    *state = StaticState::default();
+                } else {
+                    if due {
+                        state.last_check = Some(now);
+                    }
+                    next = next.min(state.last_check.unwrap_or(now) + Duration::from_secs(1));
+                    s.last = None;
+                    continue;
+                }
+            }
             wake_needed[i] = (!resident || variant_needed) && (!frozen || preview_wants_scene);
             if !resident
                 && !wake_needed[i]
@@ -1067,6 +1271,15 @@ unsafe fn run(
             let mut params = s.sim.params;
             params[2] = s.sim.elapsed as f32;
             params[22] = if diagnostic { s.frames as f32 } else { -1. };
+            // Stream any newly required cold layers/depths off-thread without flashing
+            // or blocking UI; retain the previous complete frame until ready (~100 ms).
+            if s.gpu.request_missing(&params, &streamer) {
+                // Advance simulation only once per interval while keeping the old image.
+                s.last = Some(now);
+                static_states[i].since = None;
+                next = next.min(now + interval);
+                continue;
+            }
             let primary = s.mon.rect.left == 0 && s.mon.rect.top == 0;
             let sample = primary
                 && accent
@@ -1093,6 +1306,22 @@ unsafe fn run(
             s.gpu.icons().present();
             s.frames += 1;
             s.last = Some(now);
+            let state = &mut static_states[i];
+            if state.ready(
+                now,
+                scene,
+                &s.sim,
+                !diagnostic && can_park && s.gpu.is_frame_static(),
+            ) {
+                state.since = None;
+                s.gpu.park_scene();
+                if s.gpu.sleep(s.h) {
+                    state.asleep = true;
+                    state.snapshot = s.sim.params;
+                    state.last_check = Some(now);
+                    s.last = None;
+                }
+            }
             next = next.min(now + interval);
         }
         // Only consecutive failed rebuilds exhaust the recovery budget.
@@ -1244,13 +1473,7 @@ unsafe fn run(
                         continue;
                     }
                     let s = &list[i];
-                    wake_load = Some(WakeLoad::new_variant(
-                        i,
-                        s,
-                        cfg.scene(&s.mon.id).package.clone(),
-                        wake_variants[i],
-                        &panel,
-                    ));
+                    wake_load = Some(WakeLoad::new(i, s, wake_variants[i], &cfg, &panel));
                     break;
                 }
             }
@@ -1301,17 +1524,63 @@ unsafe fn run(
                     panel.transition = None;
                 }
                 p[22] = -1. - remaining * remaining;
-                let child = GetDlgItem(h, 80);
-                if preview.draw(p, false).is_err() {
-                    panel.preview = None;
-                    ShowWindow(child, SW_HIDE);
-                    panel.invalidate();
-                } else if IsWindowVisible(child) == 0 {
-                    ShowWindow(child, SW_SHOWNA);
-                }
                 panel.last = now;
+                if !preview.request_missing(&p, &streamer) {
+                    let child = GetDlgItem(h, 80);
+                    if preview.draw(p, false).is_err() {
+                        panel.preview = None;
+                        ShowWindow(child, SW_HIDE);
+                        panel.invalidate();
+                    } else if IsWindowVisible(child) == 0 {
+                        ShowWindow(child, SW_SHOWNA);
+                    }
+                }
             }
             next = next.min(panel.last + Duration::from_millis(33));
+        }
+        // Periodically evict cold GPU layers, unused snow depth maps, and idle rain atlas.
+        if now >= last_evict + Duration::from_secs(3) && !panel.load_pending() {
+            last_evict = now;
+            let mut keep: std::collections::BTreeMap<usize, (u32, u8, bool)> =
+                std::collections::BTreeMap::new();
+            let mut any_atlas = false;
+            for s in &list {
+                if s.gpu.scene_resident() {
+                    let (kl, kd, ka) = s.gpu.active_keep_masks(&s.sim.params);
+                    any_atlas |= ka;
+                    let e = keep.entry(s.gpu.layers.pool_id()).or_insert((0, 0, false));
+                    e.0 |= kl;
+                    e.1 |= kd;
+                    e.2 |= ka;
+                }
+            }
+            if let Some(preview) = &panel.preview
+                && preview.scene_resident()
+            {
+                let (kl, kd, ka) = preview.active_keep_masks(&panel.sim.params);
+                any_atlas |= ka;
+                let e = keep
+                    .entry(preview.layers.pool_id())
+                    .or_insert((0, 0, false));
+                e.0 |= kl;
+                e.1 |= kd;
+                e.2 |= ka;
+            }
+            let mut visited = std::collections::BTreeSet::new();
+            for s in &mut list {
+                let pid = s.gpu.layers.pool_id();
+                if s.gpu.scene_resident() && visited.insert(pid) {
+                    let (kl, kd, _) = keep.get(&pid).copied().unwrap_or((0, 0, false));
+                    s.gpu.evict_cold(kl, kd, any_atlas, 180);
+                }
+            }
+            if let Some(preview) = &mut panel.preview {
+                let pid = preview.layers.pool_id();
+                if preview.scene_resident() && visited.insert(pid) {
+                    let (kl, kd, _) = keep.get(&pid).copied().unwrap_or((0, 0, false));
+                    preview.evict_cold(kl, kd, any_atlas, 180);
+                }
+            }
         }
         if check_updates {
             panel.updater.check_if_due(!cfg.disable_update_check);

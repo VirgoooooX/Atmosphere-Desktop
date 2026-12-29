@@ -28,7 +28,7 @@ pub struct DepthMap {
     cx: f32,
     cy: f32,
     camera: [[f32; 4]; 3],
-    lut: Vec<f32>,
+    lut: std::sync::Arc<[f32]>,
     log_range: f32,
     identity: (u32, u32),
     particle_scale: f32,
@@ -174,9 +174,10 @@ impl DepthMap {
             return Err("invalid semantic or missing all valid depths".into());
         }
         let log_range = (far / near).ln();
-        let lut: Vec<f32> = (0..=65534)
+        let lut: std::sync::Arc<[f32]> = (0..=65534)
             .map(|q| near * (log_range * q as f32 / 65534.).exp())
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         // Histogram median avoids sorting millions of samples and excludes
         // sky, vegetation and water from the preferred local solid reference.
         let mut histogram = vec![0u32; 65535];
@@ -410,6 +411,12 @@ impl DepthMap {
             && self.cx == other.cx
             && self.cy == other.cy
             && self.camera == other.camera
+    }
+
+    pub fn share_lut(&mut self, other: &Self) {
+        if self.near == other.near && self.far == other.far {
+            self.lut = other.lut.clone();
+        }
     }
 
     pub fn encode_z(&self, z: f32) -> f32 {

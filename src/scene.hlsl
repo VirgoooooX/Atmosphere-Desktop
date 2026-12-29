@@ -22,6 +22,8 @@ Texture2D<float> sceneDepth:register(t22),sceneDepthB:register(t23);
 // Final pass on the settings swap chain only. Black is the transparent
 // background of the DirectWrite control surface. Keep particles below it.
 Texture2D controls:register(t24);
+// Steady-state screen-resolution pre-composited background (10-bit RGB).
+Texture2D cachedBg:register(t25);
 float4 previewPS(float4 pos:SV_Position):SV_Target {
  float3 c=controls.Load(int3(pos.xy,0)).bgr;
  float fade=smoothstep(.50,1.,pos.y/size.y)*.69;
@@ -143,17 +145,21 @@ float3 authoredSnow(float3 bare,float2 uv,float cloud){
 float3 baseSeason(float2 uv){
  // Do not discard an earlier source for a weight of exactly one: keeping
  // the original lerp evaluation avoids RGBA8 rounding changes at endpoints.
- float3 c=summer.SampleLevel(s,uv,0).rgb;
 #ifdef ATMOSPHERE_FULL_MIX
+ float3 c=summer.SampleLevel(s,uv,0).rgb;
  c=lerp(c,winter.SampleLevel(s,uv,0).rgb,season.w);
  c=lerp(c,spring.SampleLevel(s,uv,0).rgb,season.y);
  c=lerp(c,autumn.SampleLevel(s,uv,0).rgb,season.z);
+ return c;
 #else
+ [branch]if(season.z>=.999)return autumn.SampleLevel(s,uv,0).rgb;
+ [branch]if(season.y>=.999&&season.z==0)return spring.SampleLevel(s,uv,0).rgb;
+ float3 c=summer.SampleLevel(s,uv,0).rgb;
  [branch]if(season.w!=0)c=lerp(c,winter.SampleLevel(s,uv,0).rgb,season.w);
  [branch]if(season.y!=0)c=lerp(c,spring.SampleLevel(s,uv,0).rgb,season.y);
  [branch]if(season.z!=0)c=lerp(c,autumn.SampleLevel(s,uv,0).rgb,season.z);
-#endif
  return c;
+#endif
 }
 float3 legacyBackground(float2 uv,float2 screen){
  float3 c=baseSeason(uv);
@@ -225,11 +231,18 @@ float3 richBackground(float2 uv){
  return saturate(lerp(c,c*lightTint,twilight*.65)*exposure);
 }
 float3 background(float2 screen){
+#ifdef ATMOSPHERE_CACHED_BG
+ return cachedBg.SampleLevel(s,screen,0).rgb;
+#else
  float2 uv=crop(screen);
  float3 result=0;
  [branch]if(richSnow)result=richBackground(uv);
  else result=legacyBackground(uv,screen);
  return result;
+#endif
+}
+float4 bgPS(float4 pos:SV_Position):SV_Target{
+ return float4(background(pos.xy/size),1);
 }
 static const float2x2 CLOUD_ROT=float2x2(.8,.6,-.6,.8);
 float2 grad2(float2 p){

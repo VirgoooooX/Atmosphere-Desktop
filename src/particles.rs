@@ -9,77 +9,75 @@ impl Random {
         (self.0 >> 8) as f32 / 16777216.
     }
 }
-// engine.js buildNormalAtlas. Generated once per process, no dependency on the Web project.
-pub fn atlas() -> &'static [u8] {
-    static MAP: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
-    MAP.get_or_init(|| {
-        let mut data = vec![0; 1024 * 1024 * 4];
-        let mut rng = Random(133742);
-        let mut rand = || rng.next();
-        for i in 0..16 {
-            let slide = i >= 12;
-            let a2 = if slide {
-                0.04 + rand() * 0.04
-            } else {
-                0.05 + rand() * 0.11
-            };
-            let p2 = rand() * TAU;
-            let a3 = if slide {
-                0.03 + rand() * 0.04
-            } else {
-                0.04 + rand() * 0.09
-            };
-            let p3 = rand() * TAU;
-            let a4 = 0.02 + rand() * 0.05;
-            let p4 = rand() * TAU;
-            let sx = if slide {
-                0.70 + rand() * 0.08
-            } else {
-                0.86 + rand() * 0.24
-            };
-            let sy = if slide {
-                1.06 + rand() * 0.06
-            } else {
-                0.86 + rand() * 0.24
-            };
-            let base = if slide { 0.37 } else { 0.34 + rand() * 0.05 };
-            for y in 0..256 {
-                let dy = ((y as f32 + 0.5) / 256. - if slide { 0.54 } else { 0.5 }) / (base * sy);
-                for x in 0..256 {
-                    let mut dx = ((x as f32 + 0.5) / 256. - 0.5) / (base * sx);
-                    if slide {
-                        dx /= (1. - (-dy).max(0.) * 0.34).max(0.42)
-                    }
-                    let angle = dy.atan2(dx);
-                    let len = dx.hypot(dy);
-                    let r = len
-                        / (1.
-                            + a2 * (2. * angle + p2).cos()
-                            + a3 * (3. * angle + p3).cos()
-                            + a4 * (4. * angle + p4).cos());
-                    let j = ((i / 4 * 256 + y) * 1024 + i % 4 * 256 + x) * 4;
-                    if r >= 1.03 {
-                        data[j..j + 4].copy_from_slice(&[128, 128, 255, 0]);
-                        continue;
-                    }
-                    let rc = r.min(0.995);
-                    let factor = rc.powf(0.85) / len.max(0.00001);
-                    let nx = dx * factor;
-                    let ny = (dy * factor + 0.08 * (1. - rc * rc)).clamp(-1., 1.);
-                    let scale = 0.99 / nx.hypot(ny).max(0.99);
-                    let nz = (1. - (nx * nx + ny * ny) * scale * scale).max(0.01).sqrt();
-                    let enc = |n: f32| ((n + 1.) * 127.5).round() as u8;
-                    data[j..j + 4].copy_from_slice(&[
-                        enc(nx * scale),
-                        enc(ny * scale),
-                        enc(nz),
-                        ((1.015 - r) / 0.055 * 255.).round() as u8,
-                    ]);
+// engine.js buildNormalAtlas. Generated on demand and released immediately after GPU upload
+// so it does not pin 4 MiB of CPU RAM permanently when no raindrops are active.
+pub fn build_atlas() -> Vec<u8> {
+    let mut data = vec![0; 1024 * 1024 * 4];
+    let mut rng = Random(133742);
+    let mut rand = || rng.next();
+    for i in 0..16 {
+        let slide = i >= 12;
+        let a2 = if slide {
+            0.04 + rand() * 0.04
+        } else {
+            0.05 + rand() * 0.11
+        };
+        let p2 = rand() * TAU;
+        let a3 = if slide {
+            0.03 + rand() * 0.04
+        } else {
+            0.04 + rand() * 0.09
+        };
+        let p3 = rand() * TAU;
+        let a4 = 0.02 + rand() * 0.05;
+        let p4 = rand() * TAU;
+        let sx = if slide {
+            0.70 + rand() * 0.08
+        } else {
+            0.86 + rand() * 0.24
+        };
+        let sy = if slide {
+            1.06 + rand() * 0.06
+        } else {
+            0.86 + rand() * 0.24
+        };
+        let base = if slide { 0.37 } else { 0.34 + rand() * 0.05 };
+        for y in 0..256 {
+            let dy = ((y as f32 + 0.5) / 256. - if slide { 0.54 } else { 0.5 }) / (base * sy);
+            for x in 0..256 {
+                let mut dx = ((x as f32 + 0.5) / 256. - 0.5) / (base * sx);
+                if slide {
+                    dx /= (1. - (-dy).max(0.) * 0.34).max(0.42)
                 }
+                let angle = dy.atan2(dx);
+                let len = dx.hypot(dy);
+                let r = len
+                    / (1.
+                        + a2 * (2. * angle + p2).cos()
+                        + a3 * (3. * angle + p3).cos()
+                        + a4 * (4. * angle + p4).cos());
+                let j = ((i / 4 * 256 + y) * 1024 + i % 4 * 256 + x) * 4;
+                if r >= 1.03 {
+                    data[j..j + 4].copy_from_slice(&[128, 128, 255, 0]);
+                    continue;
+                }
+                let rc = r.min(0.995);
+                let factor = rc.powf(0.85) / len.max(0.00001);
+                let nx = dx * factor;
+                let ny = (dy * factor + 0.08 * (1. - rc * rc)).clamp(-1., 1.);
+                let scale = 0.99 / nx.hypot(ny).max(0.99);
+                let nz = (1. - (nx * nx + ny * ny) * scale * scale).max(0.01).sqrt();
+                let enc = |n: f32| ((n + 1.) * 127.5).round() as u8;
+                data[j..j + 4].copy_from_slice(&[
+                    enc(nx * scale),
+                    enc(ny * scale),
+                    enc(nz),
+                    ((1.015 - r) / 0.055 * 255.).round() as u8,
+                ]);
             }
         }
-        data
-    })
+    }
+    data
 }
 fn noise(x: f32, y: f32) -> f32 {
     let hash = |a: f32, b: f32| {

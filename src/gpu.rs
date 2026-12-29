@@ -1,6 +1,6 @@
 use crate::pack;
 use crate::{freeze::Policy, weather::City};
-use std::ffi::c_void;
+use std::{cell::RefCell, ffi::c_void, rc::Rc, sync::Arc};
 use windows::{
     Win32::{
         Foundation::HWND,
@@ -37,11 +37,51 @@ impl SceneMeta {
     }
 }
 
-#[derive(Clone, Default)]
+struct LayerPool {
+    id: usize,
+    views: [Option<ID3D11ShaderResourceView>; pack::PARTS],
+    depths: [Option<Arc<crate::depth::DepthMap>>; 4],
+    depth_views: [Option<ID3D11ShaderResourceView>; 4],
+    last_used: [u64; pack::PARTS],
+    depth_last_used: [u64; 4],
+    backing: Option<Arc<pack::SceneBacking>>,
+    available_layers: u32,
+    available_depths: u8,
+    scene_scale: f32,
+    scene_far_start: f32,
+    tick: u64,
+    resident: bool,
+    pending_layers: u32,
+    pending_depths: u8,
+}
+
+impl Default for LayerPool {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            views: std::array::from_fn(|_| None),
+            depths: std::array::from_fn(|_| None),
+            depth_views: std::array::from_fn(|_| None),
+            last_used: [0; pack::PARTS],
+            depth_last_used: [0; 4],
+            backing: None,
+            available_layers: 0,
+            available_depths: 0,
+            scene_scale: 1.,
+            scene_far_start: 30.,
+            tick: 0,
+            resident: false,
+            pending_layers: 0,
+            pending_depths: 0,
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct Layers {
     legacy: bool,
     rich_snow: bool,
-    views: Vec<Option<ID3D11ShaderResourceView>>,
+    pool: Rc<RefCell<LayerPool>>,
     exposure: f32,
     pub name: String,
     pub source_key: (usize, u32),
@@ -50,12 +90,30 @@ pub struct Layers {
     pub freeze_policy: Option<Policy>,
     pub supports_frozen: bool,
     pub frozen_water: bool,
-    pub depth: Option<std::sync::Arc<crate::depth::DepthMap>>,
-    depth_view: Option<ID3D11ShaderResourceView>,
-    snow_depths: [Option<std::sync::Arc<crate::depth::DepthMap>>; 3],
-    snow_depth_views: [Option<ID3D11ShaderResourceView>; 3],
+    pub depth: Option<Arc<crate::depth::DepthMap>>,
     multi_depth: bool,
 }
+
+impl Default for Layers {
+    fn default() -> Self {
+        Self {
+            legacy: false,
+            rich_snow: false,
+            pool: Rc::new(RefCell::new(LayerPool::default())),
+            exposure: 0.,
+            name: String::new(),
+            source_key: (0, 0),
+            scene_id: String::new(),
+            location: None,
+            freeze_policy: None,
+            supports_frozen: false,
+            frozen_water: false,
+            depth: None,
+            multi_depth: false,
+        }
+    }
+}
+
 impl Layers {
     pub fn meta(&self) -> SceneMeta {
         SceneMeta {
@@ -75,23 +133,322 @@ impl Layers {
         self.supports_frozen = meta.freeze_policy.is_some();
         self.frozen_water = meta.frozen_water;
     }
-    fn depth_at(&self, index: usize) -> Option<std::sync::Arc<crate::depth::DepthMap>> {
-        if index == 0 {
-            self.depth.clone()
-        } else {
-            self.snow_depths.get(index - 1).and_then(Clone::clone)
+    pub fn pool_id(&self) -> usize {
+        self.pool.borrow().id
+    }
+    pub fn resident(&self) -> bool {
+        self.pool.borrow().resident
+    }
+    pub fn backing(&self) -> Option<Arc<pack::SceneBacking>> {
+        self.pool.borrow().backing.clone()
+    }
+    pub fn rebind_backing_file(&self, path: &std::path::Path) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            return;
+        };
+        let mut pool = self.pool.borrow_mut();
+        if let Some(old) = &pool.backing
+            && matches!(old.data, pack::BackingData::Owned(_))
+        {
+            let mut updated = (**old).clone();
+            updated.data = pack::BackingData::File {
+                path: path.to_path_buf(),
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            };
+            pool.backing = Some(Arc::new(updated));
         }
     }
-    fn depth_view_at(&self, index: usize) -> Option<ID3D11ShaderResourceView> {
-        if index == 0 {
-            self.depth_view.clone()
-        } else {
-            self.snow_depth_views.get(index - 1).and_then(Clone::clone)
+    #[cfg(test)]
+    pub fn resident_layers_mask(&self) -> u32 {
+        let pool = self.pool.borrow();
+        let mut mask = 0u32;
+        for (i, view) in pool.views.iter().enumerate() {
+            if view.is_some() {
+                mask |= 1u32 << i;
+            }
         }
+        mask
+    }
+    pub fn available_layers(&self) -> u32 {
+        self.pool.borrow().available_layers
+    }
+    fn pending_masks(&self) -> (u32, u8) {
+        let pool = self.pool.borrow();
+        (pool.pending_layers, pool.pending_depths)
+    }
+    fn mark_pending(&self, layers: u32, depths: u8) {
+        let mut pool = self.pool.borrow_mut();
+        pool.pending_layers |= layers;
+        pool.pending_depths |= depths;
+    }
+    pub fn finish_pending(&self, part: &crate::scene_loader::StreamPart) {
+        use crate::scene_loader::StreamPart;
+        let mut pool = self.pool.borrow_mut();
+        match part {
+            StreamPart::Layer { index, .. } => pool.pending_layers &= !(1 << index),
+            StreamPart::Depth { anchor, .. } => pool.pending_depths &= !(1 << anchor),
+        }
+    }
+    pub fn depth_at(&self, index: usize) -> Option<Arc<crate::depth::DepthMap>> {
+        self.pool.borrow().depths.get(index).and_then(Clone::clone)
+    }
+    pub fn depth_view_at(&self, index: usize) -> Option<ID3D11ShaderResourceView> {
+        self.pool
+            .borrow()
+            .depth_views
+            .get(index)
+            .and_then(Clone::clone)
     }
     fn any_depth(&self) -> bool {
-        self.depth.is_some() || self.snow_depths.iter().any(Option::is_some)
+        let pool = self.pool.borrow();
+        pool.available_depths != 0 || pool.depths.iter().any(Option::is_some)
     }
+}
+
+pub const ALL_LAYERS_MASK: u32 = ((1u32 << pack::PARTS) - 1) & !(1u32 << pack::ATLAS);
+pub const ALL_DEPTHS_MASK: u8 = 0b1111;
+
+fn smoothstep(edge0: f32, edge1: f32, x: f32) -> f32 {
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+/// Exact layer masks sampled by scene.hlsl for the given frame parameters.
+/// Returns `(color_layers_mask, mask_layers_mask)` intersected with `available_layers`.
+pub fn required_layers_for_params(
+    params: &[f32; 32],
+    rich_snow: bool,
+    legacy: bool,
+    frozen_water: bool,
+    available_layers: u32,
+    has_depth: bool,
+) -> (u32, u32) {
+    let mut season = [params[4], params[5], params[6], params[7]];
+    if frozen_water {
+        season = [0., 0., 0., 1.];
+    }
+    let covered = params[0];
+    let night = params[8];
+    let mist_alpha = params[9];
+    let damp = params[10];
+    let pack_amt = params[11].clamp(0., 1.);
+    let kind = params[12];
+    let glow = params[17];
+    let rainbow = params[23];
+    let gold = params[24];
+    let noon = params[25];
+    let cover = params[28];
+    let fog = params[29];
+
+    let mut color = 0u32;
+    let mut masks = 0u32;
+
+    let add_base_season = |m: &mut u32, season: [f32; 4], full_mix: bool| {
+        if full_mix {
+            *m |= 1 << 0;
+            if season[3] != 0. {
+                *m |= 1 << 3;
+            }
+            if season[1] != 0. {
+                *m |= 1 << 1;
+            }
+            if season[2] != 0. {
+                *m |= 1 << 2;
+            }
+            return;
+        }
+        if season[2] >= 0.999 {
+            *m |= 1 << 2;
+            return;
+        }
+        if season[1] >= 0.999 && season[2] == 0. {
+            *m |= 1 << 1;
+            return;
+        }
+        *m |= 1 << 0;
+        if season[3] != 0. {
+            *m |= 1 << 3;
+        }
+        if season[1] != 0. {
+            *m |= 1 << 1;
+        }
+        if season[2] != 0. {
+            *m |= 1 << 2;
+        }
+    };
+
+    if rich_snow {
+        let cloud = covered
+            .max(smoothstep(0.10, 0.50, mist_alpha))
+            .clamp(0., 1.);
+        let add_weather = |m: &mut u32, sunny: usize, cloudy: usize, evening: usize| {
+            if night >= 0.999 {
+                *m |= 1 << evening;
+            } else {
+                if cloud >= 0.999 {
+                    *m |= 1 << cloudy;
+                } else {
+                    *m |= 1 << sunny;
+                    if cloud > 0.001 {
+                        *m |= 1 << cloudy;
+                    }
+                }
+                if night > 0.001 {
+                    *m |= 1 << evening;
+                }
+            }
+        };
+        let add_stage = |m: &mut u32, stage: u8| match stage {
+            1 => add_weather(m, 10, 14, 16),
+            2 => add_weather(m, 11, 15, 17),
+            _ => add_weather(m, 4, 12, 13),
+        };
+        if pack_amt >= 1. {
+            add_stage(&mut color, 3);
+        } else if pack_amt == 0.5 {
+            add_stage(&mut color, 2);
+        } else if pack_amt == 0.25 {
+            add_stage(&mut color, 1);
+        } else if pack_amt > 0.5 {
+            add_stage(&mut color, 2);
+            add_stage(&mut color, 3);
+        } else if pack_amt > 0.25 {
+            add_stage(&mut color, 1);
+            add_stage(&mut color, 2);
+        } else {
+            let active_snow = pack_amt > 0. || (9.0..=12.0).contains(&kind);
+            let ww = if active_snow {
+                1.
+            } else {
+                (season[3] * (1. - season[1]) * (1. - season[2])).clamp(0., 1.)
+            };
+            if ww >= 0.999 {
+                color |= 1 << 3;
+            } else {
+                add_base_season(&mut color, season, false);
+            }
+            if cloud > 0.001 {
+                if ww >= 0.999 {
+                    color |= 1 << 19;
+                } else {
+                    color |= 1 << 18;
+                    if ww > 0.001 {
+                        color |= 1 << 19;
+                    }
+                }
+            }
+            if kind == 4. && ww < 0.999 {
+                color |= 1 << 5;
+            }
+            if night > 0.001 {
+                if ww >= 0.999 {
+                    color |= 1 << 20;
+                } else {
+                    color |= 1 << 6;
+                    if ww > 0.001 {
+                        color |= 1 << 20;
+                    }
+                }
+            }
+            if pack_amt > 0. {
+                add_stage(&mut color, 1);
+            }
+        }
+    } else {
+        let full_mix = params[5..=9].iter().all(|&w| w != 0.);
+        if full_mix {
+            color |= 0b0111_1111;
+        } else {
+            add_base_season(&mut color, season, false);
+            if mist_alpha != 0. {
+                color |= 1 << 5;
+            }
+            if night != 0. {
+                color |= 1 << 6;
+            }
+        }
+        if pack_amt > 0. {
+            color |= 1 << 4;
+            masks |= (1 << pack::FIELD) | (1 << pack::SKY);
+        }
+    }
+
+    let cloud_amt = fog
+        .max(0.30 * damp * damp)
+        .max(smoothstep(0., 1., cover) * (0.56 + 0.34 * damp))
+        .clamp(0., 1.);
+    let direct = (1. - covered) * (1. - smoothstep(0., 1., cloud_amt));
+    let sun_factor = direct * (1. - night) * (0.64 + 0.36 * noon);
+    let twilight = (glow + gold * 0.38) * direct;
+    let need_sky = cover > 0.01
+        || (kind == 0. && night > 0.01)
+        || (sun_factor > 0.01 && twilight > 0.02)
+        || (rainbow > 0.08 && sun_factor > 0.01)
+        || has_depth;
+    if need_sky {
+        if available_layers & (1 << pack::SKY) != 0 {
+            masks |= 1 << pack::SKY;
+            if pack_amt > 0. && available_layers & (1 << pack::SNOW_SKY) != 0 {
+                masks |= 1 << pack::SNOW_SKY;
+            }
+        } else if legacy {
+            masks |= 1 << pack::FIELD;
+        }
+    }
+
+    (color & available_layers, masks & available_layers)
+}
+
+pub fn required_depths_for_params(
+    params: &[f32; 32],
+    multi_depth: bool,
+    available_depths: u8,
+) -> u8 {
+    let Some((a, b, mix)) = pack::depth_anchor_mix(params[11], multi_depth) else {
+        return 0;
+    };
+    let mut mask = 0u8;
+    if available_depths & (1 << a) != 0 {
+        mask |= 1 << a;
+    }
+    if a != b && mix > 0. && available_depths & (1 << b) != 0 {
+        mask |= 1 << b;
+    }
+    mask
+}
+
+pub fn needs_atlas(params: &[f32; 32], has_glass_drops: bool) -> bool {
+    let k = params[12] as u8;
+    (5..=8).contains(&k) || k == 13 || params[15] > 0. || has_glass_drops
+}
+
+/// Compute the minimal initial `(layers_mask, depths_mask)` for a scene configuration
+/// so startup, wake, and scene-switch only decode/upload the active subset.
+pub fn initial_masks_for_scene(
+    scene: &crate::model::Scene,
+    cfg: &crate::model::Config,
+    meta: &SceneMeta,
+    format: u32,
+    available_layers: u32,
+    available_depths: u8,
+) -> (u32, u8) {
+    let mut sim = crate::model::Simulation::default();
+    sim.tick_for(scene, cfg, meta.location.as_ref(), 0.);
+    let (color, masks) = required_layers_for_params(
+        &sim.params,
+        format >= 3,
+        format == 1,
+        meta.frozen_water,
+        available_layers,
+        available_depths != 0,
+    );
+    let mut depths = required_depths_for_params(&sim.params, format >= 5, available_depths);
+    // Keep clear anchor 0 when available so scene calibration and clear depth tests are ready.
+    if available_depths & 1 != 0 {
+        depths |= 1;
+    }
+    (color | masks, depths)
 }
 
 // CPU-only layer transforms. D3D11 device is intentionally SINGLETHREADED;
@@ -117,23 +474,30 @@ pub fn prepare_pixels(i: usize, format: u32, w: u32, h: u32, p: &mut Vec<u8>) {
         p.truncate(n);
     }
 }
-pub type DepthMaps = [Option<std::sync::Arc<crate::depth::DepthMap>>; 4];
-pub fn prepare_depth(data: &[u8], m: &pack::Manifest) -> DepthMaps {
-    let mut maps = pack::depth_attachments(data, m).map(|a| {
-        a.and_then(|(blob, crc)| crate::depth::DepthMap::parse(blob, crc).ok())
-            .map(std::sync::Arc::new)
-    });
-    if let Some(reference) = maps.iter().flatten().next().cloned() {
-        for map in &mut maps {
-            if map
-                .as_ref()
-                .is_some_and(|m| !m.same_calibration(&reference))
-            {
-                *map = None;
+pub type DepthMaps = [Option<Arc<crate::depth::DepthMap>>; 4];
+pub fn prepare_depth_masked(data: &[u8], m: &pack::Manifest, mask: u8) -> DepthMaps {
+    let mut maps: [Option<crate::depth::DepthMap>; 4] = [None, None, None, None];
+    for (i, entry) in pack::depth_attachments(data, m).into_iter().enumerate() {
+        if mask & (1u8 << i) == 0 {
+            continue;
+        }
+        maps[i] = entry.and_then(|(blob, crc)| crate::depth::DepthMap::parse(blob, crc).ok());
+    }
+    let first = maps.iter().position(Option::is_some);
+    let mut out: DepthMaps = [None, None, None, None];
+    if let Some(ref_idx) = first {
+        let reference = Arc::new(maps[ref_idx].take().unwrap());
+        out[ref_idx] = Some(reference.clone());
+        for i in 0..4 {
+            if let Some(mut map) = maps[i].take() {
+                if map.same_calibration(&reference) {
+                    map.share_lut(&reference);
+                    out[i] = Some(Arc::new(map));
+                }
             }
         }
     }
-    maps
+    out
 }
 pub struct SceneUpload {
     format: u32,
@@ -141,7 +505,8 @@ pub struct SceneUpload {
     name: String,
     pub source_key: (usize, u32),
     meta: SceneMeta,
-    views: Vec<Option<ID3D11ShaderResourceView>>,
+    backing: Option<Arc<pack::SceneBacking>>,
+    views: [Option<ID3D11ShaderResourceView>; pack::PARTS],
 }
 impl SceneUpload {
     pub fn new(format: u32, exposure: f32, name: String) -> Self {
@@ -151,12 +516,16 @@ impl SceneUpload {
             name,
             source_key: (0, 0),
             meta: SceneMeta::default(),
-            views: vec![None; pack::PARTS],
+            backing: None,
+            views: std::array::from_fn(|_| None),
         }
     }
     pub fn bind_meta(&mut self, meta: &SceneMeta) {
         self.source_key = meta.source_key;
         self.meta = meta.clone();
+    }
+    pub fn bind_backing(&mut self, backing: Arc<pack::SceneBacking>) {
+        self.backing = Some(backing);
     }
     pub unsafe fn layer(
         &mut self,
@@ -166,85 +535,97 @@ impl SceneUpload {
         h: u32,
         p: &[u8],
     ) -> std::result::Result<(), String> {
-        let sky = i == pack::SKY || i == pack::SNOW_SKY;
-        self.views[i] = r.texture(w, h, p, sky, sky).map_err(|e| e.to_string())?;
+        if self.format >= 3 && i == pack::FIELD {
+            return Ok(());
+        }
+        self.views[i] = r
+            .upload_layer_texture(self.format, i, w, h, p)
+            .map_err(|e| e.to_string())?;
         Ok(())
     }
     pub unsafe fn finish(
-        mut self,
+        self,
         r: &Renderer,
         mut maps: DepthMaps,
     ) -> std::result::Result<Layers, String> {
-        self.views[pack::ATLAS] = r
-            .texture(1024, 1024, crate::particles::atlas(), true, false)
-            .map_err(|e| e.to_string())?;
-        let upload_depth =
-            |map: &crate::depth::DepthMap| -> Result<Option<ID3D11ShaderResourceView>> {
-                let mut tex = None;
-                let mut view = None;
-                r.pipeline
-                    .as_ref()
-                    .ok_or_else(asleep)?
-                    .device
-                    .CreateTexture2D(
-                        &D3D11_TEXTURE2D_DESC {
-                            Width: map.width,
-                            Height: map.height,
-                            MipLevels: 1,
-                            ArraySize: 1,
-                            Format: DXGI_FORMAT_R16_UNORM,
-                            SampleDesc: DXGI_SAMPLE_DESC {
-                                Count: 1,
-                                Quality: 0,
-                            },
-                            Usage: D3D11_USAGE_IMMUTABLE,
-                            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
-                            ..Default::default()
-                        },
-                        Some(&D3D11_SUBRESOURCE_DATA {
-                            pSysMem: map.codes.as_ptr().cast(),
-                            SysMemPitch: map.width * 2,
-                            SysMemSlicePitch: 0,
-                        }),
-                        Some(&mut tex),
-                    )?;
-                r.pipeline
-                    .as_ref()
-                    .ok_or_else(asleep)?
-                    .device
-                    .CreateShaderResourceView(tex.as_ref().unwrap(), None, Some(&mut view))?;
-                Ok(view)
-            };
-        let mut depth_views = maps.each_ref().map(|map| {
-            map.as_deref()
-                .and_then(|map| upload_depth(map).ok().flatten())
-        });
-        for (map, view) in maps.iter_mut().zip(&depth_views) {
-            if view.is_none() {
-                *map = None
+        let mut depth_views: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
+        for i in 0..4 {
+            if let Some(map) = maps[i].as_deref() {
+                depth_views[i] = r.upload_depth_texture(map).ok().flatten();
+                if depth_views[i].is_none() {
+                    maps[i] = None;
+                }
             }
         }
         // A declared frozen capability is never allowed to silently lose true depth
         // during upload and then expose mutually inconsistent ice/particle surfaces.
-        if self.meta.freeze_policy.is_some() && maps.iter().any(Option::is_none) {
+        if self.meta.freeze_policy.is_some()
+            && self
+                .backing
+                .as_ref()
+                .map_or(maps.iter().any(Option::is_none), |b| {
+                    b.available_depths() != ALL_DEPTHS_MASK || maps.iter().all(Option::is_none)
+                })
+        {
             return Err("冻结场景所需的真实深度上传失败".into());
         }
+        let available_layers = self.backing.as_ref().map_or_else(
+            || {
+                let mut m = 0u32;
+                for (i, v) in self.views.iter().enumerate() {
+                    if v.is_some() {
+                        m |= 1u32 << i;
+                    }
+                }
+                m
+            },
+            |b| b.available_layers(),
+        );
+        let available_depths = self.backing.as_ref().map_or_else(
+            || {
+                let mut m = 0u8;
+                for (i, d) in maps.iter().enumerate() {
+                    if d.is_some() {
+                        m |= 1u8 << i;
+                    }
+                }
+                m
+            },
+            |b| b.available_depths(),
+        );
+        let first_depth = maps.iter().flatten().next();
+        let scene_scale = first_depth.map_or(1., |m| m.particle_scale());
+        let scene_far_start = first_depth.map_or(30., |m| m.weather_far_start());
+        let clear_depth = maps[0].clone();
+        // A delayed decode can outlive its pool and a new allocation may reuse its address.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_POOL: AtomicUsize = AtomicUsize::new(1);
+        let pool = Rc::new(RefCell::new(LayerPool {
+            id: NEXT_POOL.fetch_add(1, Ordering::Relaxed),
+            views: self.views,
+            depths: maps,
+            depth_views,
+            last_used: [0; pack::PARTS],
+            depth_last_used: [0; 4],
+            backing: self.backing,
+            available_layers,
+            available_depths,
+            scene_scale,
+            scene_far_start,
+            tick: 0,
+            resident: true,
+            pending_layers: 0,
+            pending_depths: 0,
+        }));
         Ok(Layers {
-            depth: maps[0].take(),
-            depth_view: depth_views[0].take(),
-            snow_depths: [maps[1].take(), maps[2].take(), maps[3].take()],
-            snow_depth_views: [
-                depth_views[1].take(),
-                depth_views[2].take(),
-                depth_views[3].take(),
-            ],
+            depth: clear_depth,
             multi_depth: self.format >= 5,
             scene_id: self.meta.scene_id,
             location: self.meta.location,
             freeze_policy: self.meta.freeze_policy,
             supports_frozen: self.meta.freeze_policy.is_some(),
             frozen_water: self.meta.frozen_water,
-            views: self.views,
+            pool,
             legacy: self.format == 1,
             rich_snow: self.format >= 3,
             exposure: self.exposure,
@@ -253,6 +634,18 @@ impl SceneUpload {
         })
     }
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+struct BgKey([u32; 22]);
+
+struct BgCache {
+    key: BgKey,
+    size: [u32; 2],
+    valid: bool,
+    rtv: ID3D11RenderTargetView,
+    srv: ID3D11ShaderResourceView,
+}
+
 struct Pipeline {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -264,11 +657,21 @@ struct Pipeline {
     sprite_ps: ID3D11PixelShader,
     full_mix_ps: ID3D11PixelShader,
     full_mix_sprite_ps: ID3D11PixelShader,
+    bg_ps: ID3D11PixelShader,
+    ps_cached: ID3D11PixelShader,
+    sprite_ps_cached: ID3D11PixelShader,
+    bc7_cs: ID3D11ComputeShader,
+    bc4_cs: ID3D11ComputeShader,
+    compress_cb: ID3D11Buffer,
+    atlas: Rc<RefCell<Option<ID3D11ShaderResourceView>>>,
     blend: ID3D11BlendState,
     buffer: ID3D11Buffer,
     depth_buffer: ID3D11Buffer,
     target: Option<ID3D11RenderTargetView>,
     overlay: Option<(ID3D11PixelShader, ID3D11ShaderResourceView)>,
+    bg_cache: Option<BgCache>,
+    bg_key: BgKey,
+    bg_stable_frames: u32,
 }
 pub struct Renderer {
     pipeline: Option<Pipeline>,
@@ -276,6 +679,7 @@ pub struct Renderer {
     #[cfg(test)]
     pub depth_enabled: bool,
     weather: crate::particles::Weather,
+    last_flash: f32,
     pub layers: Layers,
     pub viewport: [f32; 2],
     pub size: [f32; 2],
@@ -400,6 +804,46 @@ impl Renderer {
             None,
             Some(&mut full_mix_sprite_ps),
         )?;
+        let mut bg_ps = None;
+        let mut ps_cached = None;
+        let mut sprite_ps_cached = None;
+        device.CreatePixelShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/bgPS")),
+            None,
+            Some(&mut bg_ps),
+        )?;
+        device.CreatePixelShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/ps-cached")),
+            None,
+            Some(&mut ps_cached),
+        )?;
+        device.CreatePixelShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/spritePS-cached")),
+            None,
+            Some(&mut sprite_ps_cached),
+        )?;
+        let mut bc7_cs = None;
+        let mut bc4_cs = None;
+        device.CreateComputeShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/bc7CS")),
+            None,
+            Some(&mut bc7_cs),
+        )?;
+        device.CreateComputeShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/bc4CS")),
+            None,
+            Some(&mut bc4_cs),
+        )?;
+        let mut compress_cb = None;
+        device.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: 16,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
+                ..Default::default()
+            },
+            None,
+            Some(&mut compress_cb),
+        )?;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
                 ByteWidth: 65536,
@@ -430,9 +874,19 @@ impl Renderer {
                 sprite_ps: sprite_ps.unwrap(),
                 full_mix_ps: full_mix_ps.unwrap(),
                 full_mix_sprite_ps: full_mix_sprite_ps.unwrap(),
+                bg_ps: bg_ps.unwrap(),
+                ps_cached: ps_cached.unwrap(),
+                sprite_ps_cached: sprite_ps_cached.unwrap(),
+                bc7_cs: bc7_cs.unwrap(),
+                bc4_cs: bc4_cs.unwrap(),
+                compress_cb: compress_cb.unwrap(),
+                atlas: Rc::new(RefCell::new(None)),
                 blend: blend.unwrap(),
                 buffer: buffer.unwrap(),
                 depth_buffer: depth_buffer.unwrap(),
+                bg_cache: None,
+                bg_key: BgKey::default(),
+                bg_stable_frames: 0,
                 device,
                 ctx,
                 chain,
@@ -448,6 +902,7 @@ impl Renderer {
             #[cfg(test)]
             qa_layer_filter: None,
             weather: Default::default(),
+            last_flash: 0.,
             #[cfg(test)]
             depth_enabled: true,
             size: [width as _, height as _],
@@ -465,21 +920,25 @@ impl Renderer {
         self.weather = Default::default();
         self.weather.icons = icons.reset_flights();
         self.weather.icons.reset_snow();
+        self.last_flash = 0.;
         // Bound old SRVs otherwise retain full prior scenes indefinitely when a
         // monitor is frozen. Unbinding changes only pipeline state, not its last
         // presented buffer; every draw binds its own layers again.
-        if let Some(gpu) = &self.pipeline {
+        if let Some(gpu) = &mut self.pipeline {
+            gpu.bg_cache = None;
+            gpu.bg_stable_frames = 0;
             unsafe {
-                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 25]));
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 26]));
             }
         }
     }
     #[cfg(test)]
     pub fn texture_key(&self) -> usize {
-        use windows::core::Interface;
-        self.layers.views[0]
-            .as_ref()
-            .map_or(0, |v| v.as_raw() as usize)
+        if self.layers.resident() {
+            self.layers.pool_id()
+        } else {
+            0
+        }
     }
     // The settings preview runs on the desktop render thread. Share the device and
     // immutable scene textures, but keep a separate back buffer and particle state.
@@ -513,15 +972,26 @@ impl Renderer {
                 sprite_ps: gpu.sprite_ps.clone(),
                 full_mix_ps: gpu.full_mix_ps.clone(),
                 full_mix_sprite_ps: gpu.full_mix_sprite_ps.clone(),
+                bg_ps: gpu.bg_ps.clone(),
+                ps_cached: gpu.ps_cached.clone(),
+                sprite_ps_cached: gpu.sprite_ps_cached.clone(),
+                bc7_cs: gpu.bc7_cs.clone(),
+                bc4_cs: gpu.bc4_cs.clone(),
+                compress_cb: gpu.compress_cb.clone(),
+                atlas: gpu.atlas.clone(),
                 blend: gpu.blend.clone(),
                 buffer: gpu.buffer.clone(),
                 depth_buffer: gpu.depth_buffer.clone(),
+                bg_cache: None,
+                bg_key: BgKey::default(),
+                bg_stable_frames: 0,
             }),
             still: None,
             layers: self.layers.clone(),
             #[cfg(test)]
             depth_enabled: self.depth_enabled,
             weather: Default::default(),
+            last_flash: 0.,
             viewport: self.viewport,
             size: [width as _, height as _],
             #[cfg(test)]
@@ -546,6 +1016,8 @@ impl Renderer {
         gpu.ctx.OMSetRenderTargets(None, None);
         gpu.target = None;
         gpu.overlay = None;
+        gpu.bg_cache = None;
+        gpu.bg_stable_frames = 0;
         gpu.chain.ResizeBuffers(
             0,
             width,
@@ -660,8 +1132,189 @@ impl Renderer {
         }
         Ok(view)
     }
+
+    // Each UAV texel is one 4x4 compressed block. A GPU-side reinterpret
+    // copy avoids waiting for the compute shader and reading its result back.
+    unsafe fn compress_blocks(
+        &self,
+        w: u32,
+        h: u32,
+        data: &[u8],
+        sky: bool,
+    ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
+        let (shader, blocks_format, format) = if sky {
+            (&gpu.bc4_cs, DXGI_FORMAT_R32G32_UINT, DXGI_FORMAT_BC4_UNORM)
+        } else {
+            (
+                &gpu.bc7_cs,
+                DXGI_FORMAT_R32G32B32A32_UINT,
+                DXGI_FORMAT_BC7_UNORM,
+            )
+        };
+        // The compressor reads the input once. Avoid the driver's extra
+        // staging copy for a device-local immutable 4K input texture.
+        let mut input = None;
+        gpu.device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: if sky {
+                    DXGI_FORMAT_R8_UNORM
+                } else {
+                    DXGI_FORMAT_R8G8B8A8_UNORM
+                },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DYNAMIC,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as _,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
+                ..Default::default()
+            },
+            Some(&D3D11_SUBRESOURCE_DATA {
+                pSysMem: data.as_ptr().cast(),
+                SysMemPitch: if sky { w } else { w * 4 },
+                SysMemSlicePitch: 0,
+            }),
+            Some(&mut input),
+        )?;
+        let mut src = None;
+        gpu.device
+            .CreateShaderResourceView(&input.unwrap(), None, Some(&mut src))?;
+        let mut blocks = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w / 4,
+            Height: h / 4,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: blocks_format,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as _,
+            ..Default::default()
+        };
+        gpu.device.CreateTexture2D(&desc, None, Some(&mut blocks))?;
+        let blocks = blocks.unwrap();
+        let mut uav = None;
+        gpu.device
+            .CreateUnorderedAccessView(&blocks, None, Some(&mut uav))?;
+        let mut dest = None;
+        gpu.device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                Format: format,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
+                ..desc
+            },
+            None,
+            Some(&mut dest),
+        )?;
+        let dest = dest.unwrap();
+        let params = [w, h, desc.Width, desc.Height];
+        gpu.ctx
+            .UpdateSubresource(&gpu.compress_cb, 0, None, params.as_ptr().cast(), 0, 0);
+        gpu.ctx.CSSetShader(shader, None);
+        gpu.ctx
+            .CSSetConstantBuffers(0, Some(&[Some(gpu.compress_cb.clone())]));
+        gpu.ctx.CSSetShaderResources(0, Some(&[src]));
+        gpu.ctx.CSSetUnorderedAccessViews(0, 1, Some(&uav), None);
+        gpu.ctx
+            .Dispatch(desc.Width.div_ceil(8), desc.Height.div_ceil(8), 1);
+        gpu.ctx.CSSetUnorderedAccessViews(0, 1, Some(&None), None);
+        gpu.ctx.CSSetShaderResources(0, Some(&[None]));
+        gpu.ctx.CSSetShader(None, None);
+        gpu.ctx.CopyResource(&dest, &blocks);
+        // Start work while the CPU is decoding the next layer instead of
+        // retaining several full-sized input textures until the first Present.
+        gpu.ctx.Flush();
+        let mut view = None;
+        gpu.device
+            .CreateShaderResourceView(&dest, None, Some(&mut view))?;
+        Ok(view)
+    }
+
+    pub unsafe fn upload_layer_texture(
+        &self,
+        format: u32,
+        index: usize,
+        w: u32,
+        h: u32,
+        data: &[u8],
+    ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let sky = index == pack::SKY || index == pack::SNOW_SKY;
+        if sky {
+            // Legacy format < 3 samples sky mip 7 in snowMask(); richSnow only samples mip 0.
+            if format >= 3 && w >= 4 && h >= 4 && w % 4 == 0 && h % 4 == 0 {
+                if let Ok(view) = self.compress_blocks(w, h, data, true) {
+                    return Ok(view);
+                }
+                return self.texture(w, h, data, false, true);
+            }
+            return self.texture(w, h, data, format < 3, true);
+        }
+        if index != pack::FIELD && w >= 4 && h >= 4 && w % 4 == 0 && h % 4 == 0 {
+            if let Ok(view) = self.compress_blocks(w, h, data, false) {
+                return Ok(view);
+            }
+        }
+        self.texture(w, h, data, false, false)
+    }
+
+    pub unsafe fn upload_depth_texture(
+        &self,
+        map: &crate::depth::DepthMap,
+    ) -> Result<Option<ID3D11ShaderResourceView>> {
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
+        let mut tex = None;
+        let mut view = None;
+        gpu.device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: map.width,
+                Height: map.height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_R16_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_IMMUTABLE,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as _,
+                ..Default::default()
+            },
+            Some(&D3D11_SUBRESOURCE_DATA {
+                pSysMem: map.codes.as_ptr().cast(),
+                SysMemPitch: map.width * 2,
+                SysMemSlicePitch: 0,
+            }),
+            Some(&mut tex),
+        )?;
+        gpu.device
+            .CreateShaderResourceView(tex.as_ref().unwrap(), None, Some(&mut view))?;
+        Ok(view)
+    }
+
+    pub unsafe fn trim(&self) {
+        use windows::core::Interface;
+        if let Some(gpu) = &self.pipeline {
+            gpu.ctx.Flush();
+            if let Ok(dxgi) = gpu.device.cast::<IDXGIDevice3>() {
+                dxgi.Trim();
+            }
+        }
+    }
+
     // Synchronous startup/legacy maintenance path uses the same transforms and upload
     // as the responsive settings loader; no separate quality or depth policy.
+    #[cfg(test)]
     pub unsafe fn prepare_layers(
         &self,
         data: &[u8],
@@ -673,6 +1326,24 @@ impl Renderer {
         &self,
         data: &[u8],
         frozen: bool,
+        on_layer: impl FnMut(usize, u32, u32, &[u8]),
+    ) -> std::result::Result<Layers, String> {
+        self.prepare_layers_masked(
+            data,
+            pack::BackingData::Owned(Arc::from(data)),
+            frozen,
+            ALL_LAYERS_MASK,
+            ALL_DEPTHS_MASK,
+            on_layer,
+        )
+    }
+    pub unsafe fn prepare_layers_masked(
+        &self,
+        data: &[u8],
+        backing_data: pack::BackingData,
+        frozen: bool,
+        layer_mask: u32,
+        depth_mask: u8,
         mut on_layer: impl FnMut(usize, u32, u32, &[u8]),
     ) -> std::result::Result<Layers, String> {
         let (outer, primary) = pack::parse(data)?;
@@ -688,10 +1359,21 @@ impl Renderer {
         } else {
             (data, outer, primary)
         };
+        let backing = Arc::new(pack::SceneBacking::build(
+            data,
+            selected,
+            &m,
+            &layers,
+            backing_data,
+        ));
         let mut building = SceneUpload::new(m.format, m.exposure, m.name.clone());
         building.bind_meta(&meta);
+        building.bind_backing(backing);
         for (i, b) in layers.into_iter().enumerate() {
-            if b.is_empty() {
+            if b.is_empty() || (m.format >= 3 && i == pack::FIELD) {
+                continue;
+            }
+            if layer_mask & (1u32 << i) == 0 {
                 continue;
             }
             let (w, h, mut p) = pack::decode(b, i == pack::FIELD)?;
@@ -699,13 +1381,12 @@ impl Renderer {
             prepare_pixels(i, m.format, w, h, &mut p);
             building.layer(self, i, w, h, &p)?;
         }
-        building.finish(self, prepare_depth(selected, &m))
+        let result = building.finish(self, prepare_depth_masked(selected, &m, depth_mask));
+        self.trim();
+        result
     }
     pub fn scene_resident(&self) -> bool {
-        self.layers
-            .views
-            .get(pack::ATLAS)
-            .is_some_and(Option::is_some)
+        self.layers.resident()
     }
     // Drop immutable scene inputs only. Keep the last submitted image and the
     // complete weather state; never Present while the scene is parked.
@@ -713,14 +1394,17 @@ impl Renderer {
         if !self.scene_resident() {
             return;
         }
-        let Some(gpu) = &self.pipeline else { return };
-        gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 26]));
-        self.layers.views.fill(None);
+        if let Some(gpu) = &mut self.pipeline {
+            gpu.bg_cache = None;
+            gpu.bg_stable_frames = 0;
+            gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 26]));
+        }
+        // Detach this renderer's Rc<LayerPool> without clobbering any sibling
+        // monitor or preview still sharing the pool. When the last holder
+        // detaches, all GPU SRVs and CPU DepthMaps drop immediately.
+        self.layers.pool = Rc::new(RefCell::new(LayerPool::default()));
         self.layers.depth = None;
-        self.layers.depth_view = None;
-        self.layers.snow_depths.fill(None);
-        self.layers.snow_depth_views.fill(None);
-        gpu.ctx.Flush();
+        self.trim();
     }
     pub fn has_still(&self) -> bool {
         self.still.is_some()
@@ -728,6 +1412,343 @@ impl Renderer {
 
     pub fn icons_idle(&self) -> bool {
         !self.weather.icons.visible()
+    }
+
+    pub fn is_frame_static(&self) -> bool {
+        // Only on a settled clear day (checked by StaticState) may the
+        // daylight motes and faint humidity wisps hold their current pose.
+        self.weather
+            .batch
+            .iter()
+            .all(|s| s[5] == -8. || s[5] == -4.)
+            && !self.weather.icons.visible()
+            && self.last_flash <= 0.004
+    }
+
+    pub fn has_glass_drops(&self) -> bool {
+        self.weather.batch.iter().any(|s| s[5] >= 0.)
+    }
+
+    fn compute_bg_key(&self, params: &[f32; 32]) -> BgKey {
+        let mut season = [params[4], params[5], params[6], params[7]];
+        if self.layers.frozen_water {
+            season = [0., 0., 0., 1.];
+        }
+        let [w, h] = self.size.map(|n| n as u32);
+        let avail = self.layers.available_layers();
+        let flags = (self.layers.rich_snow as u32)
+            | ((self.layers.legacy as u32) << 1)
+            | ((self.layers.frozen_water as u32) << 2)
+            | (((avail & (1 << pack::FIELD) != 0) as u32) << 3)
+            | (((avail & (1 << pack::SKY) != 0) as u32) << 4);
+        BgKey([
+            w,
+            h,
+            self.layers.source_key.0 as u32,
+            self.layers.source_key.1,
+            flags,
+            self.layers.exposure.to_bits(),
+            season[0].to_bits(),
+            season[1].to_bits(),
+            season[2].to_bits(),
+            season[3].to_bits(),
+            params[8].to_bits(),  // night
+            params[9].to_bits(),  // mistAlpha
+            params[11].to_bits(), // pack
+            params[12].to_bits(), // kind
+            params[0].to_bits(),  // covered
+            params[29].to_bits(), // fog
+            params[17].to_bits(), // glow
+            params[24].to_bits(), // gold
+            params[26].to_bits(), // morning
+            if self.layers.rich_snow {
+                0
+            } else {
+                params[10].to_bits()
+            }, // damp (legacy)
+            if self.layers.rich_snow {
+                0
+            } else {
+                params[28].to_bits()
+                    ^ params[1].to_bits().rotate_left(7)
+                    ^ params[16].to_bits().rotate_left(13)
+            },
+            if self.layers.rich_snow {
+                0
+            } else {
+                params[27].to_bits() ^ params[25].to_bits().rotate_left(11)
+            },
+        ])
+    }
+
+    fn bg_cache_ready(&self, key: &BgKey) -> bool {
+        let [w, h] = self.size.map(|n| n as u32);
+        self.pipeline.as_ref().is_some_and(|gpu| {
+            gpu.bg_cache
+                .as_ref()
+                .is_some_and(|c| c.valid && c.key == *key && c.size == [w, h])
+        })
+    }
+
+    fn should_use_bg_cache(&self, color_mask: u32, has_glass: bool) -> bool {
+        let [w, h] = self.size.map(|n| n as u32);
+        if w == 0 || h == 0 {
+            return false;
+        }
+        let color_count = color_mask.count_ones() as u64;
+        if color_count == 0 {
+            return false;
+        }
+        if has_glass {
+            return true;
+        }
+        let screen_bytes = w as u64 * h as u64 * 4;
+        let bc7_bytes = color_count * (3840 * 2160); // 1 byte/px for BC7
+        color_count >= 2 && screen_bytes < bc7_bytes
+    }
+
+    /// Return `(missing_layers_mask, missing_depths_mask)` needed for `params`
+    /// that are present in `backing` but not currently resident on the GPU.
+    pub fn missing_for(&self, params: &[f32; 32]) -> (u32, u8) {
+        if !self.scene_resident() {
+            return (0, 0);
+        }
+        let pool = self.layers.pool.borrow();
+        if pool.backing.is_none() {
+            return (0, 0);
+        }
+        let (color_need, mask_need) = required_layers_for_params(
+            params,
+            self.layers.rich_snow,
+            self.layers.legacy,
+            self.layers.frozen_water,
+            pool.available_layers,
+            self.layers.any_depth(),
+        );
+        let bg_key = self.compute_bg_key(params);
+        let need_layers = if self.bg_cache_ready(&bg_key) {
+            mask_need
+        } else {
+            color_need | mask_need
+        };
+        let mut resident_layers = 0u32;
+        for (i, v) in pool.views.iter().enumerate() {
+            if v.is_some() {
+                resident_layers |= 1u32 << i;
+            }
+        }
+        let need_depths =
+            required_depths_for_params(params, self.layers.multi_depth, pool.available_depths);
+        let mut resident_depths = 0u8;
+        for i in 0..4 {
+            if pool.depths[i].is_some() && pool.depth_views[i].is_some() {
+                resident_depths |= 1u8 << i;
+            }
+        }
+        let mut missing = need_layers & !resident_layers;
+        if needs_atlas(params, self.has_glass_drops())
+            && self
+                .pipeline
+                .as_ref()
+                .is_some_and(|p| p.atlas.borrow().is_none())
+        {
+            missing |= 1 << pack::ATLAS;
+        }
+        (missing, need_depths & !resident_depths)
+    }
+
+    /// Compute the exact masks currently required by this renderer for `params`,
+    /// taking `bg_cache` into account so cached screens don't pin cold source layers.
+    pub fn active_keep_masks(&self, params: &[f32; 32]) -> (u32, u8, bool) {
+        if !self.scene_resident() {
+            return (0, 0, false);
+        }
+        let pool = self.layers.pool.borrow();
+        let (color_need, mask_need) = required_layers_for_params(
+            params,
+            self.layers.rich_snow,
+            self.layers.legacy,
+            self.layers.frozen_water,
+            pool.available_layers,
+            self.layers.any_depth(),
+        );
+        let bg_key = self.compute_bg_key(params);
+        let layers = if self.bg_cache_ready(&bg_key) {
+            mask_need
+        } else {
+            color_need | mask_need
+        };
+        let depths =
+            required_depths_for_params(params, self.layers.multi_depth, pool.available_depths);
+        let atlas = needs_atlas(params, self.has_glass_drops());
+        (layers, depths, atlas)
+    }
+
+    pub fn request_missing(
+        &self,
+        params: &[f32; 32],
+        streamer: &crate::scene_loader::LayerStreamer,
+    ) -> bool {
+        let (layers, depths) = self.missing_for(params);
+        if layers == 0 && depths == 0 {
+            return false;
+        }
+        let (pl, pd) = self.layers.pending_masks();
+        let (layers, depths) = (layers & !pl, depths & !pd);
+        if (layers != 0 || depths != 0)
+            && let Some(backing) = self.layers.backing()
+        {
+            self.layers.mark_pending(layers, depths);
+            streamer.request(crate::scene_loader::StreamRequest {
+                pool_id: self.layers.pool_id(),
+                source_key: self.layers.source_key,
+                backing,
+                layers,
+                depths,
+            });
+        }
+        true
+    }
+
+    pub unsafe fn upload_part(
+        &mut self,
+        part: crate::scene_loader::StreamPart,
+    ) -> std::result::Result<(), String> {
+        use crate::scene_loader::StreamPart;
+        self.layers.finish_pending(&part);
+        match part {
+            StreamPart::Layer {
+                index,
+                w,
+                h,
+                pixels,
+            } => {
+                if index == pack::ATLAS {
+                    let gpu = self.pipeline.as_ref().ok_or("图形设备已休眠")?;
+                    if gpu.atlas.borrow().is_none() {
+                        let view = self
+                            .texture(w, h, &pixels, true, false)
+                            .map_err(|e| e.to_string())?;
+                        *gpu.atlas.borrow_mut() = view;
+                    }
+                } else {
+                    let format = self.layers.backing().ok_or("缺失场景索引")?.format;
+                    let view = self
+                        .upload_layer_texture(format, index, w, h, &pixels)
+                        .map_err(|e| e.to_string())?
+                        .ok_or("图层上传失败")?;
+                    let mut pool = self.layers.pool.borrow_mut();
+                    pool.views[index] = Some(view);
+                    pool.last_used[index] = pool.tick;
+                }
+            }
+            StreamPart::Depth { anchor, mut map } => {
+                if let Some(reference) = self.layers.pool.borrow().depths.iter().flatten().next() {
+                    if !map.same_calibration(reference) {
+                        return Err("深度图相机参数不一致".into());
+                    }
+                    map.share_lut(reference);
+                }
+                let view = self
+                    .upload_depth_texture(&map)
+                    .map_err(|e| e.to_string())?
+                    .ok_or("深度图上传失败")?;
+                let arc = Arc::new(map);
+                let mut pool = self.layers.pool.borrow_mut();
+                pool.scene_scale = arc.particle_scale();
+                pool.scene_far_start = arc.weather_far_start();
+                pool.depths[anchor] = Some(arc.clone());
+                pool.depth_views[anchor] = Some(view);
+                pool.depth_last_used[anchor] = pool.tick;
+                if anchor == 0 {
+                    self.layers.depth = Some(arc);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // Direct renderer tests have no message loop or streaming worker.
+    #[cfg(test)]
+    unsafe fn ensure_resident_sync(&mut self, params: &[f32; 32]) {
+        let (layers, depths) = self.missing_for(params);
+        if layers == 0 && depths == 0 {
+            return;
+        }
+        let request = crate::scene_loader::StreamRequest {
+            pool_id: self.layers.pool_id(),
+            source_key: self.layers.source_key,
+            backing: self.layers.backing().unwrap(),
+            layers,
+            depths,
+        };
+        for i in 0..pack::PARTS + 4 {
+            if (layers | ((depths as u32) << pack::PARTS)) & (1 << i) != 0 {
+                self.upload_part(request.decode(i).unwrap()).unwrap();
+            }
+        }
+    }
+
+    /// Release GPU SRVs and CPU DepthMaps that have not been sampled for `max_idle_ticks`
+    /// and are not in `keep_layers` / `keep_depths`. Immediately trims DXGI memory on eviction.
+    pub unsafe fn evict_cold(
+        &mut self,
+        keep_layers: u32,
+        keep_depths: u8,
+        keep_atlas: bool,
+        max_idle_ticks: u64,
+    ) -> bool {
+        if !self.scene_resident() {
+            return false;
+        }
+        let mut evicted = false;
+        {
+            let mut pool = self.layers.pool.borrow_mut();
+            if pool.backing.is_none() {
+                return false;
+            }
+            let tick = pool.tick;
+            for i in 0..pack::PARTS {
+                if i == pack::ATLAS || keep_layers & (1u32 << i) != 0 {
+                    continue;
+                }
+                if pool.views[i].is_some()
+                    && tick.saturating_sub(pool.last_used[i]) > max_idle_ticks
+                {
+                    pool.views[i] = None;
+                    evicted = true;
+                }
+            }
+            for a in 0..4 {
+                if keep_depths & (1u8 << a) != 0 {
+                    continue;
+                }
+                if (pool.depths[a].is_some() || pool.depth_views[a].is_some())
+                    && tick.saturating_sub(pool.depth_last_used[a]) > max_idle_ticks
+                {
+                    pool.depths[a] = None;
+                    pool.depth_views[a] = None;
+                    if a == 0 {
+                        self.layers.depth = None;
+                    }
+                    evicted = true;
+                }
+            }
+        }
+        if !keep_atlas
+            && let Some(gpu) = &self.pipeline
+            && gpu.atlas.borrow().is_some()
+        {
+            *gpu.atlas.borrow_mut() = None;
+            evicted = true;
+        }
+        if evicted {
+            if let Some(gpu) = &self.pipeline {
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 26]));
+            }
+            self.trim();
+        }
+        evicted
     }
 
     pub unsafe fn keep_frame(&mut self, hwnd: *mut c_void, old: &Self) {
@@ -755,6 +1776,7 @@ impl Renderer {
                 return false;
             }
         }
+        self.trim();
         self.pipeline = None;
         true
     }
@@ -962,16 +1984,37 @@ impl Renderer {
             params[30] = 0.;
             params[31] = 0.;
         }
-        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
-        gpu.ctx
-            .OMSetRenderTargets(Some(std::slice::from_ref(&gpu.target)), None);
-        gpu.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
-            Width: self.size[0],
-            Height: self.size[1],
-            MaxDepth: 1.,
-            ..Default::default()
-        }]));
-        gpu.ctx.PSSetShaderResources(0, Some(&self.layers.views));
+        let bg_key = self.compute_bg_key(&params);
+        let bg_cached_ready = self.bg_cache_ready(&bg_key);
+        let (avail_layers, avail_depths) = {
+            let pool = self.layers.pool.borrow();
+            (pool.available_layers, pool.available_depths)
+        };
+        let (color_need, mask_need) = required_layers_for_params(
+            &params,
+            self.layers.rich_snow,
+            self.layers.legacy,
+            self.layers.frozen_water,
+            avail_layers,
+            self.layers.any_depth(),
+        );
+        #[cfg(test)]
+        let depth_allowed = self.depth_enabled;
+        #[cfg(not(test))]
+        let depth_allowed = true;
+        let need_depths = if depth_allowed {
+            required_depths_for_params(&params, self.layers.multi_depth, avail_depths)
+        } else {
+            0
+        };
+        let need_layers = if bg_cached_ready {
+            mask_need
+        } else {
+            color_need | mask_need
+        };
+        #[cfg(test)]
+        self.ensure_resident_sync(&params);
+
         let selection = pack::depth_anchor_mix(params[11], self.layers.multi_depth);
         #[cfg(test)]
         let selection = selection.filter(|_| self.depth_enabled);
@@ -995,33 +2038,25 @@ impl Renderer {
             None
         };
         let contact_anchor = contact.map(|index| index as u8);
-        gpu.ctx.PSSetShaderResources(22, Some(&[view_a, view_b]));
-        let mut frame = [0f32; 48];
-        frame[44] = enable_depth as u8 as f32;
-        frame[45] = mix;
-        frame[46] = has_a as u8 as f32;
-        frame[47] = has_b as u8 as f32;
-        frame[39] = params[0]; // diffuse overcast light
-        frame[40] = params[1]; // wet-weather exposure
-        params[..2].copy_from_slice(&self.size);
-        params[3] = self.layers.exposure;
-        frame[36] = self.layers.views[pack::FIELD].is_some() as u8 as f32;
-        frame[37] = self.layers.views[pack::SKY].is_some() as u8 as f32;
-        frame[38] = self.layers.legacy as u8 as f32;
-        frame[..32].copy_from_slice(&params);
-        self.weather.distribution_v2 = self.layers.any_depth();
-        self.weather.leaf_size_v21 = self.layers.any_depth();
+
+        let any_depth = self.layers.any_depth();
         let clear_calibration = (0..4).find_map(|i| self.layers.depth_at(i));
+        let (cached_scale, cached_far_start) = {
+            let pool = self.layers.pool.borrow();
+            (pool.scene_scale, pool.scene_far_start)
+        };
+        self.weather.distribution_v2 = any_depth;
+        self.weather.leaf_size_v21 = any_depth;
         self.weather.scene_scale = clear_calibration
             .as_ref()
-            .map_or(1., |map| map.particle_scale());
+            .map_or(cached_scale, |map| map.particle_scale());
         self.weather.scene_far_start = clear_calibration
             .as_ref()
-            .map_or(30., |map| map.weather_far_start());
-        self.weather.spatial_distribution = self.layers.any_depth();
+            .map_or(cached_far_start, |map| map.weather_far_start());
+        self.weather.spatial_distribution = any_depth;
         #[cfg(test)]
         if let Some(enabled) = self.qa_spatial_override {
-            self.weather.spatial_distribution = enabled && self.layers.any_depth();
+            self.weather.spatial_distribution = enabled && any_depth;
         }
         self.weather.perceptual_density = if self.weather.spatial_distribution {
             1
@@ -1036,32 +2071,213 @@ impl Renderer {
                 0
             };
         }
+
+        let mut frame = [0f32; 48];
+        frame[44] = enable_depth as u8 as f32;
+        frame[45] = mix;
+        frame[46] = has_a as u8 as f32;
+        frame[47] = has_b as u8 as f32;
+        frame[39] = params[0]; // diffuse overcast light
+        frame[40] = params[1]; // wet-weather exposure
+        params[..2].copy_from_slice(&self.size);
+        params[3] = self.layers.exposure;
+        frame[..32].copy_from_slice(&params);
         frame[32..36].copy_from_slice(&self.weather.update_with_anchor_depth(
             &params,
             self.viewport,
             enabled_depth.as_deref(),
             contact_anchor,
             secondary_depth.as_deref(),
-            if self.layers.any_depth() && !enable_depth && params[11] > 0. {
+            if any_depth && !enable_depth && params[11] > 0. {
                 Some((params[11] / 0.05).clamp(0., 1.))
             } else {
                 None
             },
         ));
+        self.last_flash = frame[32];
         frame[41] = self.weather.glass_opacity();
         frame[42] = self.layers.rich_snow as u8 as f32;
-        frame[43] = self.layers.views[pack::SNOW_SKY].is_some() as u8 as f32;
+
+        let has_glass = self.has_glass_drops();
+        let need_atlas = needs_atlas(&params, has_glass);
+        let atlas_view = if need_atlas {
+            self.pipeline
+                .as_ref()
+                .ok_or_else(asleep)?
+                .atlas
+                .borrow()
+                .clone()
+        } else {
+            None
+        };
+
+        // Mark touched layers/depths in the shared pool for LRU cold eviction.
+        let (bind_views, has_field, has_sky, has_snow_sky) = {
+            let mut pool = self.layers.pool.borrow_mut();
+            pool.tick = pool.tick.wrapping_add(1);
+            let tick = pool.tick;
+            for i in 0..pack::PARTS {
+                if need_layers & (1u32 << i) != 0 && pool.views[i].is_some() {
+                    pool.last_used[i] = tick;
+                }
+            }
+            for d in 0..4 {
+                if need_depths & (1u8 << d) != 0 && pool.depth_views[d].is_some() {
+                    pool.depth_last_used[d] = tick;
+                }
+            }
+            let mut views = pool.views.clone();
+            views[pack::ATLAS] = atlas_view;
+            let hf = views[pack::FIELD].is_some();
+            let hs = views[pack::SKY].is_some();
+            let hss = views[pack::SNOW_SKY].is_some();
+            (views, hf, hs, hss)
+        };
+        frame[36] = has_field as u8 as f32;
+        frame[37] = has_sky as u8 as f32;
+        frame[38] = self.layers.legacy as u8 as f32;
+        frame[43] = has_snow_sky as u8 as f32;
+
+        // Legacy fully blended frames have no inactive color image to skip.
+        let full_mix = !self.layers.rich_snow && params[5..=9].iter().all(|&w| w != 0.);
+        let want_bg_cache =
+            !full_mix && self.should_use_bg_cache(color_need, has_glass) && timing.is_none();
+
+        // Update steady-state screen-resolution background cache (10-bit RGB) when it
+        // saves VRAM (multi-layer blends) or accelerates raindrop refraction.
+        let [w_u32, h_u32] = self.size.map(|n| n as u32);
+        let use_cached = {
+            let gpu = self.pipeline.as_mut().ok_or_else(asleep)?;
+            if gpu.bg_key == bg_key {
+                gpu.bg_stable_frames = gpu.bg_stable_frames.saturating_add(1);
+            } else {
+                gpu.bg_key = bg_key;
+                gpu.bg_stable_frames = 1;
+                if let Some(cache) = &mut gpu.bg_cache {
+                    cache.valid = false;
+                }
+            }
+            // missing_for() may have omitted every color layer because this
+            // cache was valid before Weather::update removed the last drop.
+            // Finish the frame from that same cache before retiring it.
+            let mut cached_now = bg_cached_ready;
+            if !bg_cached_ready && want_bg_cache && gpu.bg_stable_frames >= 3 {
+                // Populate the 10-bit RGB background cache with a single bgPS pass.
+                let needs_alloc = gpu
+                    .bg_cache
+                    .as_ref()
+                    .is_none_or(|c| c.size != [w_u32, h_u32]);
+                if needs_alloc {
+                    gpu.bg_cache = None;
+                    let mut tex = None;
+                    if gpu
+                        .device
+                        .CreateTexture2D(
+                            &D3D11_TEXTURE2D_DESC {
+                                Width: w_u32,
+                                Height: h_u32,
+                                MipLevels: 1,
+                                ArraySize: 1,
+                                Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                                SampleDesc: DXGI_SAMPLE_DESC {
+                                    Count: 1,
+                                    Quality: 0,
+                                },
+                                Usage: D3D11_USAGE_DEFAULT,
+                                BindFlags: (D3D11_BIND_RENDER_TARGET.0
+                                    | D3D11_BIND_SHADER_RESOURCE.0)
+                                    as _,
+                                ..Default::default()
+                            },
+                            None,
+                            Some(&mut tex),
+                        )
+                        .is_ok()
+                        && let Some(tex) = tex
+                    {
+                        let mut rtv = None;
+                        let mut srv = None;
+                        if gpu
+                            .device
+                            .CreateRenderTargetView(&tex, None, Some(&mut rtv))
+                            .is_ok()
+                            && gpu
+                                .device
+                                .CreateShaderResourceView(&tex, None, Some(&mut srv))
+                                .is_ok()
+                            && let (Some(rtv), Some(srv)) = (rtv, srv)
+                        {
+                            gpu.bg_cache = Some(BgCache {
+                                key: BgKey::default(),
+                                size: [w_u32, h_u32],
+                                valid: false,
+                                rtv,
+                                srv,
+                            });
+                        }
+                    }
+                }
+                if let Some(cache) = &mut gpu.bg_cache {
+                    gpu.ctx.PSSetShaderResources(25, Some(&[None]));
+                    gpu.ctx.PSSetShaderResources(0, Some(&bind_views));
+                    gpu.ctx
+                        .UpdateSubresource(&gpu.constants, 0, None, frame.as_ptr().cast(), 0, 0);
+                    gpu.ctx
+                        .OMSetRenderTargets(Some(&[Some(cache.rtv.clone())]), None);
+                    gpu.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                        Width: self.size[0],
+                        Height: self.size[1],
+                        MaxDepth: 1.,
+                        ..Default::default()
+                    }]));
+                    gpu.ctx.VSSetShader(&gpu.vs, None);
+                    gpu.ctx.PSSetShader(&gpu.bg_ps, None);
+                    gpu.ctx.OMSetBlendState(None, None, u32::MAX);
+                    gpu.ctx.Draw(3, 0);
+                    cache.key = bg_key;
+                    cache.valid = true;
+                    cached_now = true;
+                }
+            } else if !bg_cached_ready && !want_bg_cache {
+                gpu.bg_cache = None;
+            }
+            cached_now
+        };
+
+        let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
+        gpu.ctx
+            .OMSetRenderTargets(Some(std::slice::from_ref(&gpu.target)), None);
+        gpu.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            Width: self.size[0],
+            Height: self.size[1],
+            MaxDepth: 1.,
+            ..Default::default()
+        }]));
+        gpu.ctx.PSSetShaderResources(0, Some(&bind_views));
+        gpu.ctx.PSSetShaderResources(22, Some(&[view_a, view_b]));
+        if use_cached && let Some(cache) = &gpu.bg_cache {
+            gpu.ctx
+                .PSSetShaderResources(25, Some(&[Some(cache.srv.clone())]));
+        } else {
+            gpu.ctx.PSSetShaderResources(25, Some(&[None]));
+        }
         if let Some((q, start, _)) = timing {
             gpu.ctx.Begin(q);
             gpu.ctx.End(start);
         }
         gpu.ctx
             .UpdateSubresource(&gpu.constants, 0, None, frame.as_ptr().cast(), 0, 0);
-        // Legacy fully blended frames have no inactive color image to skip.
-        let full_mix = !self.layers.rich_snow && params[5..=9].iter().all(|&w| w != 0.);
         gpu.ctx.VSSetShader(&gpu.vs, None);
-        gpu.ctx
-            .PSSetShader(if full_mix { &gpu.full_mix_ps } else { &gpu.ps }, None);
+        gpu.ctx.PSSetShader(
+            if use_cached {
+                &gpu.ps_cached
+            } else if full_mix {
+                &gpu.full_mix_ps
+            } else {
+                &gpu.ps
+            },
+            None,
+        );
         gpu.ctx.OMSetBlendState(None, None, u32::MAX);
         gpu.ctx.Draw(3, 0);
         let accent = if sample && frame[32] < 0.01 {
@@ -1079,7 +2295,9 @@ impl Renderer {
                 .resize(count.div_ceil(2048) * 2048, [0.; 8]);
             gpu.ctx.VSSetShader(&gpu.sprite_vs, None);
             gpu.ctx.PSSetShader(
-                if full_mix {
+                if use_cached {
+                    &gpu.sprite_ps_cached
+                } else if full_mix {
                     &gpu.full_mix_sprite_ps
                 } else {
                     &gpu.sprite_ps
@@ -1157,6 +2375,10 @@ impl Renderer {
             gpu.ctx.PSSetShaderResources(24, Some(&[None]));
         }
         gpu.chain.Present(0, DXGI_PRESENT(0)).ok()?;
+        gpu.ctx.PSSetShaderResources(25, Some(&[None]));
+        if use_cached && !want_bg_cache {
+            self.pipeline.as_mut().unwrap().bg_cache = None;
+        }
         self.still = None;
         Ok(accent)
     }
@@ -1167,8 +2389,533 @@ impl Drop for Pipeline {
         unsafe {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 25]));
+                .PSSetShaderResources(0, Some(&[const { None }; 26]));
         }
+    }
+}
+
+#[cfg(test)]
+unsafe fn sample_background(r: &Renderer, srv: ID3D11ShaderResourceView) -> Vec<u8> {
+    let [w, h] = r.size;
+    // Render pure background via bgPS (no weather particles) 1:1 on a 16:9 viewport.
+    let gpu = r.pipeline.as_ref().unwrap();
+    let mut frame = [0f32; 48];
+    frame[0] = w as f32;
+    frame[1] = h as f32;
+    frame[3] = 1.0; // exposure
+    frame[4] = 1.0; // pure summer
+    frame[42] = 1.0; // richSnow
+    gpu.ctx
+        .OMSetRenderTargets(Some(std::slice::from_ref(&gpu.target)), None);
+    gpu.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+        Width: w as f32,
+        Height: h as f32,
+        MaxDepth: 1.,
+        ..Default::default()
+    }]));
+    gpu.ctx
+        .UpdateSubresource(&gpu.constants, 0, None, frame.as_ptr().cast(), 0, 0);
+    gpu.ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+    gpu.ctx.VSSetShader(&gpu.vs, None);
+    gpu.ctx.PSSetShader(&gpu.bg_ps, None);
+    gpu.ctx.OMSetBlendState(None, None, u32::MAX);
+    gpu.ctx.Draw(3, 0);
+    r.capture_rgba8().unwrap()
+}
+
+#[cfg(test)]
+fn rgb_error(src: &[u8], decoded: &[u8]) -> (f64, u8) {
+    assert_eq!(src.len(), decoded.len());
+    let mut sum = 0u64;
+    let mut max = 0;
+    for (a, b) in src.chunks_exact(4).zip(decoded.chunks_exact(4)) {
+        for i in 0..3 {
+            let error = a[i].abs_diff(b[i]);
+            max = max.max(error);
+            sum += u64::from(error).pow(2);
+        }
+    }
+    let mse = sum as f64 / (src.len() / 4 * 3) as f64;
+    (10. * (255. * 255. / mse).log10(), max)
+}
+
+#[test]
+fn bc7_and_bc4_gpu_compression_quality() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let (w, h) = (768u32, 432u32);
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let r = Renderer::new(hwnd, w, h).unwrap();
+
+        // Build a challenging color pattern: smooth sky gradient, solid color bands,
+        // warm sunset tones, and crisp high-frequency foliage edges.
+        let mut src = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let (cr, cg, cb) = if y < 128 {
+                    // Solid color blocks testing exact 0-error path (including odd/even mix & 0/255).
+                    match x / 128 {
+                        0 => (100u8, 101u8, 100u8),
+                        1 => (0, 128, 255),
+                        2 => (255, 254, 253),
+                        _ => (42, 73, 119),
+                    }
+                } else if y < 320 {
+                    // Smooth sunset/sky gradient (sensitive to banding).
+                    let u = x as f32 / (w - 1) as f32;
+                    let v = (y - 128) as f32 / 191.0;
+                    (
+                        (40. + 210. * u * (1. - v * 0.4)).round() as u8,
+                        (70. + 130. * (1. - v) + 40. * u).round() as u8,
+                        (180. - 110. * u + 60. * (1. - v)).round() as u8,
+                    )
+                } else {
+                    // High-contrast organic pattern.
+                    let s = (x as f32 * 0.17).sin() * (y as f32 * 0.13).cos() * 0.5 + 0.5;
+                    let edge = if ((x + y) / 7) % 2 == 0 { 1.0 } else { 0.35 };
+                    (
+                        (30. + 190. * s * edge).round() as u8,
+                        (50. + 170. * (1. - s * 0.6) * edge).round() as u8,
+                        (40. + 150. * edge).round() as u8,
+                    )
+                };
+                src[i] = cr;
+                src[i + 1] = cg;
+                src[i + 2] = cb;
+                src[i + 3] = 255;
+            }
+        }
+
+        let bc7_srv = r.compress_blocks(w, h, &src, false).unwrap().unwrap();
+        // Verify the created resource is genuinely DXGI_FORMAT_BC7_UNORM.
+        let res = bc7_srv.GetResource().unwrap();
+        let tex: ID3D11Texture2D = windows::core::Interface::cast(&res).unwrap();
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut desc);
+        assert_eq!(desc.Format, DXGI_FORMAT_BC7_UNORM);
+        let decoded = sample_background(&r, bc7_srv);
+        let (psnr, max) = rgb_error(&src, &decoded);
+        let (_, solid) = rgb_error(
+            &src[..128 * w as usize * 4],
+            &decoded[..128 * w as usize * 4],
+        );
+        println!(
+            "BC7 solids, gradients and high-frequency edges: {psnr:.2} dB, max {max}, solid {solid}"
+        );
+        assert!(psnr >= 40. && solid <= 1);
+
+        // Verify BC4 format creation on sky mask (solid 0, solid 255, and smooth silhouette).
+        let mut mask = vec![0u8; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                mask[(y * w + x) as usize] = if y < 96 {
+                    255
+                } else if y > 192 {
+                    0
+                } else {
+                    (((192 - y) as f32 / 96.0) * 255.0).round() as u8
+                };
+            }
+        }
+        let t4 = std::time::Instant::now();
+        let bc4_srv = r.compress_blocks(w, h, &mask, true).unwrap().unwrap();
+        let bc4_ms = t4.elapsed().as_secs_f64() * 1000.0;
+        let bc4_res = bc4_srv.GetResource().unwrap();
+        let bc4_tex: ID3D11Texture2D = windows::core::Interface::cast(&bc4_res).unwrap();
+        let mut bc4_desc = D3D11_TEXTURE2D_DESC::default();
+        bc4_tex.GetDesc(&mut bc4_desc);
+        assert_eq!(bc4_desc.Format, DXGI_FORMAT_BC4_UNORM);
+        println!("BC4 GPU test: format=BC4_UNORM, CPU submit={bc4_ms:.2}ms");
+
+        let red = sample_background(&r, bc4_srv);
+        assert!(
+            red.chunks_exact(4)
+                .zip(mask)
+                .all(|(px, m)| px[0].abs_diff(m) <= 1)
+        );
+        drop(r);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+#[ignore = "Real 4K D3D11 image comparison with uncompressed reference textures"]
+fn real_bc7_quality() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            3840,
+            2160,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let r = Renderer::new(hwnd, 3840, 2160).unwrap();
+        for (bytes, indexes) in [
+            (pack::BUILTIN, &[0][..]),
+            (pack::ALPINE_MEADOW, &[0, 18, 4][..]),
+            (pack::LIGHTHOUSE, &[0][..]),
+        ] {
+            let (manifest, layers) = pack::parse(bytes).unwrap();
+            for &index in indexes {
+                let (w, h, src) = pack::decode(layers[index], false).unwrap();
+                let direct =
+                    sample_background(&r, r.texture(w, h, &src, false, false).unwrap().unwrap());
+                let start = std::time::Instant::now();
+                let view = r.compress_blocks(w, h, &src, false).unwrap().unwrap();
+                let submit = start.elapsed();
+                let decoded = sample_background(&r, view);
+                let (psnr, max) = rgb_error(&direct, &decoded);
+                println!(
+                    "{} {index}: PSNR {psnr:.2} dB, max {max}/255, CPU submit {submit:?}",
+                    manifest.id
+                );
+                assert!(psnr >= 40.);
+            }
+        }
+        drop(r);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn active_set_residency_eviction_and_bg_cache() {
+    use crate::model::{Config, Scene, Simulation};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let (w, h) = (640u32, 360u32);
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let mut r = Renderer::new(hwnd, w, h).unwrap();
+        let cfg = Config::default();
+        // Fixed clear summer preset: only summer(0) should be loaded initially!
+        let clear_summer = Scene::preset(5); // 盛夏晴空
+        let (outer, primary) = pack::parse(pack::BUILTIN).unwrap();
+        let meta = SceneMeta::new(pack::BUILTIN, &outer, false);
+        let backing = pack::SceneBacking::build(
+            pack::BUILTIN,
+            pack::BUILTIN,
+            &outer,
+            &primary,
+            pack::BackingData::Static(pack::BUILTIN),
+        );
+        let (init_l, init_d) = initial_masks_for_scene(
+            &clear_summer,
+            &cfg,
+            &meta,
+            outer.format,
+            backing.available_layers(),
+            backing.available_depths(),
+        );
+        assert!(
+            init_l.count_ones() <= 2,
+            "expected <= 2 layers for clear summer, got mask {init_l:#x}"
+        );
+        assert_eq!(
+            init_l & (1 << pack::FIELD),
+            0,
+            "richSnow must never load FIELD"
+        );
+
+        r.layers = r
+            .prepare_layers_masked(
+                pack::BUILTIN,
+                pack::BackingData::Static(pack::BUILTIN),
+                false,
+                init_l,
+                init_d,
+                |_, _, _, _| {},
+            )
+            .unwrap();
+        assert_eq!(
+            r.layers.resident_layers_mask().count_ones(),
+            init_l.count_ones()
+        );
+
+        // Draw clear summer -> still only 1-2 layers resident.
+        let mut sim = Simulation::default();
+        sim.tick(&clear_summer, &cfg, 0.);
+        let mut p_summer = sim.params;
+        p_summer[22] = -1.;
+        r.draw(p_summer, false).unwrap();
+        assert!(r.layers.resident_layers_mask().count_ones() <= 2);
+
+        // Switch to winter blizzard: draw auto-loads required snow layers on demand.
+        let blizzard = Scene::preset(16);
+        let mut sim_snow = Simulation::default();
+        sim_snow.tick(&blizzard, &cfg, 0.);
+        let mut p_snow = sim_snow.params;
+        p_snow[22] = -1.;
+        r.draw(p_snow, false).unwrap();
+        let after_snow = r.layers.resident_layers_mask();
+        assert!(after_snow.count_ones() > init_l.count_ones());
+
+        // Draw steady-state multi-layer frames to populate 3A BgCache, verify exact parity.
+        let mut p_blend = [0f32; 32];
+        p_blend[4] = 0.4;
+        p_blend[5] = 0.6; // summer + spring blend (2 BC7 layers > 640x360 R10G10B10A2!)
+        p_blend[8] = 0.35; // dusk without stars or sunny dust motes
+        p_blend[12] = 3.; // overcast kind so no sunny dust or stars
+        p_blend[22] = -1.;
+        r.reset_weather_for_scene();
+        r.draw(p_blend, false).unwrap(); // frame 1 (direct)
+        let direct_frame = r.capture_rgba8().unwrap();
+        r.draw(p_blend, false).unwrap(); // frame 2 (direct)
+        r.draw(p_blend, false).unwrap(); // frame 3 (populates & renders via BgCache!)
+        let cached_frame = r.capture_rgba8().unwrap();
+        assert!(
+            r.bg_cache_ready(&r.compute_bg_key(&p_blend)),
+            "BgCache should be active after 3 steady multi-layer frames"
+        );
+        let max_diff = direct_frame
+            .iter()
+            .zip(&cached_frame)
+            .map(|(&a, &b)| (a as i32 - b as i32).abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "BgCache output diverged from direct render: max_diff={max_diff}"
+        );
+
+        // Advance back to clear summer and run cold eviction: snow layers must be freed.
+        for _ in 0..10 {
+            r.draw(p_summer, false).unwrap();
+        }
+        let (kl, kd, ka) = r.active_keep_masks(&p_summer);
+        assert!(r.evict_cold(kl, kd, ka, 2));
+        assert_eq!(
+            r.layers.resident_layers_mask(),
+            kl,
+            "cold eviction should leave only active clear-summer layers"
+        );
+
+        // After a shower, the cached background may be the only copy left
+        // when the last droplet disappears. Test the real async loading path.
+        let streamer = crate::scene_loader::LayerStreamer::new();
+        let mut wet = p_summer;
+        wet[15] = 0.1;
+        let wait = |r: &mut Renderer, p: &[f32; 32]| {
+            let start = std::time::Instant::now();
+            while r.request_missing(p, &streamer) {
+                if let Ok(ev) = streamer.poll() {
+                    assert_eq!(ev.pool_id, r.layers.pool_id());
+                    r.upload_part(ev.part.unwrap()).unwrap();
+                }
+                assert!(start.elapsed().as_secs() < 15);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        };
+        wait(&mut r, &wet);
+        for n in 0..12 {
+            wet[2] = n as f32 / 60.;
+            r.draw(wet, false).unwrap();
+        }
+        assert!(r.has_glass_drops());
+        assert!(r.bg_cache_ready(&r.compute_bg_key(&wet)));
+        let (kl, kd, ka) = r.active_keep_masks(&wet);
+        assert!(r.evict_cold(kl, kd, ka, 2));
+        assert_eq!(r.layers.resident_layers_mask() & 1, 0);
+        wet[15] = 0.05;
+        wet[2] += 1. / 60.;
+        assert_eq!(r.missing_for(&wet), (0, 0));
+        r.draw(wet, false).unwrap();
+        assert!(!r.has_glass_drops());
+        let held = r.capture_rgba8().unwrap();
+        assert_ne!(r.missing_for(&wet).0 & 1, 0);
+        wait(&mut r, &wet);
+        r.draw(wet, false).unwrap();
+        let restored = r.capture_rgba8().unwrap();
+        let (psnr, _) = rgb_error(&held, &restored);
+        assert!(psnr > 40., "background disappeared on last drop: {psnr} dB");
+
+        drop(r);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+#[ignore = "Live 3440x1440 alpine-meadow memory and VRAM benchmark across active/evicted/sleep states"]
+fn benchmark_active_and_sleep_memory() {
+    use crate::model::{Config, Scene, Simulation};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let sample_mem = |label: &str| {
+        let pid = std::process::id();
+        let cmd = format!(
+            "$p = Get-CimInstance Win32_PerfFormattedData_PerfProc_Process | Where-Object {{ $_.IDProcess -eq {pid} }}; \
+             $g = Get-CimInstance Win32_PerfFormattedData_GPUPerformanceCounters_GPUProcessMemory -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -like 'pid_{pid}_*' }} | Select-Object -First 1; \
+             \"BENCH {label}: WSPriv=$([math]::Round($p.WorkingSetPrivate/1MB,1))MB Commit=$([math]::Round($p.PageFileBytes/1MB,1))MB GPU_Ded=$([math]::Round($g.DedicatedUsage/1MB,1))MB GPU_Shared=$([math]::Round($g.SharedUsage/1MB,1))MB\""
+        );
+        if let Ok(out) = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &cmd])
+            .output()
+        {
+            print!("{}", String::from_utf8_lossy(&out.stdout));
+        }
+    };
+    unsafe {
+        let (w, h) = (3440u32, 1440u32);
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let mut r = Renderer::new(hwnd, w, h).unwrap();
+        let path = std::path::PathBuf::from("assets/scenes/alpine-meadow.atmos");
+        let bytes = std::fs::read(&path).unwrap();
+        let meta_fs = std::fs::metadata(&path).unwrap();
+        let backing_data = pack::BackingData::File {
+            path: path.clone(),
+            len: meta_fs.len(),
+            modified: meta_fs.modified().ok(),
+        };
+        let cfg = Config::default();
+        // Test automatic visible idle and the real wake predicate, not just manual parking.
+        let clear = Scene::preset(5);
+        let (layers, thumbs) =
+            crate::ui::prepare_scene_for_cfg(&r, &bytes, backing_data.clone(), &clear, &cfg, false)
+                .unwrap();
+        r.layers = layers;
+        drop(bytes);
+        let mut state = crate::StaticState::default();
+        let mut sim = Simulation::default();
+        let start = std::time::Instant::now();
+        for n in 0..=301 {
+            sim.tick(&clear, &cfg, 1. / 60.);
+            let mut p = sim.params;
+            p[2] = sim.elapsed as f32;
+            p[22] = -1.;
+            r.draw(p, false).unwrap();
+            let now = start + std::time::Duration::from_secs_f64(n as f64 / 60.);
+            assert_eq!(
+                state.ready(now, &clear, &sim, r.is_frame_static()),
+                n == 301
+            );
+            let next = start + std::time::Duration::from_secs_f64((n + 1) as f64 / 60.);
+            std::thread::sleep(next.saturating_duration_since(std::time::Instant::now()));
+        }
+        state.snapshot = sim.params;
+        r.park_scene();
+        assert!(r.sleep(hwnd));
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(state.unchanged(&clear, &sim, &cfg, None));
+            assert_eq!(r.device_key(), 0);
+        }
+        sample_mem("static_clear_early");
+        // Allow the idle graphics runtime to unload. Read the BGR frame
+        // and resample; do not force the process working set out of RAM.
+        for _ in 0..10 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            assert!(state.unchanged(&clear, &sim, &cfg, None));
+            assert_eq!(r.device_key(), 0);
+        }
+        assert_eq!(r.still.as_ref().unwrap().rgba().len(), (w * h * 4) as usize);
+        sample_mem("static_clear_after_13s");
+        assert!(!state.unchanged(&Scene::preset(6), &sim, &cfg, None));
+        drop(thumbs);
+        r.wake(hwnd, None).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        // Summer clouds on alpine-meadow.
+        let cloudy_summer = Scene::preset(6);
+        let (layers, _thumbs) =
+            crate::ui::prepare_scene_for_cfg(&r, &bytes, backing_data, &cloudy_summer, &cfg, false)
+                .unwrap();
+        drop(bytes); // File backing holds < 1 KiB, not 46 MB!
+        r.layers = layers;
+        let mut sim = Simulation::default();
+        sim.tick(&cloudy_summer, &cfg, 0.);
+        let mut p = sim.params;
+        p[22] = -1.;
+        for i in 0..120 {
+            p[2] = i as f32 / 60.;
+            r.draw(p, false).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        r.trim();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        println!(
+            "active cloudy-summer resident layers = {}",
+            r.layers.resident_layers_mask().count_ones()
+        );
+        sample_mem("active_cloudy_summer");
+
+        // Switch to blizzard (snow + depth), then evict cold summer layers.
+        let blizzard = Scene::preset(16);
+        let mut sim_snow = Simulation::default();
+        sim_snow.tick(&blizzard, &cfg, 0.);
+        let mut ps = sim_snow.params;
+        ps[22] = -1.;
+        for i in 0..120 {
+            ps[2] = i as f32 / 60.;
+            r.draw(ps, false).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let (kl, kd, ka) = r.active_keep_masks(&ps);
+        r.evict_cold(kl, kd, ka, 2);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        println!(
+            "active blizzard resident layers = {}",
+            r.layers.resident_layers_mask().count_ones()
+        );
+        sample_mem("active_blizzard");
+
+        // Enter static sleep (park_scene + sleep into AtmosphereStill).
+        r.park_scene();
+        assert!(r.sleep(hwnd));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        sample_mem("static_sleep_still");
+        std::thread::sleep(std::time::Duration::from_secs(12));
+        sample_mem("static_sleep_after_12s");
+
+        drop(r);
+        DestroyWindow(hwnd);
     }
 }
 
@@ -1355,7 +3102,9 @@ fn rendered_formal_depth_particles() {
             // An actual renderer created from the formal format4 built-in, no standalone shader.
             r.layers = r.prepare_layers(&legacy_format4, |_, _, _, _| {}).unwrap();
             assert!(
-                r.layers.rich_snow && r.layers.depth.is_some() && r.layers.depth_view.is_some()
+                r.layers.rich_snow
+                    && r.layers.depth.is_some()
+                    && r.layers.depth_view_at(0).is_some()
             );
             let mut hits = 0;
             for mode in ["spring", "autumn", "rain", "snow"] {
@@ -1450,7 +3199,7 @@ fn rendered_formal_depth_particles() {
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
-            assert!(r.layers.depth.is_none() && r.layers.depth_view.is_none());
+            assert!(r.layers.depth.is_none() && r.layers.depth_view_at(0).is_none());
             r.draw(crate::depth_demo_params("autumn", 0.), false)
                 .unwrap();
             assert!(r.weather.depths.is_empty() && r.depth_stats() == (0, 0, 0));
@@ -1696,7 +3445,9 @@ fn rendered_real_snow_anchor_presets() {
             r.layers = r
                 .prepare_layers(&pack::legacy_lighthouse_format4(), |_, _, _, _| {})
                 .unwrap();
-            assert!(!r.layers.multi_depth && r.layers.snow_depth_views.iter().all(Option::is_none));
+            assert!(
+                !r.layers.multi_depth && (1..4).all(|i| r.layers.depth_view_at(i).is_none())
+            );
             let mut sim = Simulation::default();
             sim.tick(&Scene::preset(16), &cfg, 0.);
             r.draw(sim.params, false).unwrap();
@@ -1709,7 +3460,9 @@ fn rendered_real_snow_anchor_presets() {
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
-            assert!(!r.layers.any_depth() && r.layers.snow_depth_views.iter().all(Option::is_none));
+            assert!(
+                !r.layers.any_depth() && (1..4).all(|i| r.layers.depth_view_at(i).is_none())
+            );
             // The 2D mountain has twelve authored winter backgrounds but no geometry.
             let mut frames = std::collections::HashSet::new();
             for light in ["day", "cloud", "night"] {
@@ -2833,7 +4586,11 @@ fn runtime_freeze_reclaim_probe() {
     use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     unsafe {
-        for (grace, manual, system) in [(30, true, false), (60, false, true), (120, false, false)] {
+        for (grace, manual, system) in [
+            (crate::GRACE_PAUSED, true, false),
+            (crate::GRACE_SUSPENDED, false, true),
+            (crate::GRACE_OCCLUDED, false, false),
+        ] {
             let (w, h) = (3440u32, 1440u32);
             let window = |w, h| {
                 CreateWindowExW(
@@ -2967,9 +4724,12 @@ fn runtime_freeze_reclaim_probe() {
                 device: screen.gpu.device_key(),
                 id: "lighthouse-coast".into(),
                 frozen_water: false,
-                session: worker.start(crate::scene_loader::Request::Package(
-                    "lighthouse-coast".into(),
-                )),
+                session: worker.start(crate::scene_loader::Request::PackageFor {
+                    id: "lighthouse-coast".into(),
+                    frozen: false,
+                    scene: Box::new(crate::Scene::preset(13)),
+                    cfg: Box::default(),
+                }),
                 source: None,
                 builder: None,
             };

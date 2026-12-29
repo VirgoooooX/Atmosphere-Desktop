@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=assets/Atmosphere.ico");
     println!("cargo:rerun-if-changed=src/scene.hlsl");
+    println!("cargo:rerun-if-changed=src/bc_compress.hlsl");
     println!("cargo:rerun-if-env-changed=FXC");
     let sdk_tool = |name: &str| {
         let root =
@@ -53,7 +54,7 @@ fn main() {
     let compiler = env::var_os("FXC")
         .map(PathBuf::from)
         .unwrap_or_else(|| sdk_tool("fxc.exe"));
-    for stage in ["vs", "ps", "spriteVS", "spritePS", "previewPS"] {
+    for stage in ["vs", "ps", "spriteVS", "spritePS", "previewPS", "bgPS"] {
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(stage);
         assert!(
             Command::new(&compiler)
@@ -98,6 +99,51 @@ fn main() {
                 ])
                 .arg(out)
                 .arg("src/scene.hlsl")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    // Cached-background variants sample pre-composited screen-res RGB from t25.
+    for stage in ["ps", "spritePS"] {
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{stage}-cached"));
+        assert!(
+            Command::new(&compiler)
+                .args([
+                    "/nologo",
+                    "/O3",
+                    "/Qstrip_reflect",
+                    "/D",
+                    "ATMOSPHERE_CACHED_BG=1",
+                    "/E",
+                    stage,
+                    "/T",
+                    "ps_5_0",
+                    "/Fo"
+                ])
+                .arg(out)
+                .arg("src/scene.hlsl")
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    for stage in ["bc7CS", "bc4CS"] {
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(stage);
+        assert!(
+            Command::new(&compiler)
+                .args([
+                    "/nologo",
+                    "/O3",
+                    "/Qstrip_reflect",
+                    "/E",
+                    stage,
+                    "/T",
+                    "cs_5_0",
+                    "/Fo"
+                ])
+                .arg(out)
+                .arg("src/bc_compress.hlsl")
                 .status()
                 .unwrap()
                 .success()

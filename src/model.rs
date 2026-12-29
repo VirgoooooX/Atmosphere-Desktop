@@ -732,6 +732,10 @@ impl Simulation {
         }
     }
 
+    pub fn is_settled(&self) -> bool {
+        self.initialized && self.fade_age >= 1.8 && self.snow_age >= 2.
+    }
+
     pub fn tick(&mut self, scene: &Scene, cfg: &Config, dt: f32) {
         self.tick_for(scene, cfg, None, dt);
     }

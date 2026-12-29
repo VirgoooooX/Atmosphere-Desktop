@@ -49,7 +49,7 @@ const DWMWA_BORDER_COLOR: u32 = 34;
 struct ScreenInfo {
     name: String,
     layer: usize,
-    image: Rc<[Thumbnail]>,
+    image: Thumbnails,
     reason: String,
     w: i32,
     h: i32,
@@ -315,7 +315,21 @@ fn apply_dwm_style(h: HWND) {
     }
 }
 
-pub type PreparedScene = (gpu::Layers, Rc<[Thumbnail]>);
+pub type Thumbnails = Rc<[Option<Thumbnail>]>;
+pub type PreparedScene = (gpu::Layers, Thumbnails);
+
+// Preserve texture slots even if only part of the scene was decoded.
+fn thumbnail(thumbs: &[Option<Thumbnail>], role: usize) -> Option<&Thumbnail> {
+    let get = |i: usize| thumbs.get(i).and_then(Option::as_ref);
+    get(role)
+        .or_else(|| match role {
+            4 => [12, 13, 10, 11, 14, 15, 16, 17].into_iter().find_map(get),
+            6 => get(20),
+            3 => get(19),
+            _ => None,
+        })
+        .or_else(|| thumbs.iter().flatten().next())
+}
 
 pub unsafe fn prepare_scene(gpu: &gpu::Renderer, bytes: &[u8]) -> Result<PreparedScene, String> {
     prepare_scene_variant(gpu, bytes, false)
@@ -325,13 +339,69 @@ pub unsafe fn prepare_scene_variant(
     bytes: &[u8],
     frozen: bool,
 ) -> Result<PreparedScene, String> {
-    let mut thumbs = Vec::with_capacity(7);
+    let mut thumbs: Vec<_> = (0..pack::PARTS).map(|_| None).collect();
     let layers = gpu.prepare_layers_variant(bytes, frozen, |i, w, h, rgba| {
-        if i < 7 {
-            thumbs.push(Thumbnail::sample(w, h, rgba));
+        if pack::is_color_layer(i) {
+            thumbs[i] = Some(Thumbnail::sample(w, h, rgba));
         }
     })?;
     Ok((layers, thumbs.into()))
+}
+pub unsafe fn prepare_scene_for_cfg(
+    gpu: &gpu::Renderer,
+    bytes: &[u8],
+    backing_data: pack::BackingData,
+    scene: &Scene,
+    cfg: &Config,
+    frozen: bool,
+) -> Result<PreparedScene, String> {
+    let (outer, primary) = pack::parse(bytes)?;
+    let ice = if frozen {
+        pack::frozen_package(bytes, &outer)
+    } else {
+        None
+    };
+    let meta = gpu::SceneMeta::new(bytes, &outer, ice.is_some());
+    let (selected, m, layers) = if let Some(ice) = ice {
+        let (m, layers) = pack::parse(ice)?;
+        (ice, m, layers)
+    } else {
+        (bytes, outer, primary)
+    };
+    let backing = pack::SceneBacking::build(bytes, selected, &m, &layers, backing_data.clone());
+    let (layer_mask, depth_mask) = gpu::initial_masks_for_scene(
+        scene,
+        cfg,
+        &meta,
+        m.format,
+        backing.available_layers(),
+        backing.available_depths(),
+    );
+    let mut thumbs: Vec<_> = (0..pack::PARTS).map(|_| None).collect();
+    let layers = gpu.prepare_layers_masked(
+        bytes,
+        backing_data,
+        frozen,
+        layer_mask,
+        depth_mask,
+        |i, w, h, rgba| {
+            if pack::is_color_layer(i) {
+                thumbs[i] = Some(Thumbnail::sample(w, h, rgba));
+            }
+        },
+    )?;
+    Ok((layers, thumbs.into()))
+}
+
+#[test]
+fn sparse_thumbnails_keep_their_layer_roles() {
+    let mut slots: Vec<_> = (0..pack::PARTS).map(|_| None).collect();
+    for i in [1, 3, 6, 14] {
+        slots[i] = Some(Thumbnail::sample(1, 1, &[i as u8, 0, 0, 255]));
+    }
+    for (role, i) in [(1, 1), (3, 3), (6, 6), (4, 14)] {
+        assert!(thumbnail(&slots, role) == slots[i].as_ref());
+    }
 }
 
 fn thumbnail_layer(sc: &Scene) -> usize {
@@ -391,7 +461,7 @@ enum UploadPacket {
     },
     Finish {
         depth: gpu::DepthMaps,
-        thumbs: Rc<[Thumbnail]>,
+        thumbs: Thumbnails,
         next: usize,
     },
 }
@@ -433,10 +503,12 @@ impl ActiveLoad {
                     exposure,
                     name,
                     source,
+                    backing,
                 }) => {
                     for t in &mut self.targets {
                         let mut building = gpu::SceneUpload::new(format, exposure, name.clone());
                         building.bind_meta(source.meta().ok_or("场景来源元数据缺失")?);
+                        building.bind_backing(backing.clone());
                         t.builder = Some(building);
                         t.ready = None
                     }
@@ -602,7 +674,7 @@ pub struct Panel {
     pub updater: crate::update::Updater,
     page: u8,
     pane: ScenePane,
-    thumbs: Rc<[Thumbnail]>,
+    thumbs: Thumbnails,
     first_frame: Option<Canvas>,
     preview_pending: bool,
     dpi: i32,
@@ -1237,12 +1309,19 @@ impl Panel {
             self.preview_pending = true;
         }
     }
-    pub fn start_restore(&self, id: String) -> loader::Session {
-        self.start_restore_variant(id, false)
-    }
-    pub fn start_restore_variant(&self, id: String, frozen: bool) -> loader::Session {
-        self.worker
-            .start(loader::Request::PackageVariant(id, frozen))
+    pub fn start_restore_for(
+        &self,
+        id: String,
+        frozen: bool,
+        scene: Scene,
+        cfg: Config,
+    ) -> loader::Session {
+        self.worker.start(loader::Request::PackageFor {
+            id,
+            frozen,
+            scene: Box::new(scene),
+            cfg: Box::new(cfg),
+        })
     }
     pub fn draft_layers(&self) -> Option<&gpu::Layers> {
         self.prepared_preview.as_ref().map(|p| &p.0)
@@ -1288,7 +1367,11 @@ impl Panel {
         self.pending_load = Some(ActiveLoad::new(
             &self.worker,
             LoadKind::Variant,
-            loader::Request::Exact(source.with_frozen(desired)),
+            loader::Request::ExactFor {
+                source: source.with_frozen(desired),
+                scene: Box::new(draft.scene.clone()),
+                cfg: Box::new(Config::default()),
+            },
             vec![LoadTarget::new(self.index, screen)],
         ));
         self.invalidate();
@@ -1304,6 +1387,12 @@ impl Panel {
     pub fn preview_waiting(&self) -> bool {
         self.candidate.is_some() && self.prepared_preview.is_none()
     }
+    pub unsafe fn stream_failed(&mut self, screen: &Screen, error: &str) {
+        self.cancel_draft();
+        self.refresh(screen);
+        self.notify(&format!("场景资源加载失败：{error}"));
+    }
+
     fn cancel_draft(&mut self) {
         self.pending_load = None;
         self.prepared_preview = None;
@@ -1334,9 +1423,18 @@ impl Panel {
         };
         let fixed_ice = scene.mode == 2 && scene.season == 4 && scene.frozen_water;
         let req = if let Some(data) = &imported {
-            loader::Request::Exact(loader::Source::imported(data.clone()).with_frozen(fixed_ice))
+            loader::Request::ExactFor {
+                source: loader::Source::imported(data.clone()).with_frozen(fixed_ice),
+                scene: Box::new(scene.clone()),
+                cfg: Box::new(Config::default()),
+            }
         } else {
-            loader::Request::PackageVariant(scene.package.clone(), fixed_ice)
+            loader::Request::PackageFor {
+                id: scene.package.clone(),
+                frozen: fixed_ice,
+                scene: Box::new(scene.clone()),
+                cfg: Box::new(Config::default()),
+            }
         };
         if self.preview.is_none() {
             self.preview_pending = true;
@@ -1977,7 +2075,7 @@ impl Panel {
                     s,
                 );
                 if self.preview.is_none()
-                    && let Some(img) = self.thumbs.get(thumbnail_layer(&self.snap.scene))
+                    && let Some(img) = thumbnail(&self.thumbs, thumbnail_layer(&self.snap.scene))
                 {
                     cv.poster(
                         img,
@@ -2010,7 +2108,7 @@ impl Panel {
                 );
             }
             if self.preview.is_none()
-                && let Some(img) = self.thumbs.get(thumbnail_layer(&self.snap.scene))
+                && let Some(img) = thumbnail(&self.thumbs, thumbnail_layer(&self.snap.scene))
             {
                 cv.poster(
                     img,
@@ -2240,8 +2338,7 @@ impl Panel {
                     s(3.0),
                     s(1.5),
                     Some(
-                        self.thumbs
-                            .get(thumbnail_layer(&self.snap.scene))
+                        thumbnail(&self.thumbs, thumbnail_layer(&self.snap.scene))
                             .map_or(ACCENT, Thumbnail::accent),
                     ),
                     1.0,
@@ -3306,7 +3403,7 @@ impl Panel {
                 let dl_progress = self.downloader.progress(&entry.id);
                 if let Some(image) = entry.cover.as_ref().or_else(|| {
                     if active && !self.snap.has_candidate || test {
-                        self.thumbs.first()
+                        thumbnail(&self.thumbs, 0)
                     } else {
                         None
                     }
@@ -4220,7 +4317,7 @@ impl Panel {
                 None,
                 0.,
             );
-            if let Some(img) = screen.image.get(screen.layer) {
+            if let Some(img) = thumbnail(&screen.image, screen.layer) {
                 cv.poster(
                     img,
                     cx - mw * 0.5 + s(4.),
@@ -4625,7 +4722,11 @@ impl Panel {
             self.pending_load = Some(ActiveLoad::new(
                 &self.worker,
                 LoadKind::Apply,
-                loader::Request::Exact(source),
+                loader::Request::ExactFor {
+                    source,
+                    scene: Box::new(draft.scene.clone()),
+                    cfg: Box::new(next),
+                },
                 targets,
             ));
             self.invalidate();
@@ -4691,14 +4792,20 @@ impl Panel {
         };
         next.store()?;
         let imported = install.is_some();
-        if let Some((key, bytes)) = install
-            && let Err(e) = save_scene(&key, bytes)
-        {
-            cfg.store()
-                .map_err(|restore| format!("场景保存失败：{e}。配置恢复失败：{restore}"))?;
-            return Err(format!("场景文件保存失败：{e}"));
-        }
+        let saved_key = if let Some((key, bytes)) = install {
+            if let Err(e) = save_scene(&key, bytes) {
+                cfg.store()
+                    .map_err(|restore| format!("场景保存失败：{e}。配置恢复失败：{restore}"))?;
+                return Err(format!("场景文件保存失败：{e}"));
+            }
+            Some(key)
+        } else {
+            None
+        };
         for (i, scene) in prepared {
+            if let Some(key) = &saved_key {
+                scene.0.rebind_backing_file(&scene_path(key));
+            }
             list[i].apply(scene)
         }
         *cfg = next;
@@ -5930,9 +6037,14 @@ mod tests {
             let mut panel = Panel::new(hwnd);
             panel.refresh(&list[0]);
             panel.reload_library().unwrap();
+            let meadow = panel
+                .library
+                .iter()
+                .position(|entry| entry.id == "alpine-meadow")
+                .unwrap();
             let mut paused = true;
             panel
-                .command(LIBRARY_BASE + 2, &mut cfg, &mut list, &mut paused)
+                .command(LIBRARY_BASE + meadow, &mut cfg, &mut list, &mut paused)
                 .unwrap();
             let timer = Instant::now();
             while panel.load_pending() {
@@ -5995,7 +6107,7 @@ mod tests {
                 list[0].gpu.draw(params, false).unwrap();
                 assert_eq!(list[0].gpu.texture_key(), key);
                 wake_device(&mut list, 1).unwrap();
-                let mut wake = WakeLoad::new(1, &list[1], cfg.common.package.clone(), &panel);
+                let mut wake = WakeLoad::new(1, &list[1], false, &cfg, &panel);
                 let timer = Instant::now();
                 loop {
                     if let Some(scene) = wake.poll(&list).unwrap() {
@@ -6503,8 +6615,7 @@ mod tests {
             ));
             let previous_frame = list[0].gpu.capture_rgba8().unwrap();
             let previous_key = list[0].gpu.texture_key();
-            let mut wake =
-                crate::WakeLoad::new_variant(0, &list[0], manifest.id.clone(), true, &panel);
+            let mut wake = crate::WakeLoad::new(0, &list[0], true, &cfg, &panel);
             assert!(wake.valid(&list[0], &manifest.id, true));
             let wait = Instant::now();
             loop {
@@ -6552,8 +6663,7 @@ mod tests {
                 &list[0].gpu.layers.meta(),
                 later
             ));
-            let mut wake =
-                crate::WakeLoad::new_variant(0, &list[0], manifest.id.clone(), false, &panel);
+            let mut wake = crate::WakeLoad::new(0, &list[0], false, &cfg, &panel);
             assert!(wake.valid(&list[0], &manifest.id, false));
             let old_key = list[0].gpu.texture_key();
             let wait = Instant::now();

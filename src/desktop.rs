@@ -106,7 +106,8 @@ pub struct Still {
 
 struct StillImage {
     info: BITMAPINFO,
-    bgra: Vec<u8>,
+    bgr: Vec<u8>,
+    stride: usize,
 }
 
 impl StillImage {
@@ -125,7 +126,7 @@ impl StillImage {
             0,
             self.info.bmiHeader.biWidth,
             -self.info.bmiHeader.biHeight,
-            self.bgra.as_ptr().cast(),
+            self.bgr.as_ptr().cast(),
             &self.info,
             DIB_RGB_COLORS,
             SRCCOPY,
@@ -151,7 +152,7 @@ unsafe extern "system" fn still_proc(h: HWND, msg: u32, a: usize, b: isize) -> i
 }
 
 impl Still {
-    pub unsafe fn show(parent: HWND, [w0, h0]: [i32; 2], mut rgba: Vec<u8>) -> Option<Self> {
+    pub unsafe fn show(parent: HWND, [w0, h0]: [i32; 2], rgba: Vec<u8>) -> Option<Self> {
         let mut rect = RECT::default();
         if GetClientRect(parent, &mut rect) == 0
             || rect.right <= 0
@@ -174,9 +175,22 @@ impl Still {
         {
             return None;
         }
-        for px in rgba.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
+        // Store 24-bit BGR (opaque desktop wallpaper needs no alpha channel),
+        // saving 25% RAM (~4.7 MB at 3440x1440, ~7.9 MB at 4K) while parked.
+        let w_u = w0 as usize;
+        let h_u = h0 as usize;
+        let stride = (w_u * 3 + 3) & !3;
+        let mut bgr = vec![0u8; stride * h_u];
+        for y in 0..h_u {
+            let src_row = &rgba[y * w_u * 4..(y + 1) * w_u * 4];
+            let dst_row = &mut bgr[y * stride..y * stride + w_u * 3];
+            for (src, dst) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(3)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+            }
         }
+        drop(rgba);
         let image = Box::new(StillImage {
             info: BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
@@ -184,13 +198,14 @@ impl Still {
                     biWidth: w0,
                     biHeight: -h0,
                     biPlanes: 1,
-                    biBitCount: 32,
+                    biBitCount: 24,
                     biCompression: BI_RGB,
                     ..Default::default()
                 },
                 ..Default::default()
             },
-            bgra: rgba,
+            bgr,
+            stride,
         });
         let h = CreateWindowExW(
             WS_EX_NOACTIVATE,
@@ -233,9 +248,18 @@ impl Still {
         ]
     }
     pub fn rgba(&self) -> Vec<u8> {
-        let mut pixels = self.image.bgra.clone();
-        for px in pixels.as_chunks_mut::<4>().0 {
-            px.swap(0, 2);
+        let w_u = self.image.info.bmiHeader.biWidth as usize;
+        let h_u = (-self.image.info.bmiHeader.biHeight) as usize;
+        let mut pixels = vec![255u8; w_u * h_u * 4];
+        for y in 0..h_u {
+            let src_row = &self.image.bgr[y * self.image.stride..y * self.image.stride + w_u * 3];
+            let dst_row = &mut pixels[y * w_u * 4..(y + 1) * w_u * 4];
+            for (src, dst) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
         }
         pixels
     }

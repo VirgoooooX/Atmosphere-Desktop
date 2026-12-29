@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::io::Cursor;
+use std::{io::Cursor, path::PathBuf, sync::Arc, time::SystemTime};
 pub static BUILTIN: &[u8] = include_bytes!("../assets/scenes/mountain.atmos");
 #[cfg(test)]
 pub static LIGHTHOUSE: &[u8] = include_bytes!("../assets/scenes/lighthouse-coast.atmos");
@@ -181,6 +181,9 @@ pub const SKY: usize = 8;
 pub const ATLAS: usize = 9;
 pub const RICH_START: usize = 10;
 pub const SNOW_SKY: usize = 21;
+pub fn is_color_layer(i: usize) -> bool {
+    !matches!(i, FIELD | SKY | SNOW_SKY | ATLAS)
+}
 pub const PARTS: usize = 22;
 const MAX_DEPTH_BLOB: usize = 96 + 3 * 3840 * 2160;
 pub const RICH_LAYERS: [&str; 11] = [
@@ -548,6 +551,151 @@ pub fn depth_contact_pair(
         (None, None)
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub struct ByteSlice {
+    pub offset: u64,
+    pub len: usize,
+}
+
+#[derive(Clone)]
+pub enum BackingData {
+    Static(&'static [u8]),
+    File {
+        path: PathBuf,
+        len: u64,
+        modified: Option<SystemTime>,
+    },
+    Owned(Arc<[u8]>),
+}
+
+/// Compact (< 1 KiB) byte-range index into an `.atmos` scene package.
+/// Allows on-demand disk seeking for individual WebP layers and depth blobs
+/// without keeping the entire 30-50 MiB `.atmos` file resident in RAM.
+#[derive(Clone)]
+pub struct SceneBacking {
+    pub data: BackingData,
+    pub format: u32,
+    pub parts: [Option<ByteSlice>; PARTS],
+    pub depths: [Option<(ByteSlice, u32)>; 4],
+}
+
+impl SceneBacking {
+    pub fn build(
+        outer: &[u8],
+        selected: &[u8],
+        m: &Manifest,
+        layers: &[&[u8]; PARTS],
+        data: BackingData,
+    ) -> Self {
+        let base = outer.as_ptr() as usize;
+        let to_slice = |sub: &[u8]| -> Option<ByteSlice> {
+            if sub.is_empty() {
+                return None;
+            }
+            let ptr = sub.as_ptr() as usize;
+            let offset = ptr.checked_sub(base)?;
+            if offset.checked_add(sub.len())? > outer.len() {
+                return None;
+            }
+            Some(ByteSlice {
+                offset: offset as u64,
+                len: sub.len(),
+            })
+        };
+        let mut parts = [None; PARTS];
+        for (i, sub) in layers.iter().enumerate() {
+            if m.format >= 3 && i == FIELD {
+                continue;
+            }
+            parts[i] = to_slice(sub);
+        }
+        let depths = depth_attachments(selected, m)
+            .map(|entry| entry.and_then(|(blob, crc)| to_slice(blob).map(|slice| (slice, crc))));
+        Self {
+            data,
+            format: m.format,
+            parts,
+            depths,
+        }
+    }
+
+    pub fn available_layers(&self) -> u32 {
+        let mut mask = 0u32;
+        for (i, slot) in self.parts.iter().enumerate() {
+            if slot.is_some() {
+                mask |= 1u32 << i;
+            }
+        }
+        mask
+    }
+
+    pub fn available_depths(&self) -> u8 {
+        let mut mask = 0u8;
+        for (i, slot) in self.depths.iter().enumerate() {
+            if slot.is_some() {
+                mask |= 1u8 << i;
+            }
+        }
+        mask
+    }
+
+    pub fn read_slice(&self, slice: ByteSlice) -> Result<Vec<u8>, String> {
+        match &self.data {
+            BackingData::Static(bytes) => {
+                let start = slice.offset as usize;
+                let end = start.checked_add(slice.len).ok_or("场景索引偏移溢出")?;
+                bytes
+                    .get(start..end)
+                    .map(|s| s.to_vec())
+                    .ok_or_else(|| "场景索引越界".into())
+            }
+            BackingData::Owned(bytes) => {
+                let start = slice.offset as usize;
+                let end = start.checked_add(slice.len).ok_or("场景索引偏移溢出")?;
+                bytes
+                    .get(start..end)
+                    .map(|s| s.to_vec())
+                    .ok_or_else(|| "场景索引越界".into())
+            }
+            BackingData::File {
+                path,
+                len,
+                modified,
+            } => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+                let meta = file.metadata().map_err(|e| e.to_string())?;
+                if meta.len() != *len || meta.modified().ok() != *modified {
+                    return Err("场景文件已变化，需要重新加载".into());
+                }
+                file.seek(SeekFrom::Start(slice.offset))
+                    .map_err(|e| e.to_string())?;
+                let mut buf = vec![0u8; slice.len];
+                file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                Ok(buf)
+            }
+        }
+    }
+
+    pub fn decode_layer(&self, index: usize) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        let Some(slice) = self.parts.get(index).copied().flatten() else {
+            return Ok(None);
+        };
+        let raw = self.read_slice(slice)?;
+        let (w, h, mut pixels) = decode(&raw, index == FIELD)?;
+        crate::gpu::prepare_pixels(index, self.format, w, h, &mut pixels);
+        Ok(Some((w, h, pixels)))
+    }
+
+    pub fn decode_depth(&self, anchor: usize) -> Result<Option<crate::depth::DepthMap>, String> {
+        let Some((slice, crc)) = self.depths.get(anchor).copied().flatten() else {
+            return Ok(None);
+        };
+        let raw = self.read_slice(slice)?;
+        crate::depth::DepthMap::parse(&raw, crc).map(Some)
+    }
+}
+
 pub fn decode(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
     let mut dec = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
     let (w, h) = dec.dimensions();
