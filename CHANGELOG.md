@@ -1,3 +1,7 @@
+## v0.8.1 · 2026-12-29
+
+- feat: update installer via silent setup and portable via zip, drop bare exe asset (7feba61)
+
 ## v0.8.0 · 2026-12-29
 
 - feat: slim builtin binary, add online official scene downloads, and ship installer/portable builds (7338ce9)
