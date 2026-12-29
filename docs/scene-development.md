@@ -4,17 +4,18 @@
 
 **经验三层归属：** 跨项目实际建模、测绘、古建、树木、材料和离线资源排查以已注册共享 `development-playbook` 为准；本指南只维护 Atmosphere 的四季、天气、裁切、遮罩、真实深度、粒子、包与播放器契约，建模阶段入口见 [Blender 建模指南](blender-scene-modeling.md)。实际某地点的尺寸/许可/版本和失败对照保存在该场景独立档案，不写成共通硬编码。
 
-## 内置场景与复现入口
+## 官方场景与复现入口
 
-以下为当前内置资源。应用版本、场景素材版本、容器格式和建模轮次分别编号。例如 R31 是草甸的造型定稿，素材 v3 使用格式 5。
+自 v0.8.0 起，主程序正式构建仅内置默认场景 `mountain`（测试构建仍保留灯塔与草甸静态夹具以维持回归）；其余官方场景托管在公开仓库 `VirgoooooX/Atmosphere-Desktop-Releases` 的 `scenes` Release，由 [official-catalog.json](../assets/scenes/official-catalog.json) 与 [publish-scenes.ps1](../scripts/publish-scenes.ps1) 维护，用户在壁纸库一键下载至安装目录 `scenes\`。应用版本、场景素材版本、容器格式和建模轮次分别编号。
 
-| 显示名称与稳定 ID | 素材 / 格式 | 图层与能力 | 维护入口 |
-|---|---|---|---|
-| 山谷林海 `mountain` | v5 / 3 | 默认二维场景，18 张色图、三遮罩和四档雪景，无真实深度 | 本机 `scene-sources/mountain/v5/` · [暂停的三维重建研究](scenes/mountain-modeling-research.md) |
-| 灯塔海岸 `lighthouse-coast` | v4 / 5 | 18 张色图、三遮罩、四个真实深度锚，含水面语义 | [复包与重渲](../scripts/scenes/lighthouse-coast/README.md) · [许可](scenes/lighthouse-coast-licenses.txt) |
-| 雪山草甸 `alpine-meadow` | v3 / 5 | 18 张色图、三遮罩、四个真实深度锚，含密草与林冠 | [复包与重渲](../scripts/scenes/alpine-meadow/README.md) · [R31 交接](scenes/alpine-meadow-handoff.zh-CN.md) · [许可](scenes/alpine-meadow-licenses.txt) |
+| 显示名称与稳定 ID | 分发方式 | 素材 / 格式 | 图层与能力 | 维护入口 |
+|---|---|---|---|---|
+| 山谷林海 `mountain` | 程序内置 | v5 / 3 | 默认二维场景，18 张色图、三遮罩和四档雪景，无真实深度 | 本机 `scene-sources/mountain/v5/` · [暂停的三维重建研究](scenes/mountain-modeling-research.md) |
+| 灯塔海岸 `lighthouse-coast` | 官方在线下载 | v4 / 5 | 18 张色图、三遮罩、四个真实深度锚，含水面语义 | [复包与重渲](../scripts/scenes/lighthouse-coast/README.md) · [许可](scenes/lighthouse-coast-licenses.txt) |
+| 雪山草甸 `alpine-meadow` | 官方在线下载 | v3 / 5 | 18 张色图、三遮罩、四个真实深度锚，含密草与林冠 | [复包与重渲](../scripts/scenes/alpine-meadow/README.md) · [R31 交接](scenes/alpine-meadow-handoff.zh-CN.md) · [许可](scenes/alpine-meadow-licenses.txt) |
+| 故宫角楼 `forbidden-city-corner-tower` | 官方在线下载 | v5 / 6 | 30 层 4K 底图、四真深度锚、地理天气与活水 / 冻河双变体 | 本机 `scene-sources/forbidden-city-corner-tower/README.md` |
 
-- 正式包在 [assets/scenes](../assets/scenes/)，登记在 [BUILTINS](../src/pack.rs)。山谷林海在配置中兼容空 ID。维护它的 [sky 源](../assets/scenes/mountain-sky.webp) 时，核对 `sky` 与 `snow-sky` 和源文件逐字节一致。
+- 内置默认包在 [assets/scenes](../assets/scenes/)，登记在 [BUILTINS](../src/pack.rs)。山谷林海在配置中兼容空 ID。维护它的 [sky 源](../assets/scenes/mountain-sky.webp) 时，核对 `sky` 与 `snow-sky` 和源文件逐字节一致。官方外置场景的 320×180 轻量封面位于 `assets/scenes/previews/`。
 - 山林 v5 从 v4 冬季和厚雪母图提取局部亮度差，离线生成薄雪、中雪。阴天烘焙薄雾和调色，夜间在夜景底图上增加积雪反光。原春、夏、秋、雾及非冬季夜景图保留。进入本机 `scene-sources/mountain/v5/`，依次运行 `node bake.cjs`、`node moon.cjs` 和 `node pack.cjs`，使用 Node.js 24 和 FFmpeg 复包。原始 v4 也可从 Git 标签 `v0.5.2` 取回。
 - 灯塔和草甸的本机源在 `scene-sources/<ID>/`，Git 克隆不含母工程、原生 PNG 和深度附件。复包前确认源档案存在。两者都能直接从归档重建，修改几何、光照、相机或材质后需重新检查受影响的状态。
 - [版本验收记录](validation.md#v050--三套内置场景新版原生设置与正式目录)保留包大小和散列。[第 11 节](#11-开发源归档与安全清理must)说明长期源、临时输出和用户数据的边界。

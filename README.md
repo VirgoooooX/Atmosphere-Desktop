@@ -14,8 +14,8 @@
 </p>
 
 <p>
-  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v0.8.1-5669F1?style=flat-square" alt="Release v0.8.1">
+  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/latest">
+    <img src="https://img.shields.io/badge/Release-v0.8.3-5669F1?style=flat-square" alt="Release v0.8.3">
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-252634?style=flat-square" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/Engine-Rust%20%C2%B7%20Direct3D%2011-BC96FB?style=flat-square&labelColor=252634" alt="Rust Direct3D 11">
@@ -23,7 +23,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest"><strong>⬇ 下载最新版</strong></a>
+  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/latest"><strong>⬇ 下载最新版</strong></a>
   &nbsp;·&nbsp;
   <a href="#-实机天气与粒子效果">天气与粒子</a>
   &nbsp;·&nbsp;
@@ -156,7 +156,7 @@
 
 ## 🏔️ 4K 场景画廊
 
-程序内置轻量化基础场景**「山谷林海」**，开箱即用；**「灯塔海岸」**等官方 4K 场景可在设置面板的「壁纸库」中**一键在线下载**（自动校验 SHA-256）；**「故宫角楼」**作为 Format 6 独立场景包完整展现活水 / 冻河与古建真实深度能力，支持直接导入 `.atmos` 场景包。
+程序精简至约 **30 MB**，内置默认基础场景**「山谷林海」**开箱即用；其余首批免费官方 4K 场景（**「灯塔海岸」「雪山草甸」「故宫角楼」**）均可在设置面板的「壁纸库」中预览封面并**一键在线下载**（自动校验 SHA-256，支持点击「刷新列表」获取最新上架场景），同时也支持手动导入本地 `.atmos` 场景包。
 
 <table>
   <tr>
@@ -179,10 +179,12 @@
       <br>
       <strong>故宫角楼</strong> <code>forbidden-city-corner-tower</code>
       <br>
-      <sub>Format 6 独立场景包 · 30 层 4K 底图 · 四真深度锚与活水 / 冻河</sub>
+      <sub>一键在线下载 · Format 6 · 30 层 4K · 四真深度锚与活水 / 冻河</sub>
     </td>
   </tr>
 </table>
+
+> 另包含官方 4K 场景 **「雪山草甸」**（`alpine-meadow`，Blender 原生 4K · 四真深度锚与四季草坡林冠），同样可在「壁纸库」中一键免费下载。
 
 <details>
 <summary>🖼️ 展开查看四季昼夜与活水 / 冻河细节对比</summary>
@@ -210,12 +212,12 @@
 
 ### 下载与安装
 
-前往 **[GitHub Releases](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest)** 选择适合你的版本：
+前往 **[公开 Releases 页面](https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/latest)** 选择适合你的版本：
 
 | 分发形式 | 文件名 | 适用场景 |
 |---|---|---|
-| **安装版（推荐）** | `Atmosphere-v*-windows-x64-setup.exe` | 标准安装、开始菜单快捷方式、支持应用内**静默自动更新** |
-| **便携版** | `Atmosphere-v*-windows-x64-portable.zip` | 解压到任意用户可写目录即用，支持应用内 **ZIP 自动更新** |
+| **安装版（推荐）** | `Atmosphere-v*-windows-x64-setup.exe` | 自由选择安装盘符与目录、场景存放在安装目录 `scenes/` 不占 C 盘、支持应用内**静默自动更新** |
+| **便携版** | `Atmosphere-v*-windows-x64-portable.zip` | 内含 `Atmosphere.exe` 与 `scenes/` 目录，解压到任意盘符即用，支持应用内 **ZIP 解压原地更新** |
 
 <details>
 <summary>🔐 可选：核对下载文件的 SHA-256 校验值</summary>
@@ -223,7 +225,7 @@
 程序目前尚未进行 Authenticode 代码签名。下载时可同步获取同名 `.sha256` 校验文件，并在 PowerShell 中核对：
 
 ```powershell
-Get-FileHash .\Atmosphere-v0.8.1-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Atmosphere-v0.8.3-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 </details>
@@ -242,7 +244,7 @@ Get-FileHash .\Atmosphere-v0.8.1-windows-x64-setup.exe -Algorithm SHA256
 | 设置页 | 核心功能 |
 |---|---|
 | **我的壁纸** | 查看当前生效画面，快速切换、实时预览并应用壁纸 |
-| **壁纸库** | 浏览内置与官方在线场景库，一键下载、导入或移除本地 `.atmos` 场景包 |
+| **壁纸库** | 浏览内置与官方在线场景库，点击「刷新列表」获取最新上架场景，一键下载、导入或移除本地 `.atmos` 场景包 |
 | **环境模拟** | 切换「实时同步 / 四季流转 / 固定场景 / 完全随机」，使用 20 组精选预设、收藏夹或自由微调天气与时刻 |
 | **天气与位置** | 默认跟随场景声明地点，查看实际天气来源；支持搜索城市手动覆盖、恢复跟随或清除备用城市 |
 | **显示器与播放** | 在多屏间复制或独立配置场景，选择「遮挡时暂停」或「遮挡时继续」 |
@@ -269,17 +271,19 @@ Atmosphere 默认开启「联动 Windows 主题色」，根据主屏当前场景
 <details>
 <summary><strong>数据保存位置与网络隐私</strong></summary>
 
-- **本地数据**：配置、收藏、按地点隔离的天气缓存、冻河状态及外部/在线下载的场景包均保存在 `%LOCALAPPDATA%\Atmosphere\`，升级程序时完整保留。
+- **场景包存储**：在线下载与手动导入的 `.atmos` 场景包优先存放在**程序/安装目录下的 `scenes\`**（不占用 C 盘空间，目录不可写时自动回退到 `%LOCALAPPDATA%\Atmosphere\scenes\`，并向下兼容读取旧版 `scene-*.atmos`），覆盖升级时完整保留。
+- **配置与缓存**：用户设置、收藏、按地点隔离的天气缓存、冻河状态及在线清单缓存保存在 `%LOCALAPPDATA%\Atmosphere\`。
 - **天气接口**：仅在启用在线天气或搜索城市时向 [Open-Meteo](https://open-meteo.com/) 发送查询地名或场景声明坐标，**绝不读取设备真实 GPS**；断网时自动使用有效缓存或回退离线模拟。
 
 </details>
 
 <details>
-<summary><strong>软件更新机制（含私有仓库说明）</strong></summary>
+<summary><strong>软件更新机制</strong></summary>
 
-程序默认在启动约 6 秒后及每 24 小时检查 GitHub 正式版更新（可在「性能与常规 → 关于与更新」关闭或手动检查）。发现新版后点击「立即更新」，程序会核对发布资产、SHA-256 校验值与版本号，并按当前安装形态自动执行静默安装更新或便携版替换重启；若新版首帧失败会尝试回滚。
+程序默认在启动约 6 秒后及每 24 小时检查公开分发仓库 [Atmosphere-Desktop-Releases](https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/latest) 的正式版更新（可在「性能与常规 → 关于与更新」关闭或手动检查）。发现新版后点击「立即更新」，程序会核对发布资产、SHA-256 校验值与版本号，并按当前形态自动执行更新：
 
-> 若当前仓库处于私有状态，程序不内置任何凭证，一键更新需在标准安装路径安装 [GitHub CLI](https://cli.github.com/) 并执行 `gh auth login` 登录具备读取权限的账号。
+- **安装版**（检测到同目录 `unins000.exe`）：自动下载 `-setup.exe`，后台静默覆盖安装并自动重启新版，保留 `scenes\` 且同步更新 Windows 应用列表版本号。
+- **便携版**：自动下载 `-portable.zip`，提取其中的 `Atmosphere.exe` 完成原子替换与首帧确认，若新版首帧失败自动回滚。
 
 </details>
 
