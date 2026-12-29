@@ -1,3 +1,7 @@
+## v0.8.6 · 2026-12-29
+
+- 晴天稳定 5 秒后定格浮尘和薄雾，光照或天气变化时恢复播放。按需加载并压缩纹理，降低内存和显存占用，修复雨停黑屏和预览错位。 (d890b8d)
+
 ## v0.8.5 · 2026-12-29
 
 - feat(sky): upgrade clouds to 7-octave Perlin dome with directional self-shadowing (347e219)
