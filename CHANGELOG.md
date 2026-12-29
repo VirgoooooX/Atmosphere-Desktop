@@ -1,3 +1,10 @@
+## v0.8.4 · 2026-12-29
+
+- fix: use dedicated command ID 37 for wallpaper library refresh button (81014a6)
+- feat(scenes): upgrade alpine-meadow to v4 (R34) with 21:9 framing and seasonal mountain snowlines (13fa5da)
+- docs: record automated cross-repo public release configuration (03d1445)
+- docs: sync README, dev guide, archive log, and release docs with v0.8.3 public distribution (3cb85bf)
+
 ## v0.8.3 · 2026-12-29
 
 - fix: poll catalog/download in main loop and switch distribution to public releases repo (2735117)
