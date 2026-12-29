@@ -1,3 +1,12 @@
+## v0.8.2 · 2026-12-29
+
+- fix: decode preview covers, add library refresh button and private-repo gh fallback (4ed4d82)
+- docs: add real desktop icon and taskbar rain/snow interaction GIFs (c2c1c8a)
+- docs: add real D3D11 weather particle GIFs and multi-scene timelapse showcase (552725d)
+- docs: replace WIP alpine-meadow showcase with lighthouse-coast (663ad76)
+- docs: add Forbidden City Corner Tower showcase and animated timelapse GIF (a21ac9c)
+- docs: redesign promotional README with brand assets and 4K scene showcase (2b49b79)
+
 ## v0.8.1 · 2026-12-29
 
 - feat: update installer via silent setup and portable via zip, drop bare exe asset (7feba61)
