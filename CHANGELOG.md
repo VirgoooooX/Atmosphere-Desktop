@@ -1,3 +1,7 @@
+## v0.8.5 · 2026-12-29
+
+- feat(sky): upgrade clouds to 7-octave Perlin dome with directional self-shadowing (347e219)
+
 ## v0.8.4 · 2026-12-29
 
 - fix: use dedicated command ID 37 for wallpaper library refresh button (81014a6)
