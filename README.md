@@ -27,7 +27,7 @@
   &nbsp;·&nbsp;
   <a href="#-核心特性">核心特性</a>
   &nbsp;·&nbsp;
-  <a href="#-官方-4k-场景">官方场景</a>
+  <a href="#-4k-场景画廊">4K 场景</a>
   &nbsp;·&nbsp;
   <a href="#-快速上手">快速上手</a>
   &nbsp;·&nbsp;
@@ -38,9 +38,9 @@
 
 <br>
 
-<img src="docs/media/showcase-seasons.webp" alt="同一固定机位下的四季与昼夜演进：盛夏晴空、金秋草甸、厚雪冬日、静谧夜色" width="100%">
+<img src="docs/media/showcase-forbidden-city.gif" alt="故宫角楼固定机位实景演进：盛夏活水、金秋晴日、薄雪初降、冻河厚雪、雪夜月色" width="100%">
 
-<sub>同一固定机位下的四季与昼夜演进 · 盛夏晴空 / 金秋草甸 / 厚雪冬日 / 静谧夜色</sub>
+<sub>「故宫角楼」固定机位实景演进 · 盛夏活水 → 金秋晴日 → 薄雪初降 → 冻河厚雪 → 雪夜月色</sub>
 
 </div>
 
@@ -83,37 +83,59 @@
 
 ---
 
-## 🏔️ 官方 4K 场景
+## 🏔️ 4K 场景画廊
 
-程序内置轻量化基础场景**「山谷林海」**，开箱即用；其余官方 4K 真实深度场景可在设置面板的「壁纸库」中**一键在线下载**（自动校验 SHA-256），同时支持导入自定义 `.atmos` 场景包。
+程序内置轻量化基础场景**「山谷林海」**，开箱即用；**「灯塔海岸」「雪山草甸」**可在设置面板的「壁纸库」中**一键在线下载**（自动校验 SHA-256）；**「故宫角楼」**作为 Format 6 独立场景包展示活水 / 冻河与古建真实深度能力，支持直接导入 `.atmos` 场景包。
 
 <table>
   <tr>
-    <td width="33.3%" align="center" valign="top">
+    <td width="50%" align="center" valign="top">
       <img src="docs/media/scene-mountain.webp" alt="山谷林海" width="100%">
       <br>
       <strong>山谷林海</strong> <code>mountain</code>
       <br>
       <sub>程序内置 · 18 层 4K 底图 · 四季晴阴雾夜与四档积雪</sub>
     </td>
-    <td width="33.3%" align="center" valign="top">
+    <td width="50%" align="center" valign="top">
       <img src="docs/media/scene-lighthouse-coast.webp" alt="灯塔海岸" width="100%">
       <br>
       <strong>灯塔海岸</strong> <code>lighthouse-coast</code>
       <br>
       <sub>一键在线下载 · Blender 原生 4K · 四真深度锚与海面涟漪</sub>
     </td>
-    <td width="33.3%" align="center" valign="top">
+  </tr>
+  <tr>
+    <td width="50%" align="center" valign="top">
       <img src="docs/media/scene-alpine-meadow.webp" alt="雪山草甸" width="100%">
       <br>
       <strong>雪山草甸</strong> <code>alpine-meadow</code>
       <br>
       <sub>一键在线下载 · Blender 原生 4K · 四真深度锚、密草与林冠</sub>
     </td>
+    <td width="50%" align="center" valign="top">
+      <img src="docs/media/scene-forbidden-city.webp" alt="故宫角楼" width="100%">
+      <br>
+      <strong>故宫角楼</strong> <code>forbidden-city-corner-tower</code>
+      <br>
+      <sub>Format 6 独立场景包 · 30 层 4K 底图 · 四真深度锚 · 活水 / 冻河独立演进</sub>
+    </td>
   </tr>
 </table>
 
-> **扩展能力：** 播放器已支持 **Format 6 独立液水 / 冻河状态**。支持该能力的外部场景包可根据持续低温与回暖自然冻结与融化，并在「固定场景」中直接选择「冬季（河面冻结）」预览。
+<details>
+<summary>🖼️ 展开查看四季昼夜与活水 / 冻河细节对比</summary>
+
+<br>
+
+<div align="center">
+  <img src="docs/media/showcase-forbidden-city-ice.webp" alt="故宫角楼活水与冻河厚雪对比" width="100%">
+  <sub>Format 6 独立冻河能力 · 金秋活水倒影 vs 隆冬冻河厚雪</sub>
+  <br><br>
+  <img src="docs/media/showcase-seasons.webp" alt="雪山草甸四季昼夜演进" width="100%">
+  <sub>「雪山草甸」同机位四季与昼夜 · 盛夏晴空 / 金秋草甸 / 厚雪冬日 / 静谧夜色</sub>
+</div>
+
+</details>
 
 ---
 
