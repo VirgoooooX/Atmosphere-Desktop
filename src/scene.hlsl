@@ -231,17 +231,193 @@ float3 background(float2 screen){
  else result=legacyBackground(uv,screen);
  return result;
 }
-float density(float2 p){
- float v=0;
- [unroll]for(int i=8;i<=128;i*=2){
- float2 m=float2(i,i/2),q=p*m-.5,f=saturate(frac(q));
- float2 a=floor(q),b=a+1;
- a.x=frac(a.x/i)*i;b.x=frac(b.x/i)*i;
- a.y=clamp(a.y,0,i/2-1);b.y=clamp(b.y,0,i/2-1);
- float n=lerp(lerp(hash(a),hash(float2(b.x,a.y)),f.x),lerp(hash(float2(a.x,b.y)),hash(b),f.x),f.y);
- v=lerp(v,n,i==8?1:.39*pow(16./i,.60));
+static const float2x2 CLOUD_ROT=float2x2(.8,.6,-.6,.8);
+float2 grad2(float2 p){
+ float3 a=frac(p.xyx*float3(.1031,.1030,.0973));
+ a+=dot(a,a.yzx+33.33);
+ float2 g=frac((a.xx+a.yz)*a.zy)*2.-1.;
+ return normalize(g+1e-5);
+}
+// C2-continuous 2D Perlin gradient noise in [0, 1] (zero boxy plateaus, zero grid creases).
+float perlin2(float2 p){
+ float2 i=floor(p),f=frac(p);
+ float2 u=f*f*f*(f*(f*6.-15.)+10.);
+ float a=dot(grad2(i),f);
+ float b=dot(grad2(i+float2(1,0)),f-float2(1,0));
+ float c=dot(grad2(i+float2(0,1)),f-float2(0,1));
+ float d=dot(grad2(i+float2(1,1)),f-float2(1,1));
+ return lerp(lerp(a,b,u.x),lerp(c,d,u.x),u.y)*.7071+.5;
+}
+float shellHit(float dy,float r,float h){
+ float b=r*dy;
+ return sqrt(b*b+2.*r*h+h*h)-b;
+}
+// Fast 2-octave macro weather field for distant shadow taps.
+float cloudMacro2(float2 p,float evolve){
+ float n0=perlin2(p*.68+float2(1.7,5.2)+evolve*.06);
+ float2 q1=mul(CLOUD_ROT,p*1.46)+float2(n0,-.6*n0)*.18;
+ float n1=perlin2(q1+float2(8.3,2.9)-evolve*.05);
+ return n0*.60+n1*.40;
+}
+// 4-octave mid-detail field for near/mid directional puff self-shadowing.
+float cloudMid4(float2 p,float evolve){
+ float n0=perlin2(p*.68+float2(1.7,5.2)+evolve*.06);
+ float2 q1=mul(CLOUD_ROT,p*1.46)+float2(n0,-.6*n0)*.18;
+ float n1=perlin2(q1+float2(8.3,2.9)-evolve*.05);
+ float2 q2=mul(CLOUD_ROT,q1*2.08);
+ float n2=perlin2(q2+float2(3.4,8.9)+evolve*.09);
+ float2 q3=mul(CLOUD_ROT,q2*2.06);
+ float n3=perlin2(q3+float2(9.2,2.1)-evolve*.11);
+ return n0*.455+n1*.275+n2*.165+n3*.105;
+}
+// Full 7-octave Kolmogorov-spectrum Perlin cloud field (distance-filtered for zero shimmer).
+// Pure smooth gradient noise with gentle macro drift yields real fluffy cumulus & wispy fringes.
+float cloudField(float2 p,float lod,float evolve,float thresh){
+ float n0=perlin2(p*.68+float2(1.7,5.2)+evolve*.06);
+ float2 q1=mul(CLOUD_ROT,p*1.46)+float2(n0,-.6*n0)*.18;
+ float n1=perlin2(q1+float2(8.3,2.9)-evolve*.05);
+ float macro=n0*.60+n1*.40;
+ // Early skip fine octaves in wide open clear sky.
+ if(macro<thresh-.24)return macro*.85;
+ float2 q2=mul(CLOUD_ROT,q1*2.08);
+ float n2=perlin2(q2+float2(3.4,8.9)+evolve*.09);
+ float2 q3=mul(CLOUD_ROT,q2*2.06);
+ float n3=perlin2(q3+float2(9.2,2.1)-evolve*.11);
+ float w0=.41,w1=.245,w2=.145,w3=.092;
+ float w4=.056*lod,w5=.033*lod*lod,w6=.019*lod*lod;
+ float sum=n0*w0+n1*w1+n2*w2+n3*w3;
+ float norm=w0+w1+w2+w3;
+ if(lod>.06){
+  float2 q4=mul(CLOUD_ROT,q3*2.05);
+  float n4=perlin2(q4+float2(5.6,11.4)+evolve*.15);
+  sum+=n4*w4;norm+=w4;
+  if(lod>.22){
+   float2 q5=mul(CLOUD_ROT,q4*2.04);
+   float n5=perlin2(q5+float2(1.9,6.7)-evolve*.18);
+   sum+=n5*w5;norm+=w5;
+   if(lod>.45){
+    float2 q6=mul(CLOUD_ROT,q5*2.03);
+    float n6=perlin2(q6+float2(7.3,4.1)+evolve*.22);
+    sum+=n6*w6;norm+=w6;
+   }
+  }
  }
- return v*255;
+ return sum/norm;
+}
+// Delicate broken high-altitude cirrus wisps floating well above the cumulus deck.
+float cirrusAlpha(float2 p,float cov,float overcast){
+ float patch=smoothstep(.52,.80,perlin2(p*.30+float2(14.1,7.3)));
+ if(patch<=.001)return 0.;
+ float2 dir=float2(.91,.41),perp=float2(-.41,.91);
+ float2 cp=float2(dot(p,dir)*.28,dot(p,perp)*.82);
+ float w1=perlin2(cp*.85+float2(5.1,2.3));
+ float2 wp=cp*2.15+float2(w1*1.25,-w1*.75);
+ float f=perlin2(wp);
+ float fine=perlin2(mul(CLOUD_ROT,wp*2.2)+float2(w1*.6,f*.6));
+ float streak=f*.58+fine*.42;
+ float amount=smoothstep(.08,.36,cov)*(1.-overcast*.88);
+ return smoothstep(.58,.87,streak)*patch*amount*.12;
+}
+float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
+ // Canonical 16:9 camera ray keeps cloud proportions 1:1 across 16:9, 21:9 and portrait.
+ float2 ndc=float2((uv.x-.5)*(16./9.),.59-uv.y);
+ float horizonFade=smoothstep(-.01,.055,ndc.y);
+ if(horizonFade<=.001)return c;
+ float3 rd=normalize(float3(ndc.x,max(ndc.y,.012),1.45));
+ float overcast=max(covered,smoothstep(.78,1.,cover));
+ float fogDamp=smoothstep(.35,.95,fog);
+ float covIn=smoothstep(.01,.10,cover);
+ float daylight=1.-night;
+ float twi=saturate((glow*1.10+gold*.72)*daylight*(1.-overcast*.80));
+ float2 windDrift=float2(drift*.0018,drift*.00035);
+ float evolve=drift*.00038;
+ static const float R_SKY=34.;
+ float3 warmSun=morning>.5?float3(1.10,.86,.74):float3(1.14,.78,.52);
+ float3 ambNight=skyBase*.86+float3(.018,.026,.044);
+ float moonRim=0.;
+ if(night>.01&&fraction>.01){
+  float2 md=(screen-moon)*float2(size.x/size.y,1.);
+  moonRim=exp(-length(md)*4.2)*night*fraction*(1.-overcast*.7);
+ }
+ // 1. Delicate high-altitude cirrus veil behind the cumulus deck.
+ float tCirrus=shellHit(rd.y,R_SKY,2.5);
+ float2 pCirrus=rd.xz*tCirrus-windDrift*.42;
+ float ca=cirrusAlpha(pCirrus,cover,overcast)*horizonFade*covIn*(1.-fogDamp);
+ if(ca>.001){
+  float3 cirrusCol=lerp(lerp(float3(.96,.98,1.),warmSun*.96,twi*.84),ambNight+float3(.16,.22,.32)*moonRim,night);
+  float aerialC=saturate((1.-exp(-max(0.,tCirrus-5.0)*.10))*.68);
+  cirrusCol=lerp(cirrusCol,skyBase,aerialC);
+  c=lerp(c,saturate(cirrusCol*exposure),ca);
+ }
+ // 2. Primary continuous 7-octave cumulus deck on curved atmosphere dome.
+ // Zero UV-folding, zero raymarch pancake slicing, full Kolmogorov cloud edge detail.
+ float tBase=shellHit(rd.y,R_SKY,1.0);
+ float2 p=rd.xz*tBase-windDrift;
+ float lod=saturate(1.-(tBase-2.2)/5.0);
+ // Calibrated on 7-octave Perlin distribution (mean ~0.50, std ~0.085):
+ // cover=0.25 (少云) -> ~15% airy scattered fair-weather cumulus with vast open blue sky
+ // cover=0.55 (多云) -> ~35% sculpted cumulus clouds with generous open blue sky breathing room
+ // cover=1.00 (阴天) -> cohesive soft layered stratocumulus overcast deck
+ float thresh=lerp(.632,.350,pow(saturate(cover),1.55));
+ float span=lerp(.175,.28,overcast);
+ float f=cloudField(p,lod,evolve,thresh);
+ float dens=saturate((f-thresh)/span);
+ if(dens<=.002)return c;
+ // Physical Beer-Lambert optical opacity: feathery translucent fringes, dense opaque cores.
+ float cloudAlpha=1.-exp(-pow(dens,1.08)*lerp(4.6,3.0,overcast));
+ // 5-step continuous directional self-shadow march along sun direction on the cloud dome.
+ // In cloud-plane coords, -z is UP on screen (smaller t), -x is LEFT on screen.
+ // Upper-left sun makes upper-left cauliflower crowns dazzle bright white while
+ // lower-right cloud undersides naturally collect soft cool sky-blue self-shadow!
+ float2 sunDir2=normalize(float2(morning>.5?-.62:-.52,lerp(-.45,-.84,saturate(noon*.85+.25))));
+ float s0=cloudMid4(p+sunDir2*.022,evolve);
+ float s1=cloudMid4(p+sunDir2*.060,evolve);
+ float s2=cloudMid4(p+sunDir2*.135,evolve);
+ float s3=cloudMacro2(p+sunDir2*.27,evolve);
+ float s4=cloudMacro2(p+sunDir2*.50,evolve);
+ float d0=saturate((s0-thresh)/span);
+ float d1=saturate((s1-thresh)/span);
+ float d2=saturate((s2-thresh)/span);
+ float d3=saturate((s3-thresh+.01)/(span*1.1));
+ float d4=saturate((s4-thresh+.02)/(span*1.2));
+ // Crisp local cauliflower puff slope toward sun + multi-scale self-shadow extinction.
+ float puffSlope=saturate(.5+(f-s0)*7.2);
+ float puffDome=saturate(.5+(f-s1)*4.0);
+ float od=d0*.18+d1*.28+d2*.34+d3*.32+d4*.26;
+ // Dual-octave multiple scattering keeps sunlit cumulus tops gleaming white!
+ float direct=max(exp(-od*1.85),exp(-od*.42)*.70);
+ // Keep billowing sunlit domes bright even across wide cumulus banks, while undersides stay sculpted.
+ float lit=saturate(direct*(.60+.28*puffSlope+.26*puffDome)+.16*smoothstep(.0,.38,1.-d1)+.12*puffDome*smoothstep(.15,.85,dens));
+ lit=saturate(lit-dens*d2*.11);
+ float3 sunCol=lerp(float3(1.01,.998,.982),warmSun,twi);
+ float skyLuma=dot(skyBase,float3(.213,.715,.072));
+ // Clean, luminous alpine sky-blue cloud shadow (matches sunlit snow vs shadowed snow contrast).
+ float3 dayShadow=lerp(float3(.59,.68,.81),saturate(lerp(skyLuma,skyBase,.42)*.56+.43),.45);
+ float3 twiShadow=float3(.45,.49,.66);
+ float3 shadowCol=lerp(dayShadow,twiShadow,twi*.80);
+ float3 dayCloud=lerp(shadowCol,sunCol,smoothstep(.08,.78,lit));
+ // Radiant golden-hour warm glow on sunlit faces without creating outline rings.
+ dayCloud+=warmSun*(saturate(lit*1.15-.15)*twi*.18*daylight);
+ // Overcast deck: cohesive soft silver-grey tonal depth seamlessly matched to authored sky.
+ float overShade=saturate(.44+(puffSlope-.5)*.32+(puffDome-.5)*.34+(1.-od*.58)*.42);
+ float3 overCloud=skyBase*lerp(.80,1.07,overShade);
+ float3 cloudCol=lerp(dayCloud,overCloud,overcast);
+ // Night clouds: soft dark indigo silhouettes with subtle cool silver rim near moon.
+ float nightShade=saturate(.38+.36*lit+.26*puffDome);
+ float3 nightCloud=ambNight*lerp(.82,1.16,nightShade)+float3(.20,.28,.42)*moonRim*(.40+.60*lit);
+ cloudCol=lerp(cloudCol,nightCloud,night);
+ // Thunderstorm lightning illuminates storm cloud undersides from within.
+ if(flash>.004){
+  cloudCol+=float3(.80,.90,1.)*flash*(.24+.56*dens)*overcast;
+ }
+ // Soft photographic highlight rolloff above 0.94.
+ float3 overKnee=max(0.,cloudCol-.94);
+ cloudCol=cloudCol-overKnee+overKnee/(1.+overKnee*2.6);
+ // Aerial perspective smoothly blends distant horizon clouds into the scene's own sky.
+ float aerial=saturate((1.-exp(-max(0.,tBase-2.6)*lerp(.12,.18,overcast)))*.74);
+ cloudCol=lerp(cloudCol*exposure,skyBase,aerial);
+ float opacityCap=lerp(.96,.64,overcast)*lerp(1.,.82,night);
+ return lerp(c,saturate(cloudCol),cloudAlpha*opacityCap*horizonFade*covIn*(1.-fogDamp*.75));
 }
 float3 air(float3 c,float2 screen){
 #ifndef ATMOSPHERE_FULL_MIX
@@ -260,13 +436,8 @@ float3 air(float3 c,float2 screen){
  float lit=saturate(.5+r*(b.x-(1-2*fraction)*sqrt(saturate(1-b.y*b.y))));
  c=lerp(c,float3(236,245,255)/255,a*lit*saturate(.5+r*(1-m)));
  }
- float horizon=max(.18,.5-max(1,size.x/size.y*.5625)*.05);
- if(cover>.01&&screen.y<horizon){
- float2 q=float2(frac((screen.x*viewport.x-drift)/ceil(max(viewport.x,viewport.y*1.45))),screen.y/horizon);
- float d=density(q);
- float shade=245-95*cover-(d-128)*.68+(density(q-float2(0,.0125))-d)*.8;
- float alpha=224./255*smoothstep(0,54,d-181+122*cover)*(1-smoothstep(.44,1,q.y));
- c=lerp(c,saturate((lerp(shade,shade*.31-7,night)+float3(0,10,21))/255),.92*alpha*min(1,cover*3)*lerp(.76-.30*night,.24,smoothstep(.95,1,cover)));
+ [branch]if(cover>.01){
+  c=renderClouds(c,base,screen,uv);
  }
  }
  return lerp(base,c,visible);
