@@ -182,7 +182,7 @@ impl Job {
     }
     fn package(&self, id: &str) -> Result<Source, String> {
         let real = pack::builtin(id).map_or(id, |b| b.id);
-        let path = model::path(&format!("scene-{real}.atmos"));
+        let path = model::find_scene_file(real).unwrap_or_else(|| model::scene_path(real));
         let prior = stamp(&path);
         let b = model::package(id)?;
         let after = stamp(&path);

@@ -1,6 +1,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 #![windows_subsystem = "windows"]
 mod accent;
+mod catalog;
 mod depth;
 mod desktop;
 #[cfg(test)]

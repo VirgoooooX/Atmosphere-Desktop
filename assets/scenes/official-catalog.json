@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "scenes": [
+    {
+      "id": "lighthouse-coast",
+      "name": "灯塔海岸",
+      "description": "礁石灯塔与海浪",
+      "version": 4,
+      "size": 38271696,
+      "sha256": "39dd7c20a03a4e0d7405132abdb832556a18602abd901cf09d5432108dd8b7c9",
+      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/lighthouse-coast.atmos",
+      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/lighthouse-coast-preview.webp"
+    },
+    {
+      "id": "alpine-meadow",
+      "name": "雪山草甸",
+      "description": "雪山湖泊与草甸",
+      "version": 3,
+      "size": 57560001,
+      "sha256": "916159e8981f35d01cc3f981ecbe48ed6b2b7404bf645f0f01d4d3951cf4badc",
+      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/alpine-meadow.atmos",
+      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/alpine-meadow-preview.webp"
+    }
+  ]
+}

@@ -1,7 +1,9 @@
 use serde::Deserialize;
 use std::io::Cursor;
 pub static BUILTIN: &[u8] = include_bytes!("../assets/scenes/mountain.atmos");
+#[cfg(test)]
 pub static LIGHTHOUSE: &[u8] = include_bytes!("../assets/scenes/lighthouse-coast.atmos");
+#[cfg(test)]
 pub static ALPINE_MEADOW: &[u8] = include_bytes!("../assets/scenes/alpine-meadow.atmos");
 
 pub struct BuiltinScene {
@@ -11,26 +13,12 @@ pub struct BuiltinScene {
     pub bytes: &'static [u8],
 }
 // Static compressed source only: Renderer decodes the selected scene on demand, not this catalog.
-pub static BUILTINS: [BuiltinScene; 3] = [
-    BuiltinScene {
-        id: "mountain",
-        name: "山谷林海",
-        version: 5,
-        bytes: BUILTIN,
-    },
-    BuiltinScene {
-        id: "lighthouse-coast",
-        name: "灯塔海岸",
-        version: 4,
-        bytes: LIGHTHOUSE,
-    },
-    BuiltinScene {
-        id: "alpine-meadow",
-        name: "雪山草甸",
-        version: 3,
-        bytes: ALPINE_MEADOW,
-    },
-];
+pub static BUILTINS: [BuiltinScene; 1] = [BuiltinScene {
+    id: "mountain",
+    name: "山谷林海",
+    version: 5,
+    bytes: BUILTIN,
+}];
 pub fn builtin(id: &str) -> Option<&'static BuiltinScene> {
     let id = if id.is_empty() { "mountain" } else { id };
     BUILTINS.iter().find(|b| b.id.eq_ignore_ascii_case(id))

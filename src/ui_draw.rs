@@ -1153,6 +1153,38 @@ impl Canvas {
                     1.0,
                 );
             }
+            Icon::Download => {
+                self.line(cx, cy - 4.4 * u, cx, cy + 2.2 * u, t, rgb, 1.0);
+                self.line(cx - 3.0 * u, cy - 0.6 * u, cx, cy + 2.4 * u, t, rgb, 1.0);
+                self.line(cx + 3.0 * u, cy - 0.6 * u, cx, cy + 2.4 * u, t, rgb, 1.0);
+                self.line(
+                    cx - 5.2 * u,
+                    cy + 2.0 * u,
+                    cx - 5.2 * u,
+                    cy + 5.0 * u,
+                    t,
+                    rgb,
+                    1.0,
+                );
+                self.line(
+                    cx - 5.2 * u,
+                    cy + 5.0 * u,
+                    cx + 5.2 * u,
+                    cy + 5.0 * u,
+                    t,
+                    rgb,
+                    1.0,
+                );
+                self.line(
+                    cx + 5.2 * u,
+                    cy + 5.0 * u,
+                    cx + 5.2 * u,
+                    cy + 2.0 * u,
+                    t,
+                    rgb,
+                    1.0,
+                );
+            }
             Icon::Heart => {
                 self.path(
                     cx,
@@ -1302,6 +1334,7 @@ pub enum Icon {
     Check,
     Search,
     Upload,
+    Download,
     Heart,
     Shuffle,
 }

@@ -30,14 +30,37 @@ jobs:
         shell: pwsh
         run: |
           ./scripts/check.ps1
-          $name = "Atmosphere-$env:GITHUB_REF_NAME-windows-x64.exe"
+          $v = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          $tag = $env:GITHUB_REF_NAME
+          $name = "Atmosphere-$tag-windows-x64.exe"
           Copy-Item target/release/Atmosphere.exe $name
           "$((Get-FileHash $name -Algorithm SHA256).Hash)  $name" | Set-Content "$name.sha256" -Encoding ascii
+
+          # Portable ZIP containing Atmosphere.exe + scenes/ directory
+          $stage = "portable-stage"
+          New-Item -ItemType Directory -Force -Path "$stage/scenes" | Out-Null
+          Copy-Item target/release/Atmosphere.exe "$stage/Atmosphere.exe"
+          $portable = "Atmosphere-$tag-windows-x64-portable.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath $portable -CompressionLevel Optimal
+          "$((Get-FileHash $portable -Algorithm SHA256).Hash)  $portable" | Set-Content "$portable.sha256" -Encoding ascii
+
+          # Windows installer (Inno Setup, pre-installed on windows-latest)
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          $setupBase = "Atmosphere-$tag-windows-x64-setup"
+          & $iscc "/DAppVersion=$v" "/DAppExePath=$PWD\target\release\Atmosphere.exe" "/DOutputDir=$PWD" "/DOutputBaseFilename=$setupBase" "scripts\installer.iss"
+          $setup = "$setupBase.exe"
+          "$((Get-FileHash $setup -Algorithm SHA256).Hash)  $setup" | Set-Content "$setup.sha256" -Encoding ascii
       - name: Publish executable and checksum
         if: ${{ !endsWith(github.ref_name, '-verify') }}
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          $name = "Atmosphere-$env:GITHUB_REF_NAME-windows-x64.exe"
-          gh release create $env:GITHUB_REF_NAME --verify-tag --notes-file notes.md $name "$name.sha256"
+          $tag = $env:GITHUB_REF_NAME
+          $name = "Atmosphere-$tag-windows-x64.exe"
+          $setup = "Atmosphere-$tag-windows-x64-setup.exe"
+          $portable = "Atmosphere-$tag-windows-x64-portable.zip"
+          gh release create $tag --verify-tag --notes-file notes.md `
+            $name "$name.sha256" `
+            $setup "$setup.sha256" `
+            $portable "$portable.sha256"

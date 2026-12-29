@@ -523,8 +523,11 @@ impl ActiveLoad {
 struct Wallpaper {
     id: String,
     name: String,
+    description: String,
     cover: Option<Thumbnail>,
     removable: bool,
+    installed: bool,
+    official: Option<crate::catalog::OfficialScene>,
 }
 
 fn time_title(scene: &Scene) -> String {
@@ -582,6 +585,9 @@ pub struct Panel {
     preview_variant_failed: Option<bool>,
     library: Vec<Wallpaper>,
     library_files: CatalogFiles,
+    official_catalog: Vec<crate::catalog::OfficialScene>,
+    catalog_sync: crate::catalog::CatalogSync,
+    downloader: crate::catalog::SceneDownloader,
     covers: Option<std::sync::mpsc::Receiver<(usize, Thumbnail)>>,
     expanded: bool,
     keyboard: Option<HitId>,
@@ -716,6 +722,9 @@ impl Panel {
             preview_variant_failed: None,
             library: Vec::new(),
             library_files: Vec::new(),
+            official_catalog: crate::catalog::initial_catalog(),
+            catalog_sync: crate::catalog::CatalogSync::new(),
+            downloader: crate::catalog::SceneDownloader::new(),
             covers: None,
             expanded: false,
             keyboard: None,
@@ -1130,44 +1139,92 @@ impl Panel {
         }
         let entries = catalog(&files);
         self.library_files = files;
-        let ids: Vec<_> = entries.iter().map(|v| v.0.clone()).collect();
+
+        enum CoverTask {
+            Installed(String),
+            Official(crate::catalog::OfficialScene),
+        }
+
+        let mut library = Vec::new();
+        let mut tasks = Vec::new();
+        for (id, label) in entries {
+            let name = label
+                .split(" · ")
+                .next()
+                .unwrap_or(&label)
+                .replace("&&", "&");
+            let removable = pack::builtin(&id).is_none() || label.contains("本地更新");
+            let official = self
+                .official_catalog
+                .iter()
+                .find(|s| pack::same_scene(&s.id, &id))
+                .cloned();
+            let description = official
+                .as_ref()
+                .map(|s| s.description.clone())
+                .unwrap_or_default();
+            tasks.push(CoverTask::Installed(id.clone()));
+            library.push(Wallpaper {
+                id,
+                name,
+                description,
+                cover: None,
+                removable,
+                installed: true,
+                official,
+            });
+        }
+        for scene in &self.official_catalog {
+            if library.iter().any(|w| pack::same_scene(&w.id, &scene.id)) {
+                continue;
+            }
+            tasks.push(CoverTask::Official(scene.clone()));
+            library.push(Wallpaper {
+                id: scene.id.clone(),
+                name: scene.name.clone(),
+                description: scene.description.clone(),
+                cover: None,
+                removable: false,
+                installed: false,
+                official: Some(scene.clone()),
+            });
+        }
+
         let (send, recv) = std::sync::mpsc::channel();
         self.covers = Some(recv);
         std::thread::spawn(move || {
-            for (j, id) in ids.into_iter().enumerate() {
-                let Ok(bytes) = package(&id) else { continue };
-                let Ok((_, layers)) = pack::parse(&bytes) else {
-                    continue;
-                };
-                let layer = match id.as_str() {
-                    "" => 2,
-                    "lighthouse-coast" => 1,
-                    _ => 0,
-                };
-                if let Ok((w, h, rgba)) = pack::decode(layers[layer], false)
-                    && send.send((j, Thumbnail::sample(w, h, &rgba))).is_err()
-                {
-                    break;
+            for (j, task) in tasks.into_iter().enumerate() {
+                match task {
+                    CoverTask::Installed(id) => {
+                        let Ok(bytes) = package(&id) else { continue };
+                        let Ok((_, layers)) = pack::parse(&bytes) else {
+                            continue;
+                        };
+                        let layer = match id.as_str() {
+                            "" => 2,
+                            "lighthouse-coast" => 1,
+                            _ => 0,
+                        };
+                        if let Ok((w, h, rgba)) = pack::decode(layers[layer], false)
+                            && send.send((j, Thumbnail::sample(w, h, &rgba))).is_err()
+                        {
+                            break;
+                        }
+                    }
+                    CoverTask::Official(scene) => {
+                        let Some(bytes) = crate::catalog::fetch_preview(&scene) else {
+                            continue;
+                        };
+                        if let Ok((w, h, rgba)) = pack::decode(&bytes, false)
+                            && send.send((j, Thumbnail::sample(w, h, &rgba))).is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
             }
         });
-        self.library = entries
-            .into_iter()
-            .map(|(id, label)| {
-                let name = label
-                    .split(" · ")
-                    .next()
-                    .unwrap_or(&label)
-                    .replace("&&", "&");
-                let removable = pack::builtin(&id).is_none() || label.contains("本地更新");
-                Wallpaper {
-                    id,
-                    name,
-                    cover: None,
-                    removable,
-                }
-            })
-            .collect();
+        self.library = library;
         Ok(())
     }
 
@@ -1323,8 +1380,58 @@ impl Panel {
     // Called from the Win32 loop, after input and desktop draw. Returns immediately
     // when the bounded CPU channel has no ready data.
     pub unsafe fn poll_scene_load(&mut self, cfg: &mut Config, list: &mut [Screen]) -> bool {
+        let mut activity = false;
+        if let Some(online) = self.catalog_sync.poll()
+            && online != self.official_catalog
+        {
+            self.official_catalog = online;
+            self.library.clear();
+            if let Err(e) = self.reload_library() {
+                eprintln!("刷新官方壁纸库：{e}");
+            }
+            self.invalidate();
+            activity = true;
+        }
+        match self.downloader.poll() {
+            crate::catalog::DownloadEvent::None => {}
+            crate::catalog::DownloadEvent::Progress => {
+                self.invalidate();
+                activity = true;
+            }
+            crate::catalog::DownloadEvent::Finished { id, name } => {
+                self.library.clear();
+                if let Err(e) = self.reload_library() {
+                    eprintln!("刷新壁纸库：{e}");
+                }
+                self.notify(&format!("已下载「{name}」"));
+                if self.candidate.is_none() && !list.is_empty() {
+                    let idx = self.index.min(list.len() - 1);
+                    let mut scene = cfg.scene(&list[idx].mon.id).clone();
+                    scene.package = id;
+                    if let Err(e) = wake_device(list, idx).and_then(|()| {
+                        self.stage(&list[idx], scene, None)
+                    }) {
+                        eprintln!("预览已下载壁纸失败：{e}");
+                    } else {
+                        self.set_page(0);
+                    }
+                }
+                self.invalidate();
+                activity = true;
+            }
+            crate::catalog::DownloadEvent::Cancelled { name, .. } => {
+                self.notify(&format!("已取消下载「{name}」"));
+                self.invalidate();
+                activity = true;
+            }
+            crate::catalog::DownloadEvent::Failed { name, error, .. } => {
+                self.notify(&format!("下载「{name}」失败：{error}"));
+                self.invalidate();
+                activity = true;
+            }
+        }
         let Some(mut load) = self.pending_load.take() else {
-            return false;
+            return activity;
         };
         let kind = load.kind;
         match load.poll(list) {
@@ -3167,6 +3274,7 @@ impl Panel {
                 );
             } else {
                 let entry = &self.library[j];
+                let dl_progress = self.downloader.progress(&entry.id);
                 if let Some(image) = entry.cover.as_ref().or_else(|| {
                     if active && !self.snap.has_candidate || test {
                         self.thumbs.first()
@@ -3189,25 +3297,62 @@ impl Panel {
                     TEXT_PRIMARY,
                     DT_LEFT,
                 );
-                cv.text_single(
-                    if test {
-                        "正在预览"
-                    } else if active {
-                        "使用中"
-                    } else if pack::builtin(&entry.id).is_some() {
-                        "内置壁纸"
+                let subtitle = if let Some((done, total)) = dl_progress {
+                    let pct = ((done.saturating_mul(100)) / total.max(1)).min(100);
+                    format!("下载中 {pct}% · 点击取消")
+                } else if !entry.installed {
+                    let size = entry
+                        .official
+                        .as_ref()
+                        .map(|o| crate::catalog::format_size(o.size))
+                        .unwrap_or_default();
+                    if entry.description.is_empty() {
+                        format!("官方壁纸 · {size}")
                     } else {
-                        "本地壁纸"
-                    },
+                        format!("{} · {size}", entry.description)
+                    }
+                } else if test {
+                    "正在预览".into()
+                } else if active {
+                    "使用中".into()
+                } else if pack::builtin(&entry.id).is_some() {
+                    "内置壁纸".into()
+                } else if entry.official.is_some() {
+                    "官方壁纸".into()
+                } else {
+                    "本地壁纸".into()
+                };
+                cv.text_single(
+                    &subtitle,
                     tx,
                     r.y + s(47.),
-                    s(132.),
+                    r.w - s(204.),
                     s(21.),
                     self.fonts.small,
-                    TEXT_MUTED,
+                    if dl_progress.is_some() {
+                        ACCENT
+                    } else {
+                        TEXT_MUTED
+                    },
                     DT_LEFT,
                 );
-                if active {
+                if let Some((done, total)) = dl_progress {
+                    let frac = (done as f32 / total.max(1) as f32).clamp(0.0, 1.0);
+                    let bar_w = (r.w - s(172.)).max(s(40.));
+                    let bar_y = r.y + s(73.);
+                    cv.round_rect(tx, bar_y, bar_w, s(4.), s(2.), Some(0xe4eaf6), 1., None, 0.);
+                    cv.round_rect(
+                        tx,
+                        bar_y,
+                        (bar_w * frac).max(s(6.)),
+                        s(4.),
+                        s(2.),
+                        Some(ACCENT),
+                        1.,
+                        None,
+                        0.,
+                    );
+                } else if active {
                     cv.circle(r.right() - s(28.), r.y + s(45.), s(10.), ACCENT, 1.);
                     cv.draw_icon(
                         Icon::Check,
@@ -3215,6 +3360,15 @@ impl Panel {
                         r.y + s(45.),
                         s(14.),
                         0xffffff,
+                    );
+                } else if !entry.installed {
+                    cv.circle(r.right() - s(28.), r.y + s(45.), s(12.), BG_ACCENT_SOFT, 1.);
+                    cv.draw_icon(
+                        Icon::Download,
+                        r.right() - s(28.),
+                        r.y + s(45.),
+                        s(14.),
+                        ACCENT,
                     );
                 }
             }
@@ -4509,7 +4663,7 @@ impl Panel {
         next.store()?;
         let imported = install.is_some();
         if let Some((key, bytes)) = install
-            && let Err(e) = save(&format!("scene-{key}.atmos"), bytes)
+            && let Err(e) = save_scene(&key, bytes)
         {
             cfg.store()
                 .map_err(|restore| format!("场景保存失败：{e}。配置恢复失败：{restore}"))?;
@@ -4660,7 +4814,7 @@ impl Panel {
         }
         next.store()?;
         let result = if let Some(key) = remove {
-            std::fs::remove_file(path(&format!("scene-{key}.atmos")))
+            remove_scene(&key)
         } else {
             Ok(())
         };
@@ -4921,6 +5075,25 @@ impl Panel {
             let Some(item) = self.library.get(a - LIBRARY_BASE) else {
                 return Ok(false);
             };
+            if !item.installed {
+                let item_id = item.id.clone();
+                let official = item.official.clone();
+                if self
+                    .downloader
+                    .active_id()
+                    .is_some_and(|cur| cur.eq_ignore_ascii_case(&item_id))
+                {
+                    self.downloader.cancel();
+                    self.invalidate();
+                } else if self.downloader.active_id().is_some() {
+                    self.notify("正在下载其他官方壁纸，请稍候或先点击取消");
+                } else if let Some(scene) = official {
+                    self.notify(&format!("开始下载「{}」", scene.name));
+                    self.downloader.start(scene);
+                    self.invalidate();
+                }
+                return Ok(false);
+            }
             if pack::same_scene(&item.id, &cfg.scene(&id).package) {
                 if self.candidate.is_none() {
                     self.quick_page = (a - LIBRARY_BASE) / QUICK_COUNT;
@@ -5011,6 +5184,7 @@ impl Panel {
             1 => {
                 set_text(h, 85, &sc.date.map(|d| d.to_string()).unwrap_or_default());
                 if IsWindowVisible(h) == 0 {
+                    self.catalog_sync.ensure_started();
                     if let Err(e) = self.reload_library() {
                         eprintln!("加载壁纸库：{e}")
                     }
@@ -5165,8 +5339,9 @@ impl Panel {
                 MessageBoxW(
                     h,
                     w(&format!(
-                        "Atmosphere Desktop {}\r\n\r\n本地数据目录：%LOCALAPPDATA%\\Atmosphere\r\n气象与城市检索：© Open-Meteo.com\r\n运行环境：Rust · Win32 · Direct3D 11\r\n\r\n完整第三方依赖许可可通过命令行查看：\r\nAtmosphere.exe --licenses",
-                        env!("CARGO_PKG_VERSION")
+                        "Atmosphere Desktop {}\r\n\r\n壁纸目录：{}\r\n配置目录：%LOCALAPPDATA%\\Atmosphere\r\n气象与城市检索：© Open-Meteo.com\r\n运行环境：Rust · Win32 · Direct3D 11\r\n\r\n完整第三方依赖许可可通过命令行查看：\r\nAtmosphere.exe --licenses",
+                        env!("CARGO_PKG_VERSION"),
+                        scenes_dir().display()
                     ))
                     .as_ptr(),
                     w("许可与署名").as_ptr(),
@@ -5531,7 +5706,7 @@ mod tests {
             }
             assert_eq!(
                 panel.candidate.as_ref().unwrap().name,
-                pack::BUILTINS[1].name
+                panel.library[1].name
             );
             assert_eq!(cfg.common.package, live);
             panel.command(32, &mut cfg, &mut list, &mut paused).unwrap();

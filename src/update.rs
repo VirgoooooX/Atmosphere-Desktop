@@ -384,7 +384,7 @@ fn check() -> Result<Option<Available>> {
         .ok_or("不支持当前开发版自动更新")?;
     release_candidate(release, current, source)
 }
-fn sha256(data: &[u8]) -> Result<String> {
+pub(crate) fn sha256(data: &[u8]) -> Result<String> {
     let mut provider = std::ptr::null_mut();
     let mut digest = [0u8; 32];
     unsafe {

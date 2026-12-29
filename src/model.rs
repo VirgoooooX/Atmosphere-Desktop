@@ -148,16 +148,114 @@ pub fn path(file: &str) -> PathBuf {
         .join("Atmosphere")
         .join(file)
 }
+fn appdata_scenes_dir() -> PathBuf {
+    path("scenes")
+}
+#[cfg(not(test))]
+fn dir_writable(dir: &std::path::Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".write-probe-{}", std::process::id()));
+    if fs::write(&probe, b"").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+pub fn scenes_dir() -> PathBuf {
+    #[cfg(test)]
+    {
+        appdata_scenes_dir()
+    }
+    #[cfg(not(test))]
+    {
+        static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(parent) = exe.parent()
+            {
+                let local = parent.join("scenes");
+                if dir_writable(&local) {
+                    return local;
+                }
+            }
+            appdata_scenes_dir()
+        })
+        .clone()
+    }
+}
+pub fn scene_path(id: &str) -> PathBuf {
+    scenes_dir().join(format!("{id}.atmos"))
+}
+pub fn legacy_scene_path(id: &str) -> PathBuf {
+    path(&format!("scene-{id}.atmos"))
+}
+fn read_manifest_header(file_path: &std::path::Path) -> Option<crate::pack::Manifest> {
+    use std::io::Read;
+    let mut file = fs::File::open(file_path).ok()?;
+    let n = (file.metadata().ok()?.len().min(4096)) as usize;
+    if n < 5 {
+        return None;
+    }
+    let mut header = vec![0u8; n];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"ATM1" {
+        return None;
+    }
+    let line = header.get(4..n)?.split(|&b| b == 10).next()?;
+    serde_json::from_slice(line).ok()
+}
+pub fn find_scene_file(id: &str) -> Option<PathBuf> {
+    if !valid_id(id) {
+        return None;
+    }
+    let primary_dir = scenes_dir();
+    let appdata_dir = appdata_scenes_dir();
+    let dirs: Vec<&std::path::Path> = if primary_dir == appdata_dir {
+        vec![primary_dir.as_path()]
+    } else {
+        vec![primary_dir.as_path(), appdata_dir.as_path()]
+    };
+    for dir in &dirs {
+        let exact = dir.join(format!("{id}.atmos"));
+        if exact.is_file() {
+            return Some(exact);
+        }
+    }
+    for dir in &dirs {
+        if let Ok(files) = fs::read_dir(dir) {
+            for file in files.flatten() {
+                let p = file.path();
+                if p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("atmos"))
+                    && p.is_file()
+                    && let Some(m) = read_manifest_header(&p)
+                    && m.id.eq_ignore_ascii_case(id)
+                {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    let legacy = legacy_scene_path(id);
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
 pub fn read_package(name: &str) -> Result<Vec<u8>, String> {
     let file = std::fs::File::open(name).map_err(|e| e.to_string())?;
     use std::io::Read;
     let mut data = vec![];
-    file.take((64 << 20) + 1)
+    file.take((128 << 20) + 1)
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
     Ok(data)
 }
-fn valid_id(id: &str) -> bool {
+pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 48 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == 45)
 }
 
@@ -165,7 +263,8 @@ fn package_entry(id: &str) -> Result<(crate::pack::Manifest, Vec<u8>), String> {
     if !valid_id(id) {
         return Err("场景 ID 无效".into());
     }
-    let data = read_package(&path(&format!("scene-{id}.atmos")).to_string_lossy())?;
+    let file_path = find_scene_file(id).ok_or_else(|| "未找到本地场景文件".to_string())?;
+    let data = read_package(&file_path.to_string_lossy())?;
     let m = crate::pack::parse(&data)?.0;
     if !m.id.eq_ignore_ascii_case(id) {
         return Err("场景文件与 ID 不匹配".into());
@@ -203,13 +302,8 @@ pub fn validate_import(m: &crate::pack::Manifest) -> Result<(), String> {
 // Only an upgrade can shadow a built-in. A cheap header check may reject
 // obsolete files, but never authorizes loading one without full validation.
 fn upgrade(id: &str, version: u32) -> Option<(crate::pack::Manifest, Vec<u8>)> {
-    use std::io::Read;
-    let mut file = fs::File::open(path(&format!("scene-{id}.atmos"))).ok()?;
-    let mut header = [0; 4096];
-    let n = (file.metadata().ok()?.len().min(4096)) as usize;
-    file.read_exact(&mut header[..n]).ok()?;
-    let line = header.get(4..n)?.split(|&b| b == 10).next()?;
-    let manifest: crate::pack::Manifest = serde_json::from_slice(line).ok()?;
+    let file_path = find_scene_file(id)?;
+    let manifest = read_manifest_header(&file_path)?;
     if manifest.version <= version {
         return None;
     }
@@ -219,28 +313,79 @@ fn upgrade(id: &str, version: u32) -> Option<(crate::pack::Manifest, Vec<u8>)> {
 pub type CatalogFiles = Vec<(String, u64, Option<std::time::SystemTime>)>;
 
 pub fn catalog_files() -> Result<CatalogFiles, String> {
-    let mut entries = Vec::new();
-    let files = match fs::read_dir(path("")) {
-        Ok(files) => files,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(entries),
+    let mut by_id: BTreeMap<String, (String, u64, Option<std::time::SystemTime>)> = BTreeMap::new();
+    // 1. Legacy %LOCALAPPDATA%\Atmosphere\scene-<id>.atmos
+    match fs::read_dir(path("")) {
+        Ok(files) => {
+            for file in files.flatten() {
+                let name = file.file_name();
+                let Some(id) = name
+                    .to_str()
+                    .and_then(|s| s.strip_prefix("scene-"))
+                    .and_then(|s| s.strip_suffix(".atmos"))
+                    .filter(|s| valid_id(s))
+                else {
+                    continue;
+                };
+                if let Ok(meta) = file.metadata()
+                    && meta.is_file()
+                {
+                    by_id.insert(
+                        id.to_ascii_lowercase(),
+                        (id.to_owned(), meta.len(), meta.modified().ok()),
+                    );
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
-    };
-    for file in files.flatten() {
-        let name = file.file_name();
-        let Some(id) = name
-            .to_str()
-            .and_then(|s| s.strip_prefix("scene-"))
-            .and_then(|s| s.strip_suffix(".atmos"))
-            .filter(|s| valid_id(s))
-        else {
-            continue;
-        };
-        if let Ok(meta) = file.metadata()
-            && meta.is_file()
-        {
-            entries.push((id.to_owned(), meta.len(), meta.modified().ok()));
+    }
+    // 2. Fallback %LOCALAPPDATA%\Atmosphere\scenes\*.atmos (if distinct from install dir)
+    // 3. Primary <install-dir>\scenes\*.atmos (takes highest precedence)
+    let primary_dir = scenes_dir();
+    let appdata_dir = appdata_scenes_dir();
+    let mut scan_dirs = Vec::new();
+    if primary_dir != appdata_dir {
+        scan_dirs.push(appdata_dir);
+    }
+    scan_dirs.push(primary_dir);
+    for dir in scan_dirs {
+        match fs::read_dir(&dir) {
+            Ok(files) => {
+                for file in files.flatten() {
+                    let p = file.path();
+                    if !p
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("atmos"))
+                    {
+                        continue;
+                    }
+                    let Ok(meta) = file.metadata() else { continue };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let id = read_manifest_header(&p)
+                        .map(|m| m.id)
+                        .filter(|s| valid_id(s))
+                        .or_else(|| {
+                            p.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.strip_prefix("scene-").unwrap_or(s).to_owned())
+                                .filter(|s| valid_id(s))
+                        });
+                    let Some(id) = id else { continue };
+                    by_id.insert(
+                        id.to_ascii_lowercase(),
+                        (id, meta.len(), meta.modified().ok()),
+                    );
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
         }
     }
+    let mut entries: CatalogFiles = by_id.into_values().collect();
     entries.sort();
     Ok(entries)
 }
@@ -296,15 +441,23 @@ fn available() -> Result<Vec<(String, String)>, String> {
     Ok(catalog(&catalog_files()?))
 }
 
-pub fn save(file: &str, data: &[u8]) -> std::io::Result<()> {
+fn save_to_path(target: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::*;
-    fs::create_dir_all(path(""))?;
-    let tmp = path(&format!("{file}.tmp"));
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = target.with_extension(format!(
+        "{}.tmp",
+        target
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("part")
+    ));
     fs::write(&tmp, data)?;
     unsafe {
         if MoveFileExW(
             crate::w(&tmp.to_string_lossy()).as_ptr(),
-            crate::w(&path(file).to_string_lossy()).as_ptr(),
+            crate::w(&target.to_string_lossy()).as_ptr(),
             MOVEFILE_REPLACE_EXISTING,
         ) == 0
         {
@@ -314,6 +467,66 @@ pub fn save(file: &str, data: &[u8]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+pub fn save(file: &str, data: &[u8]) -> std::io::Result<()> {
+    save_to_path(&path(file), data)
+}
+pub fn save_scene(id: &str, data: &[u8]) -> std::io::Result<()> {
+    save_to_path(&scene_path(id), data)?;
+    let legacy = legacy_scene_path(id);
+    if legacy.is_file() {
+        let _ = fs::remove_file(legacy);
+    }
+    Ok(())
+}
+pub fn remove_scene(id: &str) -> std::io::Result<()> {
+    let mut removed = false;
+    let mut last_err = None;
+    let primary_dir = scenes_dir();
+    let appdata_dir = appdata_scenes_dir();
+    let mut dirs = vec![primary_dir.clone()];
+    if appdata_dir != primary_dir {
+        dirs.push(appdata_dir);
+    }
+    for dir in &dirs {
+        let exact = dir.join(format!("{id}.atmos"));
+        if exact.is_file() {
+            match fs::remove_file(&exact) {
+                Ok(()) => removed = true,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if let Ok(files) = fs::read_dir(dir) {
+            for file in files.flatten() {
+                let p = file.path();
+                if p.extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("atmos"))
+                    && p.is_file()
+                    && read_manifest_header(&p).is_some_and(|m| m.id.eq_ignore_ascii_case(id))
+                {
+                    match fs::remove_file(&p) {
+                        Ok(()) => removed = true,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+        }
+    }
+    let legacy = legacy_scene_path(id);
+    if legacy.is_file() {
+        match fs::remove_file(&legacy) {
+            Ok(()) => removed = true,
+            Err(e) => last_err = Some(e),
+        }
+    }
+    if removed {
+        Ok(())
+    } else if let Some(e) = last_err {
+        Err(e)
+    } else {
+        Ok(())
+    }
 }
 impl Config {
     pub fn store(&self) -> Result<(), String> {
