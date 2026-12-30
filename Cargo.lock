@@ -13,7 +13,7 @@ dependencies = [
 
 [[package]]
 name = "atmosphere-desktop"
-version = "0.8.6"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "crc32fast",
