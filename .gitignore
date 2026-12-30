@@ -1,6 +1,8 @@
 /target/
 /.run/
 /scene-sources/
+/ui/node_modules/
+/assets/scenes/forbidden-city-corner-tower.atmos
 .env
 .env.*
 *.log

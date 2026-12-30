@@ -1013,11 +1013,6 @@ impl Renderer {
             qa_layer_filter: self.qa_layer_filter,
         })
     }
-    pub fn clear_overlay(&mut self) {
-        if let Some(gpu) = &mut self.pipeline {
-            gpu.overlay = None;
-        }
-    }
     pub unsafe fn resize_preview(&mut self, width: u32, height: u32) -> Result<()> {
         let gpu = self.pipeline.as_mut().ok_or_else(asleep)?;
         let size = [width as f32, height as f32];
@@ -1042,11 +1037,9 @@ impl Renderer {
         self.size = size;
         Ok(())
     }
-    // Upload only when Win32 repaints controls, never read back a live GPU frame.
-    pub unsafe fn update_overlay(&mut self, pixels: &[u8], pitch: u32) -> Result<()> {
+    // Configure hardware-antialiased rounded preview corners against the surrounding bezel color.
+    pub unsafe fn set_preview_corners(&mut self, bezel_rgb: u32, radius_px: f32) -> Result<()> {
         let gpu = self.pipeline.as_mut().ok_or_else(asleep)?;
-        let [width, height] = self.size.map(|v| v as u32);
-        assert!(pitch >= width * 4 && pixels.len() >= ((height - 1) * pitch + width * 4) as usize);
         if gpu.overlay.is_none() {
             let mut shader = None;
             gpu.device.CreatePixelShader(
@@ -1057,8 +1050,8 @@ impl Renderer {
             let mut tex = None;
             gpu.device.CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
-                    Width: width,
-                    Height: height,
+                    Width: 1,
+                    Height: 1,
                     MipLevels: 1,
                     ArraySize: 1,
                     Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1077,9 +1070,15 @@ impl Renderer {
                 .CreateShaderResourceView(tex.as_ref().unwrap(), None, Some(&mut view))?;
             gpu.overlay = Some((shader.unwrap(), view.unwrap()));
         }
+        let px = [
+            ((bezel_rgb >> 16) & 0xFF) as u8,
+            ((bezel_rgb >> 8) & 0xFF) as u8,
+            (bezel_rgb & 0xFF) as u8,
+            radius_px.round().clamp(0.0, 255.0) as u8,
+        ];
         let resource = gpu.overlay.as_ref().unwrap().1.GetResource()?;
         gpu.ctx
-            .UpdateSubresource(&resource, 0, None, pixels.as_ptr().cast(), pitch, 0);
+            .UpdateSubresource(&resource, 0, None, px.as_ptr().cast(), 4, 0);
         Ok(())
     }
     unsafe fn texture(

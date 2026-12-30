@@ -2,6 +2,7 @@ use crate::weather::*;
 use chrono::{Datelike, Local, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::PathBuf};
+#[cfg(test)]
 pub const NAMES: [&str; 14] = [
     "晴朗",
     "少云",
@@ -120,6 +121,16 @@ impl Scene {
         }
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowState {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
@@ -142,6 +153,8 @@ pub struct Config {
     pub disable_icon_weather: bool,
     pub disable_taskbar_weather: bool,
     pub disable_update_check: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowState>,
 }
 pub fn path(file: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
@@ -196,15 +209,15 @@ fn read_manifest_header(file_path: &std::path::Path) -> Option<crate::pack::Mani
     use std::io::Read;
     let mut file = fs::File::open(file_path).ok()?;
     let n = (file.metadata().ok()?.len().min(4096)) as usize;
-    if n < 5 {
+    if n < 6 {
         return None;
     }
     let mut header = vec![0u8; n];
     file.read_exact(&mut header).ok()?;
-    if &header[..4] != b"ATM1" {
+    let line = header.get(4..n)?.split(|&b| b == 10).next()?;
+    if !line.starts_with(b"{") {
         return None;
     }
-    let line = header.get(4..n)?.split(|&b| b == 10).next()?;
     serde_json::from_slice(line).ok()
 }
 pub fn find_scene_file(id: &str) -> Option<PathBuf> {
@@ -391,9 +404,11 @@ pub fn catalog_files() -> Result<CatalogFiles, String> {
 }
 
 fn external_label(id: &str) -> String {
-    package_entry(id)
-        .map(|(m, _)| format!("{} · v{} ({id})", m.name.replace('&', "&&"), m.version))
-        .unwrap_or_else(|_| format!("{id} · 无法读取"))
+    find_scene_file(id)
+        .and_then(|p| read_manifest_header(&p))
+        .filter(|m| m.id.eq_ignore_ascii_case(id) && !m.name.trim().is_empty() && m.version > 0)
+        .map(|m| format!("{} · v{} ({id})", m.name.replace('&', "&&"), m.version))
+        .unwrap_or_else(|| format!("{id} · 无法读取"))
 }
 
 pub fn catalog(files: &CatalogFiles) -> Vec<(String, String)> {
@@ -669,6 +684,7 @@ impl Config {
         }
         true
     }
+    #[cfg(test)]
     pub fn forecast(&self) -> Option<&Forecast> {
         self.effective_city(None)
             .and_then(|city| self.forecast_for(city))
@@ -736,6 +752,7 @@ impl Simulation {
         self.initialized && self.fade_age >= 1.8 && self.snow_age >= 2.
     }
 
+    #[cfg(test)]
     pub fn tick(&mut self, scene: &Scene, cfg: &Config, dt: f32) {
         self.tick_for(scene, cfg, None, dt);
     }

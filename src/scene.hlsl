@@ -20,27 +20,26 @@ Texture2D thinSnow:register(t10),mediumSnow:register(t11),overcastSnow:register(
 Texture2D thinOvercast:register(t14),mediumOvercast:register(t15),thinNight:register(t16),mediumNight:register(t17);
 Texture2D overcastClear:register(t18),winterCloud:register(t19),winterNight:register(t20),snowSky:register(t21);
 Texture2D<float> sceneDepth:register(t22),sceneDepthB:register(t23);
-// Final pass on the settings swap chain only. Black is the transparent
-// background of the DirectWrite control surface. Keep particles below it.
+// Final pass on the settings swap chain only. 1x1 control texel stores
+// (bezel_r, bezel_g, bezel_b, corner_radius_px / 255) for hardware-antialiased rounded corners.
 Texture2D controls:register(t24);
 // Steady-state screen-resolution pre-composited background (10-bit RGB).
 Texture2D cachedBg:register(t25);
 Texture2D lunarMap:register(t26);
 float4 previewPS(float4 pos:SV_Position):SV_Target {
- float3 c=controls.Load(int3(pos.xy,0)).bgr;
- float fade=smoothstep(.50,1.,pos.y/size.y)*.69;
+ float4 cfg=controls.Load(int3(0,0,0));
+ float r=cfg.a*255.;
  float transition=saturate(-1.-frame)*.24;
- float coverage=1.;
- if(c.r<c.g && c.g<c.b && c.b<.44){
-   coverage=saturate(c.b/.36);
-   c/=max(.001,coverage);
+ float corner=0.;
+ if(r>.5){
+  float2 hs=size*.5;
+  float2 q=abs(pos.xy-hs)-(hs-r);
+  float dist=length(max(q,0.))+min(max(q.x,q.y),0.)-r;
+  corner=smoothstep(-.65,.65,dist);
  }
- // Neutral white labels are antialiased against black.
- if(max(abs(c.r-c.g),abs(c.b-c.g))<.012) {coverage=c.g;c=1.;}
- float a=coverage+(fade+transition*(1.-fade))*(1.-coverage);
- float3 tint=lerp(float3(.025,.065,.14),float3(.95,.97,1.),transition);
- float3 bg=tint*fade+float3(.95,.97,1.)*transition*(1.-fade);
- return float4((c*coverage+bg*(1.-coverage))/max(.001,a),a);
+ float a=max(corner,transition);
+ float3 col=lerp(float3(.95,.97,1.),cfg.rgb,saturate(corner/max(.001,a)));
+ return float4(col,a);
 }
 SamplerState s;
 float4 vs(uint id:SV_VertexID):SV_Position{return float4(id==2?3:-1,id==1?3:-1,0,1);}

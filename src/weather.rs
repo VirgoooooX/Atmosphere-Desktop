@@ -61,6 +61,7 @@ pub struct Forecast {
 impl Forecast {
     /// The settings snapshot only paints current weather. Don't allocate/copy
     /// up to 720 hourly samples each UI repaint.
+    #[cfg(test)]
     pub fn display_snapshot(&self) -> Self {
         Self {
             city: self.city.clone(),
@@ -85,14 +86,12 @@ pub enum Reply {
 }
 pub struct Network {
     pub pending: Option<Receiver<Reply>>,
-    pub next: i64,
     pub status: String,
 }
 impl Network {
     pub fn new() -> Self {
         Self {
             pending: None,
-            next: 0,
             status: String::new(),
         }
     }

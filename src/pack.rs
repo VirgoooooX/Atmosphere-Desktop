@@ -138,11 +138,25 @@ fn optional_frozen<'de, D: serde::Deserializer<'de>>(
     FrozenDescriptor::deserialize(d).map(Some)
 }
 impl Manifest {
+    #[cfg(test)]
     pub fn has_frozen(&self) -> bool {
         self.frozen.is_some()
     }
     pub fn freeze_policy(&self) -> Option<crate::freeze::Policy> {
         self.frozen.as_ref().map(|f| f.policy.clone())
+    }
+    pub(crate) fn layer_span(&self, target_idx: usize) -> Option<(usize, usize)> {
+        if self.lengths.is_empty() {
+            return None;
+        }
+        let idx = if target_idx < self.lengths.len() {
+            target_idx
+        } else {
+            0
+        };
+        let offset = self.lengths.iter().take(idx).sum();
+        let len = *self.lengths.get(idx)?;
+        Some((offset, len))
     }
 }
 /// A scene declares a precise provider request point and an IANA-style timezone,
@@ -707,6 +721,7 @@ pub fn decode(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
     }
     decode_webp_rgba(&mut dec, w, h)
 }
+#[cfg(test)]
 pub fn decode_preview(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut dec = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
     let (w, h) = dec.dimensions();

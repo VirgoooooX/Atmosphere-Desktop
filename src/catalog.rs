@@ -160,6 +160,14 @@ fn preview_cache_path(id: &str) -> PathBuf {
     model::path("previews").join(format!("{id}.webp"))
 }
 
+pub fn cached_preview_bytes(id: &str) -> Option<Vec<u8>> {
+    if let Some(bytes) = embedded_preview(id) {
+        return Some(bytes.to_vec());
+    }
+    let cache = preview_cache_path(id);
+    fs::read(&cache).ok().filter(|b| !b.is_empty())
+}
+
 fn http_agent(timeout: Duration) -> ureq::Agent {
     use ureq::tls::{TlsConfig, TlsProvider};
     ureq::Agent::config_builder()
@@ -328,14 +336,6 @@ impl CatalogSync {
                 }
             }
         }
-    }
-}
-
-pub fn format_size(bytes: u64) -> String {
-    if bytes >= 1024 * 1024 {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    } else {
-        format!("{} KB", (bytes / 1024).max(1))
     }
 }
 

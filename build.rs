@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/Atmosphere.ico");
     println!("cargo:rerun-if-changed=src/scene.hlsl");
     println!("cargo:rerun-if-changed=src/bc_compress.hlsl");
+    println!("cargo:rerun-if-changed=ui/dist/index.html");
     println!("cargo:rerun-if-env-changed=FXC");
     let sdk_tool = |name: &str| {
         let root =

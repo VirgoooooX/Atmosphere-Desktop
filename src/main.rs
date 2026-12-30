@@ -17,6 +17,7 @@ mod ui;
 mod ui_draw;
 mod update;
 mod weather;
+mod webview;
 use model::*;
 use weather::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -63,8 +64,8 @@ fn low_fps_clock() {
 
 const TRAY: u32 = WM_APP + 1;
 const ACTION: u32 = WM_APP + 2;
+const WEB_MSG: u32 = WM_APP + 3;
 const RESTORE_TIMER: usize = 1;
-const WM_MOUSELEAVE: u32 = 0x02A3;
 static FLAGS: AtomicU32 = AtomicU32::new(0);
 static DIRTY: AtomicU32 = AtomicU32::new(1);
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
@@ -102,12 +103,6 @@ impl Drop for UserDataGuard {
 unsafe extern "system" fn proc(h: HWND, msg: u32, a: usize, b: isize) -> isize {
     unsafe {
         match msg {
-            WM_TIMER if a == ui::MOTION_TIMER => {
-                if let Some(p) = panel_ptr(h) {
-                    p.motion_tick()
-                }
-                return 0;
-            }
             WM_TIMER if a == RESTORE_TIMER => {
                 KillTimer(h, RESTORE_TIMER);
                 if IsWindowVisible(h) != 0 && IsIconic(h) != 0 {
@@ -115,18 +110,47 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, a: usize, b: isize) -> isize {
                     SetForegroundWindow(h);
                 }
             }
-            WM_NCHITTEST => {
-                let mut pt = POINT {
-                    x: b as i16 as i32,
-                    y: (b >> 16) as i16 as i32,
-                };
-                if ScreenToClient(h, &mut pt) != 0
-                    && let Some(panel) = panel_ptr(h)
-                    && panel.caption_at(pt.x as f32, pt.y as f32)
-                {
-                    return HTCAPTION as isize;
+            WM_NCCALCSIZE if a != 0 => {
+                let params = &mut *(b as *mut NCCALCSIZE_PARAMS);
+                if IsZoomed(h) != 0 {
+                    let mut info = MONITORINFO {
+                        cbSize: size_of::<MONITORINFO>() as _,
+                        ..Default::default()
+                    };
+                    let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+                    if GetMonitorInfoW(mon, &mut info) != 0 {
+                        params.rgrc[0] = info.rcWork;
+                    }
                 }
-                return DefWindowProcW(h, msg, a, b);
+                return 0;
+            }
+            WM_GETMINMAXINFO => {
+                let mmi = &mut *(b as *mut MINMAXINFO);
+                let dpi = panel_ptr(h)
+                    .map_or_else(|| GetDpiForWindow(h).max(96) as i32, |p| p.dpi());
+                mmi.ptMinTrackSize.x = (920.0 * dpi as f32 / 96.0).round() as i32;
+                mmi.ptMinTrackSize.y = (600.0 * dpi as f32 / 96.0).round() as i32;
+                return 0;
+            }
+            WM_ENTERSIZEMOVE => {
+                if let Some(p) = panel_ptr(h) {
+                    p.begin_size_move();
+                }
+            }
+            WM_EXITSIZEMOVE => {
+                if let Some(p) = panel_ptr(h) {
+                    p.end_size_move();
+                }
+                PostMessageW(h, ACTION, 50, 0);
+            }
+            WM_SIZE => {
+                if let Some(p) = panel_ptr(h) {
+                    let w = (b & 0xFFFF) as i16 as i32;
+                    let h_px = ((b >> 16) & 0xFFFF) as i16 as i32;
+                    if a != SIZE_MINIMIZED as usize {
+                        p.on_resize(w, h_px);
+                    }
+                }
             }
             WM_ERASEBKGND => {
                 if panel_ptr(h).is_some() {
@@ -135,63 +159,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, a: usize, b: isize) -> isize {
                 return DefWindowProcW(h, msg, a, b);
             }
             WM_PAINT => {
-                if let Some(p) = panel_ptr(h) {
+                if panel_ptr(h).is_some() {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(h, &mut ps);
                     if !hdc.is_null() {
-                        p.paint(hdc);
+                        // Match Windows 11 Mica Light (#F3F3F3) before WebView2 attaches.
+                        let brush = CreateSolidBrush(0x00F3F3F3);
+                        FillRect(hdc, &ps.rcPaint, brush);
+                        DeleteObject(brush as _);
                     }
                     EndPaint(h, &ps);
                     return 0;
-                }
-                return DefWindowProcW(h, msg, a, b);
-            }
-            WM_MOUSEMOVE => {
-                if let Some(p) = panel_ptr(h) {
-                    let x = (b & 0xFFFF) as i16 as f32;
-                    let y = ((b >> 16) & 0xFFFF) as i16 as f32;
-                    p.on_mouse_move(x, y);
-                }
-            }
-            WM_MOUSELEAVE => {
-                if let Some(p) = panel_ptr(h) {
-                    p.on_mouse_leave();
-                }
-            }
-            WM_LBUTTONDOWN => {
-                if let Some(p) = panel_ptr(h) {
-                    let x = (b & 0xFFFF) as i16 as f32;
-                    let y = ((b >> 16) & 0xFFFF) as i16 as f32;
-                    p.on_mouse_down(x, y);
-                }
-            }
-            WM_LBUTTONUP => {
-                if let Some(p) = panel_ptr(h) {
-                    let x = (b & 0xFFFF) as i16 as f32;
-                    let y = ((b >> 16) & 0xFFFF) as i16 as f32;
-                    p.on_mouse_up(x, y);
-                }
-            }
-            WM_MOUSEWHEEL => {
-                if let Some(p) = panel_ptr(h) {
-                    let delta = ((a >> 16) & 0xFFFF) as i16;
-                    p.on_wheel(delta);
-                }
-            }
-            WM_KEYDOWN => {
-                if let Some(p) = panel_ptr(h)
-                    && p.on_key_down(a as u32)
-                {
-                    return 0;
-                }
-                return DefWindowProcW(h, msg, a, b);
-            }
-            WM_SETCURSOR => {
-                if (b & 0xFFFF) as u32 == 1
-                    && let Some(p) = panel_ptr(h)
-                    && p.on_set_cursor()
-                {
-                    return 1;
                 }
                 return DefWindowProcW(h, msg, a, b);
             }
@@ -199,23 +177,6 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, a: usize, b: isize) -> isize {
                 if let Some(p) = panel_ptr(h) {
                     let new_dpi = (a & 0xFFFF) as i32;
                     p.handle_dpi_changed(new_dpi, b as *const RECT);
-                }
-            }
-            WM_CTLCOLOREDIT => {
-                if let Some(p) = panel_ptr(h) {
-                    SetTextColor(a as _, ui_draw::colorref(ui_draw::TEXT_PRIMARY));
-                    SetBkColor(a as _, ui_draw::colorref(ui_draw::BG_CARD));
-                    return p.edit_bg_brush() as isize;
-                }
-                return GetStockObject(WHITE_BRUSH) as isize;
-            }
-            WM_CTLCOLORSTATIC => {
-                SetBkMode(a as _, TRANSPARENT as _);
-                return GetStockObject(WHITE_BRUSH) as isize;
-            }
-            WM_COMMAND if matches!(a >> 16, 0x0100 | 0x0200) => {
-                if let Some(p) = panel_ptr(h) {
-                    p.invalidate();
                 }
             }
             WM_CLOSE => {
@@ -303,13 +264,44 @@ unsafe fn tray(h: HWND, op: u32) -> bool {
         },
         ..Default::default()
     };
-    let tip = w("Atmosphere · 山谷林海");
+    let tip = w("Atmosphere");
     n.szTip[..tip.len()].copy_from_slice(&tip);
     let ok = Shell_NotifyIconW(op, &n) != 0;
     if !icon.is_null() {
         DestroyIcon(icon);
     }
     ok
+}
+
+fn format_tray_tip(names: &[&str], active: usize, independent: bool) -> String {
+    let cur = names
+        .get(active)
+        .or_else(|| names.first())
+        .copied()
+        .unwrap_or("")
+        .trim();
+    if cur.is_empty() {
+        return "Atmosphere".into();
+    }
+    if independent && names.len() > 1 && names.iter().any(|&n| !n.trim().is_empty() && n.trim() != cur) {
+        format!("Atmosphere · {cur} 等 {} 屏", names.len())
+    } else {
+        format!("Atmosphere · {cur}")
+    }
+}
+
+unsafe fn set_tray_tip(h: HWND, text: &str) {
+    let mut n = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as _,
+        hWnd: h,
+        uID: 1,
+        uFlags: NIF_TIP,
+        ..Default::default()
+    };
+    let mut units: Vec<u16> = text.encode_utf16().take(n.szTip.len() - 1).collect();
+    units.push(0);
+    n.szTip[..units.len()].copy_from_slice(&units);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
 }
 unsafe fn update_notice(h: HWND, tag: &str) {
     let mut n = NOTIFYICONDATAW {
@@ -887,6 +879,7 @@ unsafe fn run(
     let streamer = scene_loader::LayerStreamer::new();
     let mut static_states: Vec<StaticState> = Vec::new();
     let mut last_evict = start;
+    let mut last_tray_tip = String::new();
     loop {
         let mut msg = MSG::default();
         let mut rebuild = false;
@@ -897,6 +890,7 @@ unsafe fn run(
             if msg.message == ACTION {
                 if msg.wParam == 99 {
                     tray(h, NIM_ADD);
+                    last_tray_tip.clear();
                     rebuild = true;
                 } else {
                     let previewing = panel.candidate.is_some();
@@ -914,10 +908,6 @@ unsafe fn run(
                         } else {
                             accent::Sync::new()
                         };
-                    }
-                    // WM_PAINT re-enters the panel. Finish command handling before dispatching it.
-                    if IsWindowVisible(h) != 0 && IsIconic(h) == 0 && panel.first_frame_ready() {
-                        UpdateWindow(h);
                     }
                     if !previewing
                         && matches!(msg.wParam, 7 | 203)
@@ -945,13 +935,58 @@ unsafe fn run(
                     update = Instant::now();
                 }
                 DIRTY.store(1, Relaxed);
-            } else if msg.message == WM_KEYDOWN
-                && ((msg.hwnd == h || msg.wParam == 9 && IsChild(h, msg.hwnd) != 0)
-                    && panel.on_key_down(msg.wParam as u32)
-                    || msg.wParam == 0x0D && panel.on_enter_in_edit())
-            {
-                continue;
-            } else if IsWindowVisible(h) == 0 || IsDialogMessageW(h, &msg) == 0 {
+            } else if msg.message == WEB_MSG {
+                for raw in panel.take_web_messages() {
+                    let previewing = panel.candidate.is_some();
+                    let id = list[panel.index].mon.id.clone();
+                    let before = cfg.scene(&id).clone();
+                    let was_disabled = cfg.disable_accent_sync;
+                    match panel.handle_web_message(&raw, &mut cfg, &mut list, &mut paused) {
+                        Ok((save, weather_now)) => {
+                            if save {
+                                persist(&cfg);
+                            }
+                            if weather_now {
+                                weather_check = Instant::now();
+                            }
+                        }
+                        Err(e) => alert(&e),
+                    }
+                    if !diagnostic && was_disabled != cfg.disable_accent_sync {
+                        accent = if cfg.disable_accent_sync {
+                            None
+                        } else {
+                            accent::Sync::new()
+                        };
+                    }
+                    if !previewing {
+                        let after = cfg.scene(&id);
+                        if after.mode == 3
+                            && (before.mode != 3 || raw.contains("\"reshuffle\":true"))
+                        {
+                            if cfg.independent {
+                                list[panel.index].sim = Simulation::default();
+                            } else {
+                                shared = Simulation::default();
+                                for screen in &mut list {
+                                    screen.sim = Simulation::default();
+                                }
+                            }
+                        } else if before.day != after.day || before.mode != after.mode {
+                            if cfg.independent {
+                                list[panel.index].sim.elapsed = 0.;
+                            } else {
+                                shared.elapsed = 0.;
+                                for screen in &mut list {
+                                    screen.sim.elapsed = 0.;
+                                }
+                            }
+                        }
+                    }
+                    update = Instant::now();
+                }
+                DIRTY.store(1, Relaxed);
+            } else {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1080,6 +1115,9 @@ unsafe fn run(
         let mut changed = false;
         let mut draw_failed = false;
         let panel_hidden = IsWindowVisible(h) == 0 || IsIconic(h) != 0 || FLAGS.load(Relaxed) != 0;
+        if let Some(deadline) = panel.poll_lifecycle(now) {
+            next = next.min(deadline);
+        }
         if panel_hidden {
             panel.release_idle_preview();
         }
@@ -1603,17 +1641,7 @@ unsafe fn run(
                 // The panel network only handles the explicit city search.
                 Reply::Weather(_) => {}
                 Reply::Cities(v) => {
-                    if v.is_empty() {
-                        panel.net.status = "没有匹配的城市".into()
-                    } else if IsWindowVisible(h) != 0 {
-                        let i = panel
-                            .city_options(&v.iter().map(|c| c.name.as_str()).collect::<Vec<_>>());
-                        if i != 0 {
-                            cfg.set_manual_city(v[i - 1].clone());
-                            weather_check = Instant::now();
-                            persist(&cfg);
-                        }
-                    }
+                    panel.set_city_results(v);
                 }
             }
         }
@@ -1671,7 +1699,13 @@ unsafe fn run(
             weather_check = now + Duration::from_millis(500);
         }
         next = next.min(weather_check);
-        if !panel_hidden && (changed || now >= update) {
+        let tip_names: Vec<&str> = list.iter().map(|s| s.gpu.layers.name.as_str()).collect();
+        let tip = format_tray_tip(&tip_names, panel.index, cfg.independent);
+        if tip != last_tray_tip {
+            set_tray_tip(h, &tip);
+            last_tray_tip = tip;
+        }
+        if (!panel_hidden || panel.pending_show()) && (changed || now >= update) {
             panel.status(&cfg, &list, paused);
             update = now + Duration::from_secs(1);
         }
@@ -1740,6 +1774,22 @@ unsafe fn app() -> Result<(), String> {
     if arg == "--icon-probe" {
         return icon_snow::probe();
     }
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+    let _com = {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+        if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() {
+            Some(ComGuard)
+        } else {
+            None
+        }
+    };
     let name = w("AtmosphereDesktopController");
     let mutex = CreateMutexW(null(), 0, name.as_ptr());
     if mutex.is_null() {
@@ -1789,7 +1839,7 @@ unsafe fn app() -> Result<(), String> {
         0,
         name.as_ptr(),
         w("Atmosphere · 场景与天气").as_ptr(),
-        WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         ui::WIN_W as i32,
