@@ -7,7 +7,7 @@
 直接复包现有[灯塔](lighthouse-coast/README.md)或[草甸](alpine-meadow/README.md)无需导出。新建真实几何场景、变更机位或重做遮挡时，按[深度规范](../../docs/depth-particles.md)逐态制作。下面以灯塔无雪母工程为例。需要 Blender 5.2.6、已归档的母工程和与之对应的图像包。先确认内存余量，再从仓库根目录运行，输出目录必须不存在。
 
 ```powershell
-blender -b --disable-autoexec --python-exit-code 2 --threads 2 scene-sources/lighthouse-coast/blender/summer-clear.blend --python scripts/scenes/export_depth_scene.py -- --out .run/lighthouse-depth-clear --base-pack assets/scenes/lighthouse-coast.atmos --semantic-map scripts/scenes/lighthouse-coast/lighthouse-semantic-map.json --threads 2
+blender -b --disable-autoexec --python-exit-code 2 --threads 2 scene-sources/lighthouse-coast/blender/01-基础母版.blend --python scripts/scenes/export_depth_scene.py -- --out .run/lighthouse-depth-clear --base-pack assets/scenes/lighthouse-coast.atmos --semantic-map scripts/scenes/lighthouse-coast/lighthouse-semantic-map.json --threads 2
 ```
 
 检查输出目录中的 `summer-clear.atdp`、`depth.r16`、`semantic.r8`、四张 EXR 和 `report.json`。新场景应换用本场景的工程、图像包和语义规则。`--base-pack` 绑定实际编码后的有序图像字节。不能直接借用另一场景的包。
