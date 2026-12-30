@@ -491,12 +491,13 @@ fn serve_virtual_uri(uri: &str) -> (i32, &'static str, &'static str, Vec<u8>) {
         let decoded = percent_decode(raw_id);
         let id = decoded.strip_suffix(".webp").unwrap_or(&decoded);
         if let Some(bytes) = resolve_cover_webp(id) {
-            return (
-                200,
-                "OK",
-                "Content-Type: image/webp\r\nCache-Control: public, max-age=3600",
-                bytes,
-            );
+            let ct = match sniff_image_mime(&bytes) {
+                "image/png" => "Content-Type: image/png\r\nCache-Control: public, max-age=3600",
+                "image/jpeg" => "Content-Type: image/jpeg\r\nCache-Control: public, max-age=3600",
+                "image/bmp" => "Content-Type: image/bmp\r\nCache-Control: public, max-age=3600",
+                _ => "Content-Type: image/webp\r\nCache-Control: public, max-age=3600",
+            };
+            return (200, "OK", ct, bytes);
         }
     }
     (404, "Not Found", "Content-Type: text/plain", Vec::new())
@@ -571,8 +572,34 @@ fn fast_slice_layer_from_file(path: &std::path::Path, target_idx: usize) -> Opti
     Some(buf)
 }
 
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else {
+        "image/webp"
+    }
+}
+
+static COVER_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
+
+pub fn invalidate_cover(id: &str) {
+    let lookup_id = if id.eq_ignore_ascii_case("mountain") {
+        ""
+    } else {
+        id
+    };
+    if let Some(cache) = COVER_CACHE.get()
+        && let Ok(mut guard) = cache.lock()
+    {
+        guard.remove(lookup_id);
+    }
+}
+
 fn resolve_cover_webp(id: &str) -> Option<Vec<u8>> {
-    static COVER_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
     let lookup_id = if id.eq_ignore_ascii_case("mountain") {
         ""
     } else {

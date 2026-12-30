@@ -12,6 +12,7 @@ cbuffer Frame : register(b0) {
  float wet,glassOpacity,richSnow,hasSnowSky;
  float hasDepth,depthMix,hasDepthA,hasDepthB;
  float2 flashCenter;float depthNear,depthLog;
+ float singleImage,customTint,customSky,imageAspect;
 }
 // Preserve the nine historical slots and particle atlas t9 for format 1/2 packs.
 Texture2D summer:register(t0),spring:register(t1),autumn:register(t2),winter:register(t3),
@@ -49,6 +50,9 @@ float hash(float2 p){
  return frac((a.x+a.y)*a.z);
 }
 float skyWeight(float2 uv){
+ if(singleImage>.5){
+  return customSky>.5?smoothstep(.62,.16,uv.y):0.;
+ }
  float visible=0;
  if(hasSky){
   visible=sky.SampleLevel(s,uv,0).r;
@@ -69,10 +73,12 @@ float digit(float2 p,float value){
 }
 
 float2 crop(float2 screen){
- float aspect=size.x/size.y*.5625;
+ float imgAspect=singleImage>.5?max(imageAspect,.1):(16./9.);
+ float aspect=size.x/size.y/imgAspect;
  float2 scale=min(1,float2(aspect,1/aspect));
- // Match Windows Fill: no overscan, centred horizontally, 1/3 top / 2/3 bottom vertically.
- return float2(.5,1./3.)+(screen-float2(.5,1./3.))*scale;
+ // Match Windows Fill: no overscan, centred horizontally, 1/3 top / 2/3 bottom vertically (centred for custom single images).
+ float cy=singleImage>.5?.5:(1./3.);
+ return float2(.5,cy)+(screen-float2(.5,cy))*scale;
 }
 float localSnow(float2 uv){
  float4 field=terrain.SampleLevel(s,uv,0);
@@ -229,13 +235,29 @@ float3 richBackground(float2 uv){
  float3 lightTint=morning?float3(1.06,1.01,.93):float3(1.075,.99,.91);
  return saturate(lerp(c,c*lightTint,twilight*.65)*exposure);
 }
+float3 singleImageBackground(float2 uv){
+ float3 c=summer.SampleLevel(s,uv,0).rgb;
+ if(customTint<=.5)return saturate(c*exposure);
+ float cloud=cloudAmount();
+ float direct=(1-covered)*(1-smoothstep(0,1,cloud));
+ float warmth=(glow*.22+gold*.15)*direct;
+ float cold=blue*(1-.45*cloud);
+ float brightness=lerp(1.-.12*cloud-wet*.06+warmth*.18,.58-.10*cloud-wet*.06,night)-.04*cold;
+ c=saturate(c*brightness*lerp(1.,.92,covered));
+ c=saturate(lerp(dot(c,float3(.213,.715,.072)),c,1.-.22*cloud-.14*night+warmth*.20));
+ float3 nightTint=lerp(float3(1.,1.,1.),float3(.86,.91,1.04),night*.55);
+ float3 warmTint=morning?float3(1.06,1.01,.94):float3(1.07,.99,.91);
+ c*=lerp(nightTint,warmTint,saturate(warmth*2.2)*(1.-night));
+ return saturate(c*exposure);
+}
 float3 background(float2 screen){
 #ifdef ATMOSPHERE_CACHED_BG
  return cachedBg.SampleLevel(s,screen,0).rgb;
 #else
  float2 uv=crop(screen);
  float3 result=0;
- [branch]if(richSnow)result=richBackground(uv);
+ [branch]if(singleImage>.5)result=singleImageBackground(uv);
+ else if(richSnow)result=richBackground(uv);
  else result=legacyBackground(uv,screen);
  return result;
 #endif
@@ -510,10 +532,12 @@ float3 air(float3 c,float2 screen){
  return lerp(base,c,visible);
 }
 float3 atmosphere(float3 c,float2 screen,float direct){
+ bool singleNoTint=singleImage>.5&&customTint<=.5;
+ if(singleNoTint&&customSky<=.5)return c;
  float warm=(glow+gold*.38)*direct;
  float twilight=saturate(warm+blue*(1.-covered));
- bool shadows=cover>.01&&direct>.015&&night<.99;
- bool needsDistance=shadows||fog>.025||flash>.001;
+ bool shadows=!singleNoTint&&cover>.01&&direct>.015&&night<.99;
+ bool needsDistance=shadows||(!singleNoTint&&fog>.025)||flash>.001;
  [branch]if(twilight<=.001&&!needsDistance)return c;
  float2 uv=crop(screen);
  float2 pos=float2(uv.x*1.77778,uv.y);
@@ -521,7 +545,7 @@ float3 atmosphere(float3 c,float2 screen,float direct){
  float side=(morning?-.36:.36)*sqrt(saturate(1.-noon));
  float2 sun=float2(.5+side,.47-noon*.62);
  float2 ds=(uv-sun)*float2(1.77778,1.);
- [branch]if(twilight>.001){
+ [branch]if(twilight>.001&&(!singleNoTint||sky>.001)){
   float h2=(uv.y-.49)*(uv.y-.49);
   float low=exp(-sqrt(h2+.00045)*4.6);
   float front=exp(-dot(ds,ds)*2.8);
@@ -529,10 +553,10 @@ float3 atmosphere(float3 c,float2 screen,float direct){
   float horizon=exp(-h2*146.);
   float nearSun=exp(-dot(ds,ds)*23.);
   float scatter=low*(.095+.47*front)+horizon*.19*front;
-  c=lerp(c,hue,saturate(warm*scatter)*lerp(.13,1.,sky));
+  c=lerp(c,hue,saturate(warm*scatter)*lerp(singleNoTint?0.:.13,1.,sky));
   c+=warm*nearSun*sky*float3(.29,.153,.061);
   c=lerp(c,float3(.12,.24,.46),(.17*blue+.07*warm*(1.-front))*sky*(1.-covered));
-  c*=1.+float3(.139,.013,-.115)*warm*(.36+.64*front)*(1.-sky);
+  if(!singleNoTint)c*=1.+float3(.139,.013,-.115)*warm*(.36+.64*front)*(1.-sky);
  }
  [branch]if(!needsDistance)return c;
  float dist=1.-smoothstep(.33,1.,uv.y);
@@ -553,7 +577,7 @@ float3 atmosphere(float3 c,float2 screen,float direct){
   float shade=smoothstep(cloudThreshold()-.04,cloudThreshold()+.125,cloud);
   c*=1.-float3(.19,.16,.12)*shade*direct*(1.-night)*(1.-sky)*smoothstep(.01,.30,cover)*(1.-.43*dist);
  }
- [branch]if(fog>.025){
+ [branch]if(!singleNoTint&&fog>.025){
   float2 windUV=float2(drift*.0019,drift*.00024);
   float valley=exp(-abs(uv.y-.525)*10.);
   float low=perlin2(pos*float2(2.7,10.8)-windUV);

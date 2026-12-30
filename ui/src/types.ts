@@ -11,6 +11,8 @@ export interface SceneState {
   day: number;
   package: string;
   frozen_water: boolean;
+  custom_tint: boolean;
+  custom_sky: boolean;
   modified?: boolean;
 }
 
@@ -28,6 +30,9 @@ export interface LibraryEntry {
   name: string;
   description: string;
   version: number;
+  latestVersion: number;
+  updateAvailable: boolean;
+  customImage: boolean;
   size: number;
   removable: boolean;
   installed: boolean;
@@ -82,6 +87,7 @@ export interface UiState {
   fallbackCity: boolean;
   supportsFrozen: boolean;
   frozenWater: boolean;
+  isCustomImage: boolean;
   weatherTag: string;
   netStatus: string;
   netBusy: boolean;
@@ -251,6 +257,8 @@ export function sceneEqual(a: SceneState, b: SceneState): boolean {
     samePhase &&
     (a.date ?? '') === (b.date ?? '') &&
     a.day === b.day &&
-    a.frozen_water === b.frozen_water
+    a.frozen_water === b.frozen_water &&
+    a.custom_tint === b.custom_tint &&
+    a.custom_sky === b.custom_sky
   );
 }

@@ -1324,6 +1324,8 @@ unsafe fn run(
                     .as_mut()
                     .is_some_and(|sync| sync.due(scene, &params, now, s.layers_changed));
             s.layers_changed = false;
+            s.gpu
+                .set_custom_options(!scene.custom_no_tint, scene.custom_sky);
             match s.gpu.draw(params, sample) {
                 Ok(Some(color)) => {
                     if let Some(sync) = &mut accent {
@@ -1563,6 +1565,7 @@ unsafe fn run(
                 }
                 p[22] = -1. - remaining * remaining;
                 panel.last = now;
+                preview.set_custom_options(!sc.custom_no_tint, sc.custom_sky);
                 if !preview.request_missing(&p, &streamer) {
                     let child = GetDlgItem(h, 80);
                     if preview.draw(p, false).is_err() {

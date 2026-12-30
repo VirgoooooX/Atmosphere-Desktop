@@ -30,7 +30,10 @@ impl SceneMeta {
             // Preserve all old source keys; the same outer revision has a distinct ice key.
             source_key: (data.len(), crc ^ if frozen_water { 0xa4e6_7b31 } else { 0 }),
             scene_id: manifest.id.clone(),
-            location: manifest.location.clone(),
+            location: manifest
+                .location
+                .clone()
+                .or_else(|| pack::default_location(&manifest.id)),
             freeze_policy: manifest.freeze_policy(),
             frozen_water,
         }
@@ -81,6 +84,8 @@ impl Default for LayerPool {
 pub struct Layers {
     legacy: bool,
     rich_snow: bool,
+    pub single_image: bool,
+    image_aspect: f32,
     pool: Rc<RefCell<LayerPool>>,
     exposure: f32,
     pub name: String,
@@ -99,6 +104,8 @@ impl Default for Layers {
         Self {
             legacy: false,
             rich_snow: false,
+            single_image: false,
+            image_aspect: 16. / 9.,
             pool: Rc::new(RefCell::new(LayerPool::default())),
             exposure: 0.,
             name: String::new(),
@@ -441,17 +448,21 @@ pub fn initial_masks_for_scene(
     available_layers: u32,
     available_depths: u8,
 ) -> (u32, u8) {
+    if format == pack::CUSTOM_SINGLE_FORMAT {
+        return (available_layers & 1, 0);
+    }
     let mut sim = crate::model::Simulation::default();
     sim.tick_for(scene, cfg, meta.location.as_ref(), 0.);
     let (color, masks) = required_layers_for_params(
         &sim.params,
-        format >= 3,
+        (3..=6).contains(&format),
         format == 1,
         meta.frozen_water,
         available_layers,
         available_depths != 0,
     );
-    let mut depths = required_depths_for_params(&sim.params, format >= 5, available_depths);
+    let mut depths =
+        required_depths_for_params(&sim.params, (5..=6).contains(&format), available_depths);
     // Keep clear anchor 0 when available so scene calibration and clear depth tests are ready.
     if available_depths & 1 != 0 {
         depths |= 1;
@@ -515,6 +526,7 @@ pub struct SceneUpload {
     meta: SceneMeta,
     backing: Option<Arc<pack::SceneBacking>>,
     views: [Option<ID3D11ShaderResourceView>; pack::PARTS],
+    image_aspect: f32,
 }
 impl SceneUpload {
     pub fn new(format: u32, exposure: f32, name: String) -> Self {
@@ -526,6 +538,7 @@ impl SceneUpload {
             meta: SceneMeta::default(),
             backing: None,
             views: std::array::from_fn(|_| None),
+            image_aspect: 16. / 9.,
         }
     }
     pub fn bind_meta(&mut self, meta: &SceneMeta) {
@@ -545,6 +558,9 @@ impl SceneUpload {
     ) -> std::result::Result<(), String> {
         if self.format >= 3 && i == pack::FIELD {
             return Ok(());
+        }
+        if i == 0 && w > 0 && h > 0 {
+            self.image_aspect = w as f32 / h as f32;
         }
         self.views[i] = r
             .upload_layer_texture(self.format, i, w, h, p)
@@ -627,7 +643,7 @@ impl SceneUpload {
         }));
         Ok(Layers {
             depth: clear_depth,
-            multi_depth: self.format >= 5,
+            multi_depth: (5..=6).contains(&self.format),
             scene_id: self.meta.scene_id,
             location: self.meta.location,
             freeze_policy: self.meta.freeze_policy,
@@ -635,7 +651,9 @@ impl SceneUpload {
             frozen_water: self.meta.frozen_water,
             pool,
             legacy: self.format == 1,
-            rich_snow: self.format >= 3,
+            rich_snow: (3..=6).contains(&self.format),
+            single_image: self.format == pack::CUSTOM_SINGLE_FORMAT,
+            image_aspect: self.image_aspect,
             exposure: self.exposure,
             name: self.name,
             source_key: self.source_key,
@@ -692,6 +710,8 @@ pub struct Renderer {
     pub layers: Layers,
     pub viewport: [f32; 2],
     pub size: [f32; 2],
+    custom_tint: bool,
+    custom_sky: bool,
     #[cfg(test)]
     pub qa_spatial_override: Option<bool>,
     #[cfg(test)]
@@ -753,7 +773,7 @@ impl Renderer {
         )?;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 208,
+                ByteWidth: 224,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
                 ..Default::default()
             },
@@ -905,6 +925,8 @@ impl Renderer {
             still: None,
             layers: Layers::default(),
             viewport: [width as _, height as _],
+            custom_tint: true,
+            custom_sky: false,
             #[cfg(test)]
             qa_spatial_override: None,
             #[cfg(test)]
@@ -1005,6 +1027,8 @@ impl Renderer {
             last_flash: 0.,
             viewport: self.viewport,
             size: [width as _, height as _],
+            custom_tint: self.custom_tint,
+            custom_sky: self.custom_sky,
             #[cfg(test)]
             qa_spatial_override: self.qa_spatial_override,
             #[cfg(test)]
@@ -1386,7 +1410,7 @@ impl Renderer {
             if layer_mask & (1u32 << i) == 0 {
                 continue;
             }
-            let (w, h, mut p) = pack::decode(b, i == pack::FIELD)?;
+            let (w, h, mut p) = pack::decode_for_format(m.format, b, i == pack::FIELD)?;
             on_layer(i, w, h, &p);
             prepare_pixels(i, m.format, w, h, &mut p);
             building.layer(self, i, w, h, &p)?;
@@ -1424,6 +1448,11 @@ impl Renderer {
         !self.weather.icons.visible()
     }
 
+    pub fn set_custom_options(&mut self, tint: bool, sky: bool) {
+        self.custom_tint = tint;
+        self.custom_sky = sky;
+    }
+
     pub fn is_frame_static(&self) -> bool {
         // Only on a settled clear day (checked by StaticState) may the
         // daylight motes and faint humidity wisps hold their current pose.
@@ -1447,7 +1476,10 @@ impl Renderer {
             | ((self.layers.legacy as u32) << 1)
             | ((self.layers.frozen_water as u32) << 2)
             | (((avail & (1 << pack::FIELD) != 0) as u32) << 3)
-            | (((avail & (1 << pack::SKY) != 0) as u32) << 4);
+            | (((avail & (1 << pack::SKY) != 0) as u32) << 4)
+            | ((self.layers.single_image as u32) << 5)
+            | ((self.custom_tint as u32) << 6)
+            | ((self.custom_sky as u32) << 7);
         BgKey([
             w,
             h,
@@ -2079,11 +2111,15 @@ impl Renderer {
             };
         }
 
-        let mut frame = [0f32; 52];
+        let mut frame = [0f32; 56];
         frame[44] = enable_depth as u8 as f32;
         frame[45] = mix;
         frame[46] = has_a as u8 as f32;
         frame[47] = has_b as u8 as f32;
+        frame[52] = self.layers.single_image as u8 as f32;
+        frame[53] = self.custom_tint as u8 as f32;
+        frame[54] = self.custom_sky as u8 as f32;
+        frame[55] = self.layers.image_aspect;
         frame[39] = params[0]; // diffuse overcast light
         frame[40] = params[1]; // wet-weather exposure
         params[..2].copy_from_slice(&self.size);
@@ -2423,7 +2459,7 @@ unsafe fn sample_background(r: &Renderer, srv: ID3D11ShaderResourceView) -> Vec<
     let [w, h] = r.size;
     // Render pure background via bgPS (no weather particles) 1:1 on a 16:9 viewport.
     let gpu = r.pipeline.as_ref().unwrap();
-    let mut frame = [0f32; 52];
+    let mut frame = [0f32; 56];
     frame[0] = w as f32;
     frame[1] = h as f32;
     frame[3] = 1.0; // exposure

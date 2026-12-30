@@ -576,6 +576,16 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                 >
                   {state.catalogBusy ? '刷新中' : '刷新'}
                 </Button>
+                <Tooltip content="导入普通图片作为自定义单图场景，叠加实时天气粒子与桌面交互" relationship="label">
+                  <Button
+                    size="small"
+                    appearance="primary"
+                    icon={<Sparkle20Regular style={{ width: 15, height: 15 }} />}
+                    onClick={() => postAction('importCustomImage')}
+                  >
+                    自定义
+                  </Button>
+                </Tooltip>
                 <Button
                   size="small"
                   icon={<ArrowUpload16Regular />}
@@ -609,6 +619,63 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
 
         <FloatingScroll resetKey={workspaceTab}>
           <div className="workspace-body-pad">
+            {state.isCustomImage && (
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 12,
+                  padding: '8px 12px',
+                  marginBottom: 12,
+                  borderRadius: 8,
+                  background: 'var(--colorNeutralBackground2)',
+                  border: '1px solid var(--colorNeutralStroke2)',
+                  flexWrap: 'wrap',
+                }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                  <Sparkle20Regular style={{ width: 16, height: 16, color: 'var(--atm-accent-text)' }} />
+                  <span className="ctrl-label" style={{ margin: 0 }}>
+                    自定义单图效果
+                  </span>
+                </div>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
+                  <Tooltip
+                    content="开启后随昼夜和阴雨柔和调整画面明暗色调；关闭则 100% 保持原图色彩"
+                    relationship="label"
+                  >
+                    <Switch
+                      label="原图光影调色"
+                      labelPosition="before"
+                      checked={sc.custom_tint}
+                      onChange={(_, d) =>
+                        postAction('setCustomEffects', {
+                          customTint: d.checked,
+                          customSky: sc.custom_sky,
+                        })
+                      }
+                    />
+                  </Tooltip>
+                  <Tooltip
+                    content="默认关闭以避免云层或天体遮挡前景；大面积天空的风景图可按需开启"
+                    relationship="label"
+                  >
+                    <Switch
+                      label="天空与云层特效"
+                      labelPosition="before"
+                      checked={sc.custom_sky}
+                      onChange={(_, d) =>
+                        postAction('setCustomEffects', {
+                          customTint: sc.custom_tint,
+                          customSky: d.checked,
+                        })
+                      }
+                    />
+                  </Tooltip>
+                </div>
+              </div>
+            )}
             {workspaceTab === 'library' && (
               <div className="library-dual-rows">
                 {/* Row 1: Horizontal Wallpaper Library Shelf */}
@@ -655,6 +722,18 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                           )}
                           {isPreview ? (
                             <span className="thumb-corner-badge is-caution">预览中</span>
+                          ) : item.updateAvailable && !downloading ? (
+                            <span
+                              className="thumb-corner-badge is-caution tabular"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                postAction('downloadWallpaper', { id: item.id });
+                              }}
+                              title={`点击升级到 v${item.latestVersion}`}
+                            >
+                              <ArrowDownload16Regular style={{ width: 12, height: 12 }} />
+                              可升级 v{item.latestVersion}
+                            </span>
                           ) : isLive ? (
                             <span className="thumb-corner-badge is-accent">
                               <Checkmark12Regular />
@@ -685,6 +764,14 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                                   >
                                     {item.installed ? '预览此壁纸' : '下载场景包'}
                                   </MenuItem>
+                                  {item.installed && item.updateAvailable && !downloading && (
+                                    <MenuItem
+                                      icon={<ArrowDownload16Regular />}
+                                      onClick={() => postAction('downloadWallpaper', { id: item.id })}
+                                    >
+                                      升级到 v{item.latestVersion}
+                                    </MenuItem>
+                                  )}
                                   <MenuItem
                                     icon={<Info16Regular />}
                                     onClick={() => setDetailScene(item)}
@@ -720,14 +807,18 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
 
                         <div className="thumb-footer">
                           <span className="thumb-name">{item.name}</span>
-                          <span className="thumb-meta">
+                          <span className="thumb-meta tabular">
                             {item.installed
-                              ? item.builtin
-                                ? '内置'
-                                : item.official
-                                  ? '官方'
-                                  : '本地'
-                              : '点击下载'}
+                              ? item.updateAvailable
+                                ? `v${item.version} → v${item.latestVersion}`
+                                : item.builtin
+                                  ? `内置 v${item.version}`
+                                  : item.customImage
+                                    ? '自定义'
+                                    : item.official
+                                      ? `官方 v${item.version}`
+                                      : `本地 v${item.version}`
+                              : `v${item.version} · 点击下载`}
                           </span>
                         </div>
                       </div>
@@ -969,14 +1060,40 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                 <dt>场景 ID</dt>
                 <dd>{detailScene?.id || 'mountain'}</dd>
                 <dt>来源</dt>
-                <dd>{detailScene?.builtin ? '内置默认场景' : detailScene?.official ? '官方场景库' : '本地导入'}</dd>
+                <dd>
+                  {detailScene?.builtin
+                    ? '内置默认场景'
+                    : detailScene?.customImage
+                      ? '自定义单图场景'
+                      : detailScene?.official
+                        ? '官方场景库'
+                        : '本地导入'}
+                </dd>
                 <dt>版本</dt>
-                <dd className="tabular">{detailScene && detailScene.version > 0 ? `v${detailScene.version}` : '—'}</dd>
+                <dd className="tabular">
+                  {detailScene && detailScene.version > 0
+                    ? detailScene.updateAvailable
+                      ? `v${detailScene.version}（可升级至 v${detailScene.latestVersion}）`
+                      : `v${detailScene.version}`
+                    : '—'}
+                </dd>
                 <dt>体积</dt>
                 <dd className="tabular">{detailScene && detailScene.size > 0 ? formatBytes(detailScene.size) : '随主程序内置'}</dd>
               </dl>
             </DialogContent>
             <DialogActions>
+              {detailScene?.installed && detailScene?.updateAvailable && (
+                <Button
+                  appearance="secondary"
+                  icon={<ArrowDownload16Regular />}
+                  onClick={() => {
+                    postAction('downloadWallpaper', { id: detailScene.id });
+                    setDetailScene(null);
+                  }}
+                >
+                  升级到 v{detailScene.latestVersion}
+                </Button>
+              )}
               <Button appearance="primary" onClick={() => setDetailScene(null)}>
                 关闭
               </Button>

@@ -291,8 +291,9 @@ impl Job {
                 let Some(&(index, bytes)) = tasks.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
-                let (w, h, mut pixels) = pack::decode(bytes, index == pack::FIELD)
-                    .inspect_err(|_| failed.store(true, Ordering::Release))?;
+                let (w, h, mut pixels) =
+                    pack::decode_for_format(format, bytes, index == pack::FIELD)
+                        .inspect_err(|_| failed.store(true, Ordering::Release))?;
                 if pack::is_color_layer(index) {
                     let thumb = Thumbnail::sample(w, h, &pixels);
                     thumbs.lock().unwrap()[index] = Some(thumb);

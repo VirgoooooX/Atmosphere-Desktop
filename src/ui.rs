@@ -43,6 +43,9 @@ struct LibraryItemJson {
     name: String,
     description: String,
     version: u32,
+    latest_version: u32,
+    update_available: bool,
+    custom_image: bool,
     size: u64,
     removable: bool,
     installed: bool,
@@ -84,6 +87,8 @@ struct SceneJson {
     day: u32,
     package: String,
     frozen_water: bool,
+    custom_tint: bool,
+    custom_sky: bool,
     modified: bool,
 }
 
@@ -102,6 +107,8 @@ impl From<&Scene> for SceneJson {
             day: s.day,
             package: s.package.clone(),
             frozen_water: s.frozen_water,
+            custom_tint: !s.custom_no_tint,
+            custom_sky: s.custom_sky,
             modified: s.modified(),
         }
     }
@@ -133,6 +140,7 @@ struct UiStateJson {
     fallback_city: bool,
     supports_frozen: bool,
     frozen_water: bool,
+    is_custom_image: bool,
     weather_tag: String,
     net_status: String,
     net_busy: bool,
@@ -184,6 +192,13 @@ enum WebAction {
     ApplyDraft,
     CancelDraft,
     ImportWallpaper,
+    ImportCustomImage,
+    SetCustomEffects {
+        #[serde(rename = "customTint")]
+        custom_tint: bool,
+        #[serde(rename = "customSky")]
+        custom_sky: bool,
+    },
     RemoveWallpaper {
         id: String,
     },
@@ -766,11 +781,15 @@ impl ActiveLoad {
     }
 }
 
+#[derive(Clone)]
 struct Wallpaper {
     id: String,
     name: String,
     description: String,
     version: u32,
+    latest_version: u32,
+    update_available: bool,
+    custom_image: bool,
     size: u64,
     removable: bool,
     installed: bool,
@@ -1245,6 +1264,7 @@ impl Panel {
         let forecast = city.and_then(|c| cfg.forecast_for(c));
         let supports_frozen = layers.is_some_and(|l| l.supports_frozen);
         let frozen_water = layers.is_some_and(|l| l.frozen_water);
+        let is_custom_image = layers.is_some_and(|l| l.single_image);
         let declared_location = location.is_some();
 
         let weather_tag = if sc.mode == 2 || sc.kind != 0 && sc.mode != 3 {
@@ -1281,6 +1301,9 @@ impl Panel {
                     name: entry.name.clone(),
                     description: entry.description.clone(),
                     version: entry.version,
+                    latest_version: entry.latest_version,
+                    update_available: entry.update_available,
+                    custom_image: entry.custom_image,
                     size: entry.size,
                     removable: entry.removable,
                     installed: entry.installed,
@@ -1330,6 +1353,7 @@ impl Panel {
             fallback_city: cfg.city.is_some(),
             supports_frozen,
             frozen_water,
+            is_custom_image,
             weather_tag,
             net_status: if self.net.status.is_empty() {
                 self.weather_status.clone()
@@ -1447,6 +1471,13 @@ impl Panel {
                 .iter()
                 .find(|s| pack::same_scene(&s.id, &id))
                 .cloned();
+            let local_file = find_scene_file(&id);
+            let local_manifest = local_file
+                .as_deref()
+                .and_then(read_manifest_header);
+            let custom_image = local_manifest
+                .as_ref()
+                .is_some_and(|m| m.format == pack::CUSTOM_SINGLE_FORMAT);
             let description = official
                 .as_ref()
                 .map(|o| o.description.clone())
@@ -1454,21 +1485,42 @@ impl Panel {
                 .unwrap_or_else(|| {
                     if builtin_entry.is_some() {
                         "云海群山与松林，经典离线内置全景".into()
+                    } else if custom_image {
+                        "自定义单图壁纸 · 叠加实时天气粒子与桌面交互".into()
                     } else {
                         "本地 .atmos 动态壁纸包".into()
                     }
                 });
-            let version = official
+            let installed_version = local_manifest
                 .as_ref()
-                .map(|o| o.version)
+                .map(|m| m.version)
                 .or_else(|| builtin_entry.map(|b| b.version))
                 .unwrap_or(0);
-            let size = official.as_ref().map(|o| o.size).unwrap_or(0);
+            let latest_version = official
+                .as_ref()
+                .map(|o| o.version)
+                .unwrap_or(installed_version);
+            let update_available =
+                official.is_some() && installed_version > 0 && latest_version > installed_version;
+            let size = official
+                .as_ref()
+                .map(|o| o.size)
+                .filter(|&s| s > 0)
+                .or_else(|| {
+                    local_file
+                        .as_deref()
+                        .and_then(|p| std::fs::metadata(p).ok())
+                        .map(|m| m.len())
+                })
+                .unwrap_or(0);
             library.push(Wallpaper {
                 id,
                 name,
                 description,
-                version,
+                version: installed_version,
+                latest_version,
+                update_available,
+                custom_image,
                 size,
                 removable,
                 installed: true,
@@ -1488,6 +1540,9 @@ impl Panel {
                 name: scene.name.clone(),
                 description: scene.description.clone(),
                 version: scene.version,
+                latest_version: scene.version,
+                update_available: false,
+                custom_image: false,
                 size: scene.size,
                 removable: false,
                 installed: false,
@@ -1729,11 +1784,12 @@ impl Panel {
                 activity = true;
             }
             crate::catalog::DownloadEvent::Finished { id, name } => {
+                crate::webview::invalidate_cover(&id);
                 self.library.clear();
                 if let Err(e) = self.reload_library() {
                     eprintln!("刷新壁纸库：{e}");
                 }
-                self.notify(&format!("已下载「{name}」"));
+                self.notify(&format!("已更新「{name}」"));
                 if self.candidate.is_none() && !list.is_empty() {
                     let idx = self.index.min(list.len() - 1);
                     let mut scene = cfg.scene(&list[idx].mon.id).clone();
@@ -1835,6 +1891,54 @@ impl Panel {
         let manifest = pack::parse(&data)?.0;
         validate_import(&manifest)?;
         sc.package = pack::selection_id(&manifest.id).to_owned();
+        self.stage(screen, sc, Some(data))?;
+        Ok(())
+    }
+
+    unsafe fn import_custom_image(&mut self, screen: &Screen, mut sc: Scene) -> Result<(), String> {
+        let mut file = [0; 32768];
+        let filter = w("图片文件 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0");
+        let mut of = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as _,
+            hwndOwner: self.h,
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: file.as_mut_ptr(),
+            nMaxFile: file.len() as _,
+            Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if GetOpenFileNameW(&mut of) == 0 {
+            return Ok(());
+        }
+        let path_str = String::from_utf16_lossy(&file);
+        let path_str = path_str.trim_end_matches('\0');
+        let raw = std::fs::read(path_str).map_err(|e| format!("无法读取图片：{e}"))?;
+        let stem = std::path::Path::new(path_str)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("自定义壁纸");
+        let name: String = stem
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(40)
+            .collect();
+        let name = if name.trim().is_empty() {
+            "自定义壁纸".to_owned()
+        } else {
+            name.trim().to_owned()
+        };
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&raw);
+        hasher.update(name.as_bytes());
+        let id = format!("custom-{:08x}", hasher.finalize());
+        let data = pack::build_custom_single_image(&id, &name, &raw)?;
+        crate::webview::invalidate_cover(&id);
+        sc.package = id;
+        sc.frozen_water = false;
+        sc.custom_no_tint = false;
+        sc.custom_sky = false;
         self.stage(screen, sc, Some(data))?;
         Ok(())
     }
@@ -1977,6 +2081,9 @@ impl Panel {
         self.cancel_draft();
         self.notify("壁纸与环境已应用");
         if imported {
+            if let Some(key) = &saved_key {
+                crate::webview::invalidate_cover(key);
+            }
             self.library.clear();
             if let Err(e) = self.reload_library() {
                 eprintln!("刷新壁纸库：{e}")
@@ -2304,13 +2411,28 @@ impl Panel {
                 }
             }
             WebAction::DownloadWallpaper { id: pkg_id } => {
-                if let Some(idx) = self
+                if let Some(entry) = self
                     .library
                     .iter()
-                    .position(|w| pack::same_scene(&w.id, &pkg_id))
+                    .find(|w| pack::same_scene(&w.id, &pkg_id))
+                    .cloned()
                 {
-                    persist_needed |=
-                        self.command(LIBRARY_BASE + idx, cfg, list, paused)?;
+                    if let Some(scene) = entry.official
+                        && (!entry.installed || entry.update_available)
+                    {
+                        if self.downloader.active_id().is_some() {
+                            self.notify("已有场景正在下载，请稍候");
+                        } else {
+                            let verb = if entry.update_available {
+                                "正在升级"
+                            } else {
+                                "正在下载"
+                            };
+                            self.notify(&format!("{verb}「{}」…", scene.name));
+                            self.downloader.start(scene);
+                            self.state_dirty = true;
+                        }
+                    }
                 }
             }
             WebAction::CancelDownload => {
@@ -2327,6 +2449,31 @@ impl Panel {
             }
             WebAction::ImportWallpaper => {
                 persist_needed |= self.command(22, cfg, list, paused)?;
+            }
+            WebAction::ImportCustomImage => {
+                wake_device(list, self.index)?;
+                self.import_custom_image(&list[self.index], sc)?;
+            }
+            WebAction::SetCustomEffects {
+                custom_tint,
+                custom_sky,
+            } => {
+                if self.is_applying() {
+                    self.notify("正在应用，稍候调整效果或取消");
+                } else {
+                    let mut next = sc.clone();
+                    next.custom_no_tint = !custom_tint;
+                    next.custom_sky = custom_sky;
+                    if next != sc {
+                        if let Some(draft) = &mut self.candidate {
+                            draft.scene = next;
+                        } else {
+                            *cfg.edit(&id) = next;
+                            persist_needed = true;
+                        }
+                        self.state_dirty = true;
+                    }
+                }
             }
             WebAction::RemoveWallpaper { id: pkg_id } => {
                 self.remove_package_direct(&pkg_id, cfg, list)?;

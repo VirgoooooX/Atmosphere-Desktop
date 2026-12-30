@@ -60,6 +60,12 @@ pub struct Scene {
     /// Explicit ice rendering for fixed winter mode, only on supported scenes.
     /// Live freezing uses real temperature state, not this preset field.
     pub frozen_water: bool,
+    /// Single-image custom wallpaper option: skip ambient day/weather color grading
+    /// to preserve 100% original image colors.
+    pub custom_no_tint: bool,
+    /// Single-image custom wallpaper option: allow procedural sky/celestial effects
+    /// (clouds, moon, stars, rainbow, twilight glow) over the upper frame.
+    pub custom_sky: bool,
 }
 impl Scene {
     pub fn solar_pick(&self) -> u8 {
@@ -80,6 +86,8 @@ impl Scene {
         }
         let mut source = Self::preset(self.pick as usize - 1);
         source.package.clone_from(&self.package);
+        source.custom_no_tint = self.custom_no_tint;
+        source.custom_sky = self.custom_sky;
         *self != source
     }
     pub fn preset(i: usize) -> Self {
@@ -205,7 +213,7 @@ pub fn scene_path(id: &str) -> PathBuf {
 pub fn legacy_scene_path(id: &str) -> PathBuf {
     path(&format!("scene-{id}.atmos"))
 }
-fn read_manifest_header(file_path: &std::path::Path) -> Option<crate::pack::Manifest> {
+pub fn read_manifest_header(file_path: &std::path::Path) -> Option<crate::pack::Manifest> {
     use std::io::Read;
     let mut file = fs::File::open(file_path).ok()?;
     let n = (file.metadata().ok()?.len().min(4096)) as usize;

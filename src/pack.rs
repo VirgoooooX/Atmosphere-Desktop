@@ -29,6 +29,74 @@ pub fn selection_id(id: &str) -> &str {
 pub fn same_scene(a: &str, b: &str) -> bool {
     selection_id(a).eq_ignore_ascii_case(selection_id(b))
 }
+
+/// Default geographic location binding for official scenes whose manifest
+/// does not already declare a `location` field.
+pub fn default_location(id: &str) -> Option<crate::weather::City> {
+    let key = selection_id(id);
+    let (name, latitude, longitude) = if key.is_empty() || key.eq_ignore_ascii_case("mountain") {
+        ("吉林长白山二道白河镇", 42.400, 128.110)
+    } else if key.eq_ignore_ascii_case("alpine-meadow") {
+        ("新疆伊犁那拉提镇", 43.255, 84.006)
+    } else if key.eq_ignore_ascii_case("lighthouse-coast") {
+        ("山东威海荣成成山头", 37.396, 122.707)
+    } else if key.eq_ignore_ascii_case("forbidden-city-corner-tower") {
+        ("北京市东城区", 39.920, 116.397)
+    } else {
+        return None;
+    };
+    Some(crate::weather::City {
+        name: name.to_owned(),
+        latitude,
+        longitude,
+        timezone: "Asia/Shanghai".to_owned(),
+    })
+}
+#[test]
+fn custom_single_image_and_default_locations_work() {
+    // 1. Default locations for all 4 official scenes must be valid.
+    for id in [
+        "",
+        "mountain",
+        "alpine-meadow",
+        "lighthouse-coast",
+        "forbidden-city-corner-tower",
+    ] {
+        let loc = default_location(id).expect(id);
+        assert!(valid_location(&loc), "invalid default location for {id}");
+    }
+    assert!(default_location("custom-12345678").is_none());
+
+    // 2. Build a valid 64x64 24-bit BMP in memory and package as format 7 .atmos.
+    let (w, h) = (64u32, 64u32);
+    let row_bytes = w * 3;
+    let pixel_bytes = row_bytes * h;
+    let file_size = 54 + pixel_bytes;
+    let mut bmp = vec![0u8; file_size as usize];
+    bmp[0..2].copy_from_slice(b"BM");
+    bmp[2..6].copy_from_slice(&file_size.to_le_bytes());
+    bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+    bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+    bmp[18..22].copy_from_slice(&(w as i32).to_le_bytes());
+    bmp[22..26].copy_from_slice(&(h as i32).to_le_bytes());
+    bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+    bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+    for chunk in bmp[54..].chunks_exact_mut(3) {
+        chunk.copy_from_slice(&[0x33, 0x66, 0x99]); // BGR
+    }
+
+    let atmos = build_custom_single_image("custom-testbmp1", "测试单图", &bmp).unwrap();
+    let (m, parts) = parse(&atmos).unwrap();
+    assert_eq!(m.format, CUSTOM_SINGLE_FORMAT);
+    assert_eq!(m.id, "custom-testbmp1");
+    assert_eq!(m.name, "测试单图");
+    assert!(!parts[0].is_empty());
+    let (dw, dh, rgba) = decode_for_format(m.format, parts[0], false).unwrap();
+    assert_eq!((dw, dh), (64, 64));
+    assert_eq!(rgba.len(), 64 * 64 * 4);
+    assert_eq!(&rgba[..4], &[0x99, 0x66, 0x33, 0xFF]);
+}
+
 #[test]
 fn builtin_catalog_integrity() {
     assert_eq!(builtin("").unwrap().id, "mountain");
@@ -199,6 +267,7 @@ pub fn is_color_layer(i: usize) -> bool {
     !matches!(i, FIELD | SKY | SNOW_SKY | ATLAS)
 }
 pub const PARTS: usize = 22;
+pub const CUSTOM_SINGLE_FORMAT: u32 = 7;
 const MAX_DEPTH_BLOB: usize = 96 + 3 * 3840 * 2160;
 pub const RICH_LAYERS: [&str; 11] = [
     "snow-thin",
@@ -232,15 +301,16 @@ fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; 
         .ok_or(bad)?
         .0;
     let m: Manifest = serde_json::from_slice(&bytes[4..end]).map_err(|_| bad)?;
-    if !matches!(m.format, 1..=6)
+    let is_custom = m.format == CUSTOM_SINGLE_FORMAT;
+    if !matches!(m.format, 1..=7)
         || (!allow_extended && m.format != 5)
-        || (m.format < 6 && (m.location.is_some() || m.frozen.is_some()))
+        || (m.format != 6 && (m.location.is_some() || m.frozen.is_some()))
         || (m.format == 6 && m.location.is_none() && m.frozen.is_none())
         || m.location.as_ref().is_some_and(|c| !valid_location(c))
         || m.frozen.as_ref().is_some_and(|f| {
             !f.policy.valid() || f.policy.freeze_hours < 24 || f.policy.thaw_hours < 24
         })
-        || (m.format < 4 && m.depth.is_some())
+        || ((m.format < 4 || is_custom) && m.depth.is_some())
         || m.version == 0
         || m.id.is_empty()
         || m.id.len() > 48
@@ -249,9 +319,10 @@ fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; 
         || m.name.len() > 100
         || m.name.contains(char::is_control)
         || !(0.5..=1.5).contains(&m.exposure)
-        || !m.layers.iter().take(7).eq([
-            "clear", "spring", "autumn", "winter", "snow", "mist", "night",
-        ])
+        || (!is_custom
+            && !m.layers.iter().take(7).eq([
+                "clear", "spring", "autumn", "winter", "snow", "mist", "night",
+            ]))
         || m.lengths.len() != m.layers.len() + m.masks.len()
     {
         return Err(bad.into());
@@ -266,6 +337,8 @@ fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; 
                 && ["snowfield", "sky", "snow-sky"]
                     .iter()
                     .all(|x| m.masks.iter().any(|y| y == *x)) => {}
+        CUSTOM_SINGLE_FORMAT
+            if m.layers.len() == 1 && m.layers[0] == "clear" && m.masks.is_empty() => {}
         _ => return Err(bad.into()),
     }
     let mut rest = &bytes[end + 1..];
@@ -291,7 +364,9 @@ fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; 
         (parts[slot], rest) = rest.split_at_checked(len).ok_or(bad)?;
     }
     // Per-anchor bounds are checked below; format5 still has the strict overall 64MiB cap.
-    if (m.format < 4 && !rest.is_empty()) || (m.format == 4 && rest.len() > MAX_DEPTH_BLOB) {
+    if ((m.format < 4 || m.format == CUSTOM_SINGLE_FORMAT) && !rest.is_empty())
+        || (m.format == 4 && rest.len() > MAX_DEPTH_BLOB)
+    {
         return Err(bad.into());
     }
     if m.format == 6 {
@@ -696,7 +771,7 @@ impl SceneBacking {
             return Ok(None);
         };
         let raw = self.read_slice(slice)?;
-        let (w, h, mut pixels) = decode(&raw, index == FIELD)?;
+        let (w, h, mut pixels) = decode_for_format(self.format, &raw, index == FIELD)?;
         crate::gpu::prepare_pixels(index, self.format, w, h, &mut pixels);
         Ok(Some((w, h, pixels)))
     }
@@ -710,6 +785,13 @@ impl SceneBacking {
     }
 }
 
+pub fn decode_for_format(format: u32, data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
+    if format == CUSTOM_SINGLE_FORMAT {
+        return decode_custom_image(data);
+    }
+    decode(data, mask)
+}
+
 pub fn decode(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
     let mut dec = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
     let (w, h) = dec.dimensions();
@@ -720,6 +802,186 @@ pub fn decode(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
         return Err(format!("无效图层 {w}×{h}"));
     }
     decode_webp_rgba(&mut dec, w, h)
+}
+
+fn fit_custom_dimensions(w: u32, h: u32) -> (u32, u32) {
+    const MAX_W: f64 = 3840.0;
+    const MAX_H: f64 = 2160.0;
+    if w <= 3840 && h <= 2160 {
+        return (w, h);
+    }
+    let scale = (MAX_W / w as f64).min(MAX_H / h as f64);
+    (
+        ((w as f64 * scale).round() as u32).max(1),
+        ((h as f64 * scale).round() as u32).max(1),
+    )
+}
+
+fn downscale_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+    let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
+    for y in 0..dh {
+        let sy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
+        let y0 = sy.floor() as u32;
+        let y1 = (y0 + 1).min(sh - 1);
+        let fy = sy - y0 as f32;
+        for x in 0..dw {
+            let sx = ((x as f32 + 0.5) * sw as f32 / dw as f32 - 0.5).clamp(0.0, (sw - 1) as f32);
+            let x0 = sx.floor() as u32;
+            let x1 = (x0 + 1).min(sw - 1);
+            let fx = sx - x0 as f32;
+            let i00 = ((y0 * sw + x0) * 4) as usize;
+            let i10 = ((y0 * sw + x1) * 4) as usize;
+            let i01 = ((y1 * sw + x0) * 4) as usize;
+            let i11 = ((y1 * sw + x1) * 4) as usize;
+            let out = ((y * dw + x) * 4) as usize;
+            for c in 0..4 {
+                let top = src[i00 + c] as f32 * (1.0 - fx) + src[i10 + c] as f32 * fx;
+                let bot = src[i01 + c] as f32 * (1.0 - fx) + src[i11 + c] as f32 * fx;
+                dst[out + c] = (top * (1.0 - fy) + bot * fy).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    dst
+}
+
+pub fn decode_custom_image(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if data.len() > 32 * 1024 * 1024 {
+        return Err("图片文件不能超过 32 MB".into());
+    }
+    // WebP fast path via bundled decoder
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let mut dec = image_webp::WebPDecoder::new(Cursor::new(data)).map_err(|e| e.to_string())?;
+        let (w, h) = dec.dimensions();
+        if dec.is_animated() || w < 64 || h < 64 || w > 12000 || h > 12000 {
+            return Err(format!("不支持的图片尺寸或动图 {w}×{h}"));
+        }
+        let rgba = decode_webp_rgba(&mut dec, w, h)?.2;
+        let (tw, th) = fit_custom_dimensions(w, h);
+        if (tw, th) != (w, h) {
+            return Ok((tw, th, downscale_rgba_bilinear(&rgba, w, h, tw, th)));
+        }
+        return Ok((w, h, rgba));
+    }
+    decode_with_wic(data)
+}
+
+fn decode_with_wic(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICBitmapSource,
+        IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::core::Interface;
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _guard = ComGuard(hr.is_ok());
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("无法初始化图像解码器：{e}"))?;
+        let stream = factory
+            .CreateStream()
+            .map_err(|e| format!("创建图像流失败：{e}"))?;
+        stream
+            .InitializeFromMemory(data)
+            .map_err(|e| format!("读取图像数据失败：{e}"))?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|_| "不支持或已损坏的图片格式（支持 JPG / PNG / WebP / BMP）".to_string())?;
+        let frame = decoder
+            .GetFrame(0)
+            .map_err(|e| format!("读取图像帧失败：{e}"))?;
+        let mut w = 0u32;
+        let mut h = 0u32;
+        frame
+            .GetSize(&mut w, &mut h)
+            .map_err(|e| format!("读取图像尺寸失败：{e}"))?;
+        if w < 64 || h < 64 || w > 12000 || h > 12000 {
+            return Err(format!("图片尺寸需在 64×64 至 12000×12000 之间（当前 {w}×{h}）"));
+        }
+        let (tw, th) = fit_custom_dimensions(w, h);
+        let source: IWICBitmapSource = if (tw, th) != (w, h) {
+            let scaler = factory
+                .CreateBitmapScaler()
+                .map_err(|e| format!("创建图像缩放器失败：{e}"))?;
+            scaler
+                .Initialize(&frame, tw, th, WICBitmapInterpolationModeFant)
+                .map_err(|e| format!("缩放图像失败：{e}"))?;
+            scaler.cast().map_err(|e| e.to_string())?
+        } else {
+            frame.cast().map_err(|e| e.to_string())?
+        };
+        let converter = factory
+            .CreateFormatConverter()
+            .map_err(|e| format!("创建像素格式转换器失败：{e}"))?;
+        converter
+            .Initialize(
+                &source,
+                &GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .map_err(|e| format!("转换图像格式失败：{e}"))?;
+        let stride = tw.checked_mul(4).ok_or("图像尺寸溢出")?;
+        let total = (stride as usize)
+            .checked_mul(th as usize)
+            .ok_or("图像缓冲区溢出")?;
+        let mut pixels = vec![0u8; total];
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut pixels)
+            .map_err(|e| format!("读取像素数据失败：{e}"))?;
+        Ok((tw, th, pixels))
+    }
+}
+
+pub fn build_custom_single_image(id: &str, name: &str, image_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if id.is_empty()
+        || id.len() > 48
+        || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+    {
+        return Err("无效的自定义壁纸 ID".into());
+    }
+    let clean_name = name.trim();
+    if clean_name.is_empty() || clean_name.len() > 100 || clean_name.contains(char::is_control) {
+        return Err("无效的自定义壁纸名称".into());
+    }
+    // Validate that the image decodes cleanly before packaging.
+    decode_custom_image(image_bytes)?;
+    let manifest = serde_json::json!({
+        "format": CUSTOM_SINGLE_FORMAT,
+        "id": id,
+        "name": clean_name,
+        "version": 1,
+        "exposure": 1.0,
+        "layers": ["clear"],
+        "lengths": [image_bytes.len()],
+    })
+    .to_string();
+    let mut out = Vec::with_capacity(4 + manifest.len() + 1 + image_bytes.len());
+    out.extend_from_slice(&[0u8; 4]);
+    out.extend_from_slice(manifest.as_bytes());
+    out.push(b'\n');
+    out.extend_from_slice(image_bytes);
+    let crc = crc32fast::hash(&out[4..]);
+    out[..4].copy_from_slice(&crc.to_le_bytes());
+    // Self-verify roundtrip parse.
+    parse(&out)?;
+    Ok(out)
 }
 #[cfg(test)]
 pub fn decode_preview(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
