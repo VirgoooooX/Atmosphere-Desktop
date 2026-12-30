@@ -758,8 +758,8 @@ fn integrity() {
     );
     // Full layer decoding is covered by builtin_catalog_integrity.
     assert_eq!(
-        layers[SKY],
-        include_bytes!("../assets/scenes/mountain-sky.webp")
+        crate::update::sha256(layers[SKY]).unwrap(),
+        "9d461c73d513d25e90d885ce3358cebbc3a6c10dce2c7c63b6e46f18bab7da2b"
     );
     assert_eq!(layers[SNOW_SKY], layers[SKY]);
 }

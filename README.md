@@ -10,12 +10,12 @@
 
 <p>
   固定机位的 4K 实景，随四季流转、昼夜光影与实时天气自然呼吸。<br>
-  纯 Rust + Direct3D 11 原生构建，无 WebView / Electron 负担，遮挡即停，静默守候你的桌面。
+  Rust + Direct3D 11 渲染桌面壁纸，使用 WebView2 显示设置面板。
 </p>
 
 <p>
-  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v0.8.3-5669F1?style=flat-square" alt="Release v0.8.3">
+  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest">
+    <img src="https://img.shields.io/github/v/release/VirgoooooX/Atmosphere-Desktop?label=Release&amp;color=5669F1&amp;style=flat-square" alt="最新版本">
   </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-252634?style=flat-square" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/Engine-Rust%20%C2%B7%20Direct3D%2011-BC96FB?style=flat-square&labelColor=252634" alt="Rust Direct3D 11">
@@ -23,7 +23,7 @@
 </p>
 
 <p>
-  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/latest"><strong>⬇ 下载最新版</strong></a>
+  <a href="https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest"><strong>⬇ 下载最新版</strong></a>
   &nbsp;·&nbsp;
   <a href="#-实机天气与粒子效果">天气与粒子</a>
   &nbsp;·&nbsp;
@@ -50,7 +50,7 @@
 
 ## 🎞️ 实机天气与粒子效果
 
-以下均为 **Direct3D 11 渲染引擎实机输出**，基于 Blender 导出的 16 位真实深度与语义遮罩（Format 5），粒子按真实物理距离分布并与场景几何自然遮挡、碰撞：
+以下均为 **Direct3D 11 渲染引擎实机输出**，基于 Blender 导出的 16 位真实深度与语义遮罩（Format 5 / 6），粒子按真实物理距离分布并与场景几何自然遮挡、碰撞：
 
 <table>
   <tr>
@@ -123,11 +123,11 @@
   <tr>
     <td width="50%" valign="top">
       <h4>🌦️ 四季、昼夜与四档真实积雪</h4>
-      <p>每个官方场景均由 18 层原生 4K 底图驱动，覆盖春夏秋冬、晴阴雾夜与<strong>无 / 薄 / 中 / 厚四档真实积雪</strong>。积雪几何与光照、天气独立演进，跨档平滑过渡，不靠简单滤镜或贴图漂白。</p>
+      <p>官方场景由多层 4K 底图驱动，覆盖春夏秋冬、晴阴雾夜与<strong>无 / 薄 / 中 / 厚四档真实积雪</strong>。积雪几何与光照、天气独立演进，跨档平滑过渡，不靠简单滤镜或贴图漂白。</p>
     </td>
     <td width="50%" valign="top">
       <h4>🧊 真实 3D 深度粒子与物理接触</h4>
-      <p>支持基于 Blender 导出的 16 位真实深度与语义遮罩（Format 5）。雨雪、花叶、微尘与流萤按远中近真实透视分布，在山脊、建筑与林冠间自然遮挡，沿斜面滑落，雨滴触水激起细腻涟漪。</p>
+      <p>支持基于 Blender 导出的 16 位真实深度与语义遮罩（Format 5 / 6）。雨雪、花叶、微尘与流萤按远中近真实透视分布，在山脊、建筑与林冠间自然遮挡，沿斜面滑落，雨滴触水激起细腻涟漪。</p>
     </td>
   </tr>
   <tr>
@@ -143,7 +143,7 @@
   <tr>
     <td width="50%" valign="top">
       <h4>⚡ 极致克制的原生渲染与低开销</h4>
-      <p>纯 Rust + Win32 + Direct3D 11 打造，告别浏览器内核常驻内存。默认按显示器独立检测前景窗口遮挡并自动暂停，保留最后一帧；长暂停自动释放场景纹理与 GPU 设备，恢复时平滑衔接、不闪黑。</p>
+      <p>壁纸由 Rust、Win32 与 Direct3D 11 渲染。默认按显示器独立检测前景窗口遮挡并自动暂停，保留最后一帧；长暂停自动释放场景纹理与 GPU 设备，恢复时平滑衔接、不闪黑。</p>
     </td>
     <td width="50%" valign="top">
       <h4>🎨 Windows 原生生态深度融合</h4>
@@ -207,16 +207,18 @@
 
 ### 系统要求
 
-- **操作系统**：Windows 10 / 11 x64（Direct3D 11）
-- **实测说明**：当前主力实测环境为 Windows 11 单屏；Windows 10、物理多屏、混合 DPI 与系统休眠恢复持续完善中（详见 [验收与限制](docs/validation.md)）。
+- **操作系统**：Windows 10 / 11 x64（Direct3D 11），设置面板需要 Microsoft Edge WebView2 运行时
+- **实测说明**：当前主力实测环境为 Windows 11 单屏；Windows 10、物理多屏、混合 DPI 与系统休眠恢复持续完善中。
 
 ### 下载与安装
 
-前往 **[公开 Releases 页面](https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/latest)** 选择适合你的版本：
+> 开源版从 v0.1.0 重新编号。此前使用测试版（含 v1.0.0）的用户请退出旧版，手动下载安装或解压一次，并保留已有的 `scenes` 目录。新版会从本仓库检查更新。
+
+前往 **[公开 Releases 页面](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest)** 选择适合你的版本：
 
 | 分发形式 | 文件名 | 适用场景 |
 |---|---|---|
-| **安装版（推荐）** | `Atmosphere-v*-windows-x64-setup.exe` | 自由选择安装盘符与目录、场景存放在安装目录 `scenes/` 不占 C 盘、支持应用内**静默自动更新** |
+| **安装版（推荐）** | `Atmosphere-v*-windows-x64-setup.exe` | 自由选择安装盘符与目录、场景优先存放在安装目录下的 `scenes/`、支持应用内**静默自动更新** |
 | **便携版** | `Atmosphere-v*-windows-x64-portable.zip` | 内含 `Atmosphere.exe` 与 `scenes/` 目录，解压到任意盘符即用，支持应用内 **ZIP 解压原地更新** |
 
 <details>
@@ -225,7 +227,7 @@
 程序目前尚未进行 Authenticode 代码签名。下载时可同步获取同名 `.sha256` 校验文件，并在 PowerShell 中核对：
 
 ```powershell
-Get-FileHash .\Atmosphere-v0.8.3-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Atmosphere-v0.1.0-windows-x64-setup.exe -Algorithm SHA256
 ```
 
 </details>
@@ -233,7 +235,7 @@ Get-FileHash .\Atmosphere-v0.8.3-windows-x64-setup.exe -Algorithm SHA256
 ### 首次使用
 
 1. **启动运行**：运行安装后的 Atmosphere（或便携版 `Atmosphere.exe`），默认显示「山谷林海」，采用本地时间与离线模拟天气，无需安装 Blender 或额外运行库。
-2. **打开设置**：**左键单击**系统托盘图标（或再次启动程序）打开原生设置面板。关闭设置窗口仅停止预览，桌面壁纸继续运行。
+2. **打开设置**：**左键单击**系统托盘图标（或再次启动程序）打开设置面板。关闭设置窗口仅停止预览，桌面壁纸继续运行。
 3. **快捷控制**：**右键单击**托盘图标，可随时暂停/继续、切换播放策略、单独开关「桌面图标天气」与「任务栏天气」、检查更新或退出程序。
 4. **获取更多场景**：进入设置中的「壁纸库」，即可一键下载官方 4K 场景，或点击「导入壁纸」加载本地 `.atmos` 场景包。
 
@@ -271,7 +273,7 @@ Atmosphere 默认开启「联动 Windows 主题色」，根据主屏当前场景
 <details>
 <summary><strong>数据保存位置与网络隐私</strong></summary>
 
-- **场景包存储**：在线下载与手动导入的 `.atmos` 场景包优先存放在**程序/安装目录下的 `scenes\`**（不占用 C 盘空间，目录不可写时自动回退到 `%LOCALAPPDATA%\Atmosphere\scenes\`，并向下兼容读取旧版 `scene-*.atmos`），覆盖升级时完整保留。
+- **场景包存储**：在线下载与手动导入的 `.atmos` 场景包优先存放在**程序/安装目录下的 `scenes\`**（目录不可写时自动回退到 `%LOCALAPPDATA%\Atmosphere\scenes\`，并向下兼容读取旧版 `scene-*.atmos`），覆盖升级时完整保留。
 - **配置与缓存**：用户设置、收藏、按地点隔离的天气缓存、冻河状态及在线清单缓存保存在 `%LOCALAPPDATA%\Atmosphere\`。
 - **天气接口**：仅在启用在线天气或搜索城市时向 [Open-Meteo](https://open-meteo.com/) 发送查询地名或场景声明坐标，**绝不读取设备真实 GPS**；断网时自动使用有效缓存或回退离线模拟。
 
@@ -280,7 +282,7 @@ Atmosphere 默认开启「联动 Windows 主题色」，根据主屏当前场景
 <details>
 <summary><strong>软件更新机制</strong></summary>
 
-程序默认在启动约 6 秒后及每 24 小时检查公开分发仓库 [Atmosphere-Desktop-Releases](https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/latest) 的正式版更新（可在「性能与常规 → 关于与更新」关闭或手动检查）。发现新版后点击「立即更新」，程序会核对发布资产、SHA-256 校验值与版本号，并按当前形态自动执行更新：
+程序默认在启动约 6 秒后及每 24 小时检查本仓库 [Atmosphere-Desktop](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest) 的正式版更新（可在「性能与常规 → 关于与更新」关闭或手动检查）。发现新版后点击「立即更新」，程序会核对发布资产、SHA-256 校验值与版本号，并按当前形态自动执行更新：
 
 - **安装版**（检测到同目录 `unins000.exe`）：自动下载 `-setup.exe`，后台静默覆盖安装并自动重启新版，保留 `scenes\` 且同步更新 Windows 应用列表版本号。
 - **便携版**：自动下载 `-portable.zip`，提取其中的 `Atmosphere.exe` 完成原子替换与首帧确认，若新版首帧失败自动回滚。
@@ -299,16 +301,12 @@ Atmosphere 默认开启「联动 Windows 主题色」，根据主屏当前场景
 
 ## 📚 文档导航
 
-| 主题 | 文档入口 |
-|---|---|
-| 阶段规划与愿景 | [开发计划](docs/plan.md) · [长期路线图](docs/roadmap.md) · [项目档案](docs/project-log.md) |
-| 开发与品牌规范 | [内部开发指南](docs/development.md) · [品牌与图标规范](docs/brand/README.md) · [变更日志](CHANGELOG.md) |
-| 场景制作与格式 | [场景制作与验收](docs/scene-development.md) · [Blender 建模指南](docs/blender-scene-modeling.md) · [真实深度与粒子](docs/depth-particles.md) · [气象位置与冻河格式](docs/scene-weather-location-ice.md) |
-| 性能与渲染原理 | [切换延迟优化](docs/scene-switch-performance.md) · [暂停与 GPU 开销](docs/runtime-performance.md) · [粒子远近分布](docs/particle-depth-distribution.md) |
-| 验收与历史存档 | [验收与限制](docs/validation.md) · [讨论备忘](docs/discussion.md) · [早期 P0～P9 计划](docs/archive/2026-12-24-original-plan.md) · [早期验收存档](docs/archive/validation-v0.1-v0.4.md) |
+- [从源码构建、测试与发布](docs/development.md) · [更新日志](CHANGELOG.md)
+- [场景格式及制作指南](docs/scene-development.md) · [深度与粒子](docs/depth-particles.md) · [天气位置与冻河](docs/scene-weather-location-ice.md)
+- [官方场景下载](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/scenes) · [通用深度导出工具](scripts/scenes/README.depth-authoring.zh-CN.md)
 
----
+## 许可与素材
 
-<div align="center">
-  <sub>Made with Rust &amp; Direct3D 11 · 让桌面拥有呼吸感</sub>
-</div>
+播放器源码、着色器和通用工具按 [MIT 许可证](LICENSE) 开源。官方场景包、预览图、展示媒体、图标及品牌标识不在该许可范围内。官方场景成品可免费下载并在 Atmosphere Desktop 中使用。转载、改编或商业使用前，请核对各项素材的授权。第三方素材仍适用其各自许可。
+
+[第三方声明](docs/third-party.txt) · [灯塔海岸署名](docs/scenes/lighthouse-coast-licenses.txt) · [雪山草甸署名](docs/scenes/alpine-meadow-licenses.txt) · [品牌字体许可](docs/brand/Plus-Jakarta-Sans-LICENSE.txt)

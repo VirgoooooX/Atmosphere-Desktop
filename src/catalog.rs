@@ -15,10 +15,11 @@ use std::{
 };
 use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MoveFileExW};
 
-const REPO: &str = "VirgoooooX/Atmosphere-Desktop-Releases";
+const REPO: &str = "VirgoooooX/Atmosphere-Desktop";
 const CATALOG_URL: &str =
-    "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/scenes-catalog.json";
-const CATALOG_FILE: &str = "scenes-catalog.json";
+    "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/scenes-catalog.json";
+// A cache from the old distribution repository contains retired download URLs.
+const CATALOG_FILE: &str = "official-scenes.json";
 const MAX_CATALOG_BYTES: usize = 512 * 1024;
 const MAX_PREVIEW_BYTES: usize = 512 * 1024;
 const MAX_SCENE_BYTES: u64 = 128 * 1024 * 1024;
@@ -648,6 +649,9 @@ mod tests {
         assert_eq!(list[1].id, "alpine-meadow");
         for item in &list {
             assert!(valid_scene(item));
+            let prefix = format!("https://github.com/{REPO}/releases/download/scenes/");
+            assert_eq!(item.url, format!("{prefix}{}.atmos", item.id));
+            assert_eq!(item.preview_url, format!("{prefix}{}-preview.webp", item.id));
             let preview = embedded_preview(&item.id).expect("embedded preview");
             let (w, h, rgba) = pack::decode_preview(preview).expect("decode embedded preview");
             assert_eq!((w, h), (320, 180));
@@ -669,7 +673,7 @@ mod tests {
             version: 1,
             size: 42 * 1024 * 1024,
             sha256: String::new(),
-            url: "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/test-extra-scene.atmos".into(),
+            url: "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/test-extra-scene.atmos".into(),
             preview_url: String::new(),
         };
         let merged = merge_catalog(base, vec![updated.clone(), extra.clone()]);

@@ -1,6 +1,6 @@
-#requires -Version 5.1
+#requires -Version 7.4
 param(
-    [string]$Repo = 'VirgoooooX/Atmosphere-Desktop-Releases',
+    [string]$Repo = 'VirgoooooX/Atmosphere-Desktop',
     [string]$Tag = 'scenes',
     [switch]$DryRun
 )
@@ -14,7 +14,7 @@ try {
     }
 
     # Refresh size, version, and SHA-256 from local .atmos packages before uploading.
-    python -c "
+    python -X utf8 -c "
 import hashlib, json
 from pathlib import Path
 
@@ -24,7 +24,7 @@ for item in doc.get('scenes', []):
     sid = item['id']
     pkg = Path('assets/scenes') / f'{sid}.atmos'
     if not pkg.is_file():
-        continue
+        raise FileNotFoundError(pkg)
     data = pkg.read_bytes()
     nl = data.index(b'\n')
     m = json.loads(data[4:nl].decode('utf-8'))
@@ -46,7 +46,9 @@ p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + '\n', encoding='utf
     New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
     try {
-        $assets = @()
+        # The player embeds mountain. Only the other scenes appear in the online catalog.
+        $assets = @(Join-Path $root 'assets/scenes/mountain.atmos')
+        if (!(Test-Path -LiteralPath $assets[0])) { throw 'Missing mountain.atmos' }
         $catalogUpload = Join-Path $stage 'scenes-catalog.json'
         Copy-Item $catalogPath $catalogUpload
         $assets += $catalogUpload
@@ -81,8 +83,8 @@ p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + '\n', encoding='utf
         if (-not $exists) {
             & gh release create $Tag `
                 --repo $Repo `
-                --title 'Official Scene Packs' `
-                --notes 'Official downloadable scene packs and catalog manifest for Atmosphere Desktop.' `
+                --title '官方场景' `
+                --notes '可在 Atmosphere Desktop 壁纸库中下载灯塔海岸、雪山草甸和故宫角楼。山谷林海已内置，编译时使用 mountain.atmos。官方场景单独分发，使用条件见仓库 README。' `
                 --latest=false `
                 @assets
             if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }

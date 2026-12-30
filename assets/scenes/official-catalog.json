@@ -8,8 +8,8 @@
       "version": 4,
       "size": 38271696,
       "sha256": "39dd7c20a03a4e0d7405132abdb832556a18602abd901cf09d5432108dd8b7c9",
-      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/lighthouse-coast.atmos",
-      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/lighthouse-coast-preview.webp"
+      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/lighthouse-coast.atmos",
+      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/lighthouse-coast-preview.webp"
     },
     {
       "id": "alpine-meadow",
@@ -18,8 +18,8 @@
       "version": 4,
       "size": 48553811,
       "sha256": "1c4ae7455f3f86bd5b0edf18067e2b7b64d6288f7f12b13dfa61084d983a1137",
-      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/alpine-meadow.atmos",
-      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/alpine-meadow-preview.webp"
+      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/alpine-meadow.atmos",
+      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/alpine-meadow-preview.webp"
     },
     {
       "id": "forbidden-city-corner-tower",
@@ -28,8 +28,8 @@
       "version": 5,
       "size": 45408227,
       "sha256": "e7e5ff705b3f5f52b78a56882e9f0075538b54134f864f219579d599c9e77be7",
-      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/forbidden-city-corner-tower.atmos",
-      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop-Releases/releases/download/scenes/forbidden-city-corner-tower-preview.webp"
+      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/forbidden-city-corner-tower.atmos",
+      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/forbidden-city-corner-tower-preview.webp"
     }
   ]
 }

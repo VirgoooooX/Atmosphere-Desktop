@@ -2,7 +2,15 @@
 /.run/
 /scene-sources/
 /ui/node_modules/
-/assets/scenes/forbidden-city-corner-tower.atmos
+*.atmos
+/assets/scenes/mountain-sky.webp
+/ui/dist/
+/dist/
+*.skp
+*.blend
+*.blend1
+*.exr
+**/__pycache__/
 .env
 .env.*
 *.log

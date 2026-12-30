@@ -374,7 +374,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                 {isAutoHour ? '实时' : formatHour(sliderHour)}
               </span>
               {!state.hasCandidate && (
-                <Tooltip content={faved ? '移出收藏' : '收藏当前氛围'} relationship="label">
+                <Tooltip content={faved ? '移出收藏' : '收藏当前氛围'} relationship="label" positioning="below">
                   <Button
                     size="small"
                     appearance="subtle"
@@ -384,7 +384,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                   />
                 </Tooltip>
               )}
-              <Tooltip content="全屏预览" relationship="label">
+              <Tooltip content="全屏预览" relationship="label" positioning="below">
                 <Button
                   size="small"
                   appearance="subtle"

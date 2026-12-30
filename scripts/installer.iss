@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.7.0"
+  #error AppVersion is required
 #endif
 #ifndef AppExePath
   #define AppExePath "..\target\release\Atmosphere.exe"
@@ -16,7 +16,7 @@ AppId={{8E5F2B9A-6D41-4A1E-9C35-3A2F7B8E9D01}
 AppName=Atmosphere Desktop
 AppVersion={#AppVersion}
 AppPublisher=Atmosphere Desktop
-AppPublisherURL=https://github.com/VirgoooooX/Atmosphere-Desktop-Releases
+AppPublisherURL=https://github.com/VirgoooooX/Atmosphere-Desktop
 DefaultDirName={localappdata}\Programs\Atmosphere Desktop
 DisableDirPage=no
 DisableProgramGroupPage=yes

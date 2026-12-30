@@ -51,19 +51,12 @@ jobs:
         if: ${{ !endsWith(github.ref_name, '-verify') }}
         shell: pwsh
         env:
-          GH_TOKEN: ${{ secrets.PUBLIC_RELEASE_TOKEN != '' && secrets.PUBLIC_RELEASE_TOKEN || github.token }}
-          TARGET_REPO: ${{ secrets.PUBLIC_RELEASE_TOKEN != '' && 'VirgoooooX/Atmosphere-Desktop-Releases' || github.repository }}
-          IS_CROSS_REPO: ${{ secrets.PUBLIC_RELEASE_TOKEN != '' && '1' || '0' }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           $tag = $env:GITHUB_REF_NAME
           $setup = "Atmosphere-$tag-windows-x64-setup.exe"
           $portable = "Atmosphere-$tag-windows-x64-portable.zip"
-          if ($env:IS_CROSS_REPO -eq '1') {
-            gh release create $tag --repo $env:TARGET_REPO --title $tag --notes-file notes.md `
-              $setup "$setup.sha256" `
-              $portable "$portable.sha256"
-          } else {
-            gh release create $tag --verify-tag --notes-file notes.md `
-              $setup "$setup.sha256" `
-              $portable "$portable.sha256"
-          }
+          gh release create $tag --verify-tag --latest --title $tag --notes-file notes.md `
+            $setup "$setup.sha256" `
+            $portable "$portable.sha256"

@@ -1,4 +1,4 @@
-#requires -Version 5.1
+#requires -Version 7.4
 param(
     [string]$Version = '',
     [string]$OutDir = 'dist',
@@ -16,6 +16,7 @@ try {
     $ver = $tag.TrimStart('v')
 
     if (-not $SkipBuild) {
+        & "$root/scripts/prepare.ps1"
         cargo build --release --locked
         if ($LASTEXITCODE -ne 0) { throw 'cargo build --release failed.' }
     }

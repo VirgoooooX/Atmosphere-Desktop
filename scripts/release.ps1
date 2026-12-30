@@ -40,7 +40,7 @@ try {
     $manifest.Replace($from, "version = `"$next`"") | Set-Content Cargo.toml -NoNewline
     $old = if (Test-Path CHANGELOG.md) { Get-Content CHANGELOG.md -Raw } else { '' }
     "$section`n$old" | Set-Content CHANGELOG.md -NoNewline
-    cargo check --offline --target-dir target
+    cargo metadata --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc | Out-Null
     & "$PSScriptRoot/check.ps1"
     git add -- Cargo.toml Cargo.lock CHANGELOG.md
     git commit -m "chore(release): $tag"

@@ -5,6 +5,7 @@ if (!$process) {
     New-Item -ItemType Directory -Force -Path "$run/logs" | Out-Null
     Push-Location -LiteralPath $root
     try {
+        & "$root/scripts/prepare.ps1"
         cargo build --locked --target-dir target
         $process = Start-Process -FilePath $exe -ArgumentList '--dev' -WorkingDirectory $root `
             -WindowStyle Hidden -PassThru -RedirectStandardOutput $log `
