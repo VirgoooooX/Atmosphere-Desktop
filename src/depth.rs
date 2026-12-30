@@ -466,6 +466,7 @@ impl DepthMap {
             ((1. / 3.) + (uv[1] - 1. / 3.) / (1. / a).min(1.)) * viewport[1],
         ]
     }
+    #[inline]
     fn sample(&self, x: usize, y: usize) -> Option<(Vec3, f32, u8)> {
         let i = y * self.width as usize + x;
         let z = self.decode(self.codes[i])?;

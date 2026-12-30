@@ -1,3 +1,10 @@
+=== Lunar surface · CGI Moon Kit ===
+
+NASA's Scientific Visualization Studio / Ernie Wright
+LRO/LROC imagery courtesy of NASA/GSFC/Arizona State University.
+https://svs.gsfc.nasa.gov/4720/
+lroc_color_2k.jpg converted to a 512 x 256 grayscale texture (lroc.r8).
+
 === autocfg 1.5.2 · Apache-2.0 OR MIT ===
 
 Copyright (c) 2018 Josh Stone

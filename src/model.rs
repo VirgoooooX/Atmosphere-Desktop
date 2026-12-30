@@ -98,7 +98,7 @@ impl Scene {
             (6, 13.),
             (0, 12.), // Autumn wind: bright clear daylight; falling leaves remain.
             (0, 21.),
-            (0, 12.),  // Snowy mountain preset: fully established snow under clear daylight.
+            (0, 12.),  // Keep the saved hour marker. solar_pick resolves it to sunrise.
             (12, 12.), // Winter snowfall: real blizzard. Snow depth stays independent.
             (4, 10.),
             (0, 8.),
@@ -853,7 +853,7 @@ impl Simulation {
         };
         let minutes = if staged {
             match scene.pick {
-                1 | 11 => rise,
+                1 | 11 | 16 => rise,
                 19 => rise + 48.,
                 12 => set - 28.,
                 5 | 10 | 15 | 20 => set + 120.,
@@ -876,7 +876,7 @@ impl Simulation {
             0., 0.10, 0.20, 0.35, 0.70, 0.40, 0.45, 0.50, 0.50, 0.40, 0.45, 0.50, 0.50, 0.45,
         ][k as usize];
         target[11] = match pick {
-            11 => 0.65 * 0.15,
+            11 => 0., // Autumn frost is not an accumulated winter snow layer.
             16 => 1.,
             17 => 0.5,
             18 => 0.25,
@@ -908,6 +908,8 @@ impl Simulation {
                 },
                 if k == 4 {
                     4.
+                } else if k == 11 {
+                    24.
                 } else if target[13] == 3. {
                     42.
                 } else if k == 1 || k == 2 {
@@ -945,6 +947,7 @@ impl Simulation {
             4 => 22.,
             5 => 4.,
             7 => 18.,
+            8 => 42.,
             11 => 2.,
             13 => 19.,
             14 => 26.,
@@ -1007,19 +1010,27 @@ impl Simulation {
             self.residue = target[15];
         }
         target[11] = self.snow_cover(dt);
+        // Blend vegetation with the weather instead of hard-switching on the first flake.
+        if !flow && (self.snow_target > 0. || (9..=12).contains(&k)) {
+            target[4..8].copy_from_slice(&[0., 0., 0., 1.]);
+        }
         target[16] = band(-60., -34., -6.);
         target[17] = band(-30., 0., 32.);
-        if k == 0 && edge < -60. {
+        if k <= 2 && edge < -18. {
+            let (lat, lon) = site
+                .map(|c| (c.latitude, c.longitude))
+                .unwrap_or((31.5323, 120.3813));
             let lunar = if flow {
                 let year = now.year() + (cycle / 4.) as i32;
                 let day =
                     NaiveDate::from_ymd_opt(year, 3 + index as u32 * 3, [5, 19, 26, 12][index])
                         .unwrap_or(date);
-                let days = (day.and_hms_opt(4, 0, 0).unwrap().and_utc().timestamp() as f64
+                let days = (day.and_hms_opt(12, 0, 0).unwrap().and_utc().timestamp() as f64
+                    - offset as f64
                     - 946728000.)
                     / 86400.
                     + part as f64;
-                crate::moon::local(days, 31.5323, 120.3813)
+                crate::moon::local(days, lat, lon)
             } else if let Some(phase) = if random {
                 Some(seed as f32 / u32::MAX as f32)
             } else {
@@ -1038,11 +1049,6 @@ impl Simulation {
                     },
                 ]
             } else {
-                let (lat, lon) = cfg
-                    .city
-                    .as_ref()
-                    .map(|c| (c.latitude, c.longitude))
-                    .unwrap_or((31.5323, 120.3813));
                 let days = (date.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp() as f64
                     - offset as f64
                     + minutes as f64 * 60.
@@ -1067,16 +1073,17 @@ impl Simulation {
             4 if target[13] == 3. => 1.,
             4 => 0.25 + 0.45 * target[10],
             5..=8 | 13 => 0.55 + target[13] * 0.15,
-            9..=12 => 0.48,
+            12 => 0.69,
+            9..=11 => 0.48,
             _ => 0.,
         };
         target[29] = (1. - smooth(visibility / 10000.)).max(minimum);
-        target[30] = if pick == 10 || season == 0 && edge < -60. && temp >= 20. && k == 0 {
+        target[30] = if season == 0 && edge < -45. && temp >= 20. && k <= 1 {
             1.
         } else {
             0.
         };
-        target[31] = if pick == 4 || pick == 14 {
+        target[31] = if (pick == 4 && season == 1 || pick == 14 && season == 2) && edge >= -60. {
             pick as f32
         } else if live && edge >= -60. && wind >= 8. && (k == 0 || k == 4 && target[13] < 3.) {
             match date.month() {
@@ -1105,6 +1112,10 @@ impl Simulation {
                 self.fade_age = 0.;
             }
             self.fade_age = (self.fade_age + dt).min(1.8);
+            // A storm rolling in front of the moon should hide it progressively.
+            if k >= 3 && self.fade_age < 1.6 && self.params[20] > 0. && !flow && scene.day == 0 {
+                target[18..22].copy_from_slice(&self.params[18..22]);
+            }
             let layer = layer_ease(self.fade_age, 1.8);
             let light = layer_ease(self.fade_age, 1.6);
             for i in [0, 1, 4, 5, 6, 7, 8, 9, 10, 16, 17, 23, 24, 25, 27, 28, 29] {
@@ -1292,9 +1303,93 @@ fn remove_package_preserves_settings() {
 }
 
 #[test]
-fn four_clear_daylight_presets_and_full_snow() {
+fn sunrise_and_frost_have_reproducible_light_and_snow() {
+    let mut sim = Simulation::default();
     let cfg = Config::default();
-    for (i, season) in [(1, 5), (5, 4), (13, 6), (15, 7)] {
+    sim.tick(&Scene::preset(15), &cfg, 0.);
+    assert_eq!(sim.params[11], 1.);
+    assert_eq!(sim.params[17], 1.);
+    assert_eq!(sim.params[25], 0.);
+    assert_eq!(sim.params[26], 1.);
+    sim.tick(&Scene::preset(10), &cfg, 2.);
+    assert_eq!(sim.params[11], 0.);
+    let mut fresh = Simulation::default();
+    fresh.tick(&Scene::preset(10), &cfg, 0.);
+    assert_eq!(sim.params[11], fresh.params[11]);
+}
+
+#[test]
+fn moon_uses_effective_site_even_through_broken_clouds() {
+    let city = City {
+        name: "Beijing".into(),
+        latitude: 39.92,
+        longitude: 116.39,
+        timezone: "Asia/Shanghai".into(),
+    };
+    let sc = Scene {
+        mode: 2,
+        date: NaiveDate::from_ymd_opt(2026, 12, 24),
+        hour: Some(22.),
+        kind: 3,
+        ..Default::default()
+    };
+    let mut sim = Simulation::default();
+    let mut cfg = Config::default();
+    cfg.set_manual_city(City {
+        longitude: 120.38,
+        latitude: 31.53,
+        ..city.clone()
+    });
+    sim.tick_for(&sc, &cfg, Some(&city), 0.);
+    let old = sim.params[18..22].to_vec();
+    cfg.follow_scene_weather();
+    sim.tick_for(&sc, &cfg, Some(&city), 0.);
+    assert_ne!(sim.params[18..22], old);
+    let utc = sc
+        .date
+        .unwrap()
+        .and_hms_opt(14, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    assert_eq!(
+        sim.params[18..22],
+        crate::moon::local(
+            (utc as f64 - 946728000.) / 86400.,
+            city.latitude,
+            city.longitude
+        )
+    );
+}
+
+#[test]
+fn storm_transition_preserves_sky_and_blends_vegetation() {
+    let mut sim = Simulation::default();
+    let cfg = Config::default();
+    sim.tick(&Scene::preset(14), &cfg, 0.);
+    let old = sim.params;
+    let snow = Scene {
+        mode: 2,
+        kind: 13,
+        season: 3,
+        hour: Some(21.),
+        ..Default::default()
+    };
+    sim.tick(&snow, &cfg, 0.1);
+    assert_eq!(sim.params[18..22], old[18..22]);
+    assert!(sim.params[6] > 0.9 && sim.params[7] < 0.1);
+    sim.tick(&snow, &cfg, 2.);
+    assert_eq!(sim.params[20], 0.);
+    assert_eq!(sim.params[7], 1.);
+    let severe = sim.params;
+    sim.tick(&Scene { kind: 12, ..snow }, &cfg, 2.);
+    assert!(sim.params[14] < severe[14] && sim.params[29] < severe[29]);
+}
+
+#[test]
+fn clear_midday_presets() {
+    let cfg = Config::default();
+    for (i, season) in [(1, 5), (5, 4), (13, 6)] {
         let mut sim = Simulation::default();
         sim.tick(&Scene::preset(i), &cfg, 0.);
         assert_eq!(sim.params[12], 0., "clear preset {}", i);
@@ -1308,9 +1403,6 @@ fn four_clear_daylight_presets_and_full_snow() {
         assert_eq!(sim.params[24], 0.);
         if i == 13 {
             assert_eq!(sim.params[31], 14., "keep autumn leaves");
-        }
-        if i == 15 {
-            assert_eq!(sim.params[11], 1., "full snow");
         }
     }
 }

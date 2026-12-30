@@ -89,6 +89,16 @@ fn noise(x: f32, y: f32) -> f32 {
     let row = |b| hash(i, b) * (1. - u) + hash(i + 1., b) * u;
     row(j) * (1. - v) + row(j + 1.) * v
 }
+// Crosswind and vertical lift share the same moving vortices. Position is
+// in logical pixels so adjacent objects respond together across render scales.
+fn eddy(x: f32, y: f32, time: f32, drift: f32) -> (f32, f32) {
+    let a = (x - drift * 1.6) * 0.009 + (y * 0.003 + time * 0.39).sin();
+    let b = y * 0.012 + time * 0.57;
+    let (ax, ay) = a.sin_cos();
+    let (bx, by) = b.sin_cos();
+    (ax * by, -0.75 * ay * bx)
+}
+
 fn fbm(x: f32, y: f32) -> f32 {
     noise(x, y) * 0.65 + noise(x * 2.03 + 11.7, y * 2.07 + 5.3) * 0.35
 }
@@ -107,7 +117,37 @@ struct Drop {
     alpha: f32,
     refract: f32,
 }
+fn residual_count(residue: f32) -> usize {
+    (90. + 180. * residue.clamp(0.2, 1.)).round() as usize
+}
+
 impl Drop {
+    const MAX_BEAD_SIZE: f32 = 24.;
+
+    // Movers and stationary drops are contiguous by group. Consume at most one
+    // bead per mover per frame, then let the usual lifetime path replace it.
+    fn merge(drops: &mut [Self], dt: f32) {
+        let n = drops.partition_point(|d| d.group == 0);
+        let (beads, movers) = drops.split_at_mut(n);
+        for d in movers.iter_mut().filter(|d| d.vy > 18. && d.age < d.life) {
+            let mid_y = d.y + d.vy * dt * 0.5;
+            let reach = (d.sz + Self::MAX_BEAD_SIZE) * 0.32;
+            if let Some(bead) = beads.iter_mut().find(|b| {
+                let dx = d.x - b.x;
+                if dx.abs() >= reach {
+                    return false;
+                }
+                let dy = b.y - mid_y;
+                let r = (d.sz + b.sz) * 0.32;
+                dx * dx + dy * dy < r * r && b.age > 0.1 && b.age < b.life
+            }) {
+                d.sz = d.sz.hypot(bead.sz * 0.8).min(36.);
+                d.vy += bead.sz * 1.7;
+                bead.age = bead.life;
+            }
+        }
+    }
+
     fn new(group: u8, lvl: usize, w: f32, h: f32, warm: bool, rng: &mut Random) -> Self {
         let mut r = || rng.next();
         let heavy = lvl == 3;
@@ -124,13 +164,17 @@ impl Drop {
                 d.life = 10. + r() * 10.;
                 d.sz = 3.5 + r().powf(1.9) * 7.5;
                 d.vy = 0.4 + r() * 2.2;
+                // In drizzle only the fuller beads creep down the glass.
+                if lvl == 1 {
+                    d.vy *= (d.sz - 8.).max(0.) / 3.;
+                }
                 d.alpha = 0.38 + r() * 0.56;
                 d.refract = 0.036 + d.sz / 16. * 0.018;
             }
             0 => {
                 d.life = 3.5 + r() * 4.5;
                 d.sz = if heavy {
-                    6. + r().powf(1.45) * 18.
+                    6. + r().powf(1.45) * (Self::MAX_BEAD_SIZE - 6.)
                 } else {
                     5. + r().powf(1.55) * 12.
                 };
@@ -241,10 +285,11 @@ pub(crate) struct RainHit {
     pub x: f32,
     pub age: f32,
     strength: f32,
+    slant: f32,
 }
 
 impl RainHit {
-    pub fn new(x: f32, kind: usize) -> Self {
+    pub fn new(x: f32, kind: usize, slant: f32) -> Self {
         let speed = match kind {
             5 | 13 => 0.77,
             7 | 8 => 1.12,
@@ -253,6 +298,7 @@ impl RainHit {
         Self {
             x,
             age: 0.,
+            slant: slant.clamp(-0.85, 0.85),
             strength: speed * (0.85 + 0.3 * depth_jitter(x.to_bits() as usize, 4)),
         }
     }
@@ -269,7 +315,7 @@ impl RainHit {
         // The impact flattens into an asymmetric glint that stays on the edge.
         let spread = 1. - (1. - t / 0.14).max(0.).powi(3);
         let flash = (1. - t / 0.16).max(0.);
-        let drift = (depth_jitter(seed, 5) - 0.5) * spread * 5.;
+        let drift = (depth_jitter(seed, 5) - 0.5 + self.slant) * spread * 5.;
         let width = (4. + 12. * spread) * power * (1. - t * 0.38);
         let alpha = (0.40 * (1. - t / 1.15) + 0.48 * flash) * power;
         emit([
@@ -303,7 +349,7 @@ impl RainHit {
                 continue;
             }
             let side = if i % 2 == 0 { -1. } else { 1. };
-            let vx = side * (17. + 40. * depth_jitter(seed, 6 + i)) * power;
+            let vx = (side * (17. + 40. * depth_jitter(seed, 6 + i)) + self.slant * 75.) * power;
             let up = (52. + 63. * depth_jitter(seed, 10 + i)) * power;
             let fraction = age * 440. / up;
             if fraction >= 1. {
@@ -1069,24 +1115,12 @@ struct AmbientTrack {
 #[derive(Default)]
 struct AmbientParticles {
     tracks: Vec<AmbientTrack>,
-    habitat: Vec<[f32; 3]>,
-    identity: Option<(u32, u32)>,
+    habitat: Option<Vec<[f32; 3]>>,
 }
 
 impl AmbientParticles {
     fn clear(&mut self) {
         *self = Self::default();
-    }
-
-    fn prepare(&mut self, map: &crate::depth::DepthMap) {
-        // Keep flight state across compatible snow anchors; the fixed summer habitat
-        // is recomputed only if the actual scene changes. This is not a navigation mesh.
-        if self.identity.map(|i| i.0) == Some(map.identity().0) {
-            return;
-        }
-        self.clear();
-        self.identity = Some(map.identity());
-        self.habitat = map.ambient_habitat();
     }
 
     fn apply(
@@ -1100,7 +1134,6 @@ impl AmbientParticles {
     ) {
         use crate::depth::DepthMap;
         let (animation_time, scene_scale) = frame;
-        self.prepare(map);
         for &(index, id) in slots {
             let s = &mut batch[index];
             if self.tracks.len() <= id {
@@ -1113,20 +1146,30 @@ impl AmbientParticles {
             let world = if s[5] == -7. {
                 // Low, independent 3-D flight around visible vegetation/ground.
                 // No gravity, sticking, or artificial contacts with an occluding silhouette.
-                if self.habitat.is_empty() {
+                // The scene switch already clears ambient tracks and their habitat.
+                let habitat = self.habitat.get_or_insert_with(|| map.ambient_habitat());
+                if habitat.is_empty() {
                     s[6] = 0.;
                     continue;
                 }
                 let origin = *track.habitat.get_or_insert_with(|| {
-                    self.habitat
-                        [(j * self.habitat.len() as f32).floor() as usize % self.habitat.len()]
+                    habitat[(j * habitat.len() as f32).floor() as usize % habitat.len()]
                 });
-                let a = animation_time * (0.33 + 0.17 * j) + phase;
-                let radius = 0.22 + 0.58 * j;
+                // Ease into a different hover point after each short, irregular flight.
+                let cycle = animation_time * (0.21 + 0.14 * j) + phase;
+                let n = cycle.floor() as usize;
+                let u = (cycle.fract() * (1.28 + 0.72 * j)).min(1.);
+                let ease = u * u * (3. - 2. * u);
+                let wander = |axis| {
+                    let a = depth_jitter(id + axis, n);
+                    let b = depth_jitter(id + axis, n + 1);
+                    2. * (a + (b - a) * ease) - 1.
+                };
+                let radius = 0.32 + 0.75 * j;
                 let candidate = [
-                    origin[0] + radius * a.sin(),
-                    origin[1] + radius * 0.7 * (a * 0.87 + phase).cos(),
-                    origin[2] + 0.28 + 0.62 * j + 0.18 * (a * 0.72 + phase).sin(),
+                    origin[0] + radius * wander(2) + 0.044 * (cycle * 9.).sin(),
+                    origin[1] + radius * wander(90),
+                    origin[2] + 0.42 + 0.25 * j + 0.31 * wander(180) + 0.04 * (cycle * 11.).sin(),
                 ];
                 // Conservative avoidance of actual visible upward-facing surfaces only.
                 // Unknown/hidden obstacles are not inferred from screen-depth crossing.
@@ -1197,8 +1240,9 @@ pub struct Weather {
     children: Vec<Drop>,
     rain: Vec<Sprite>,
     snow: Vec<[f32; 10]>,
-    fog: Vec<Sprite>,
-    splashes: Vec<Sprite>,
+    pub(crate) flash_center: [f32; 2],
+    glass_start: f32,
+    last_wind: f32,
     taskbar: Option<taskbar::Edge>,
     pub(crate) icons: Field,
     lights: Vec<Sprite>,
@@ -1210,7 +1254,7 @@ pub struct Weather {
     shoot: Sprite,
     next_shoot: f32,
     pub batch: Vec<Sprite>,
-    previous_sprites: Vec<Sprite>,
+    previous_sprites: Vec<(Sprite, [f32; 2])>,
     previous_depths: Vec<f32>,
     pub depths: Vec<f32>,
     surface: SurfaceParticles,
@@ -1256,7 +1300,7 @@ impl Weather {
         self.seed_override = seed;
     }
     pub fn glass_opacity(&self) -> f32 {
-        crate::model::layer_ease(self.previous - self.fade_start, 0.48)
+        crate::model::layer_ease(self.previous - self.glass_start, 0.48)
     }
 
     #[cfg(test)]
@@ -1548,27 +1592,41 @@ impl Weather {
                 .take(self.active_count)
                 .enumerate()
             {
-                if v[5] < 0. {
-                    previous_sprites.push(v);
+                if v[5] < 0. && !(matches!(v[5], -6. | -8.) && k <= 2) {
+                    // Snapshot motion before the old emitters are reset. Use the
+                    // projected streak direction and the wind of the outgoing scene.
+                    let velocity = match v[5] as i32 {
+                        -1 => [-v[4].sin() * v[3] * 23., v[4].cos() * v[3] * 23.],
+                        -11 => [self.shoot[2], self.shoot[3]],
+                        -2 | -3 | -9 | -10 => [self.last_wind * (12. + v[2] * 2.), 25. + v[2] * 4.],
+                        -7 | -8 => [6., 0.],
+                        _ => [0.; 2],
+                    };
+                    previous_sprites.push((v, velocity));
                     if self.depth_enabled {
                         previous_depths.push(self.depths.get(i).copied().unwrap_or(-1.));
                     }
                 }
             }
-            // The Web glass only rebuilds for a different rain level.
+            // Keep stationary beads in place as rain becomes residual condensation.
+            let drying = key.4 && self.key.is_some_and(|(kind, ..)| (5..=8).contains(&kind));
             let keep_glass = self.key.is_some_and(|(kind, level, _, _, lingering)| {
                 if rain {
                     (5..=8).contains(&kind) && level == lvl
                 } else {
-                    lingering && key.4
+                    (lingering && key.4) || drying
                 }
             });
-            let drops = if keep_glass {
+            let mut drops = if keep_glass {
                 std::mem::take(&mut self.drops)
             } else {
                 Vec::new()
             };
-            let children = if keep_glass {
+            if drying {
+                drops.retain(|d| d.group == 0);
+                drops.truncate(residual_count(residue));
+            }
+            let children = if keep_glass && !drying {
                 std::mem::take(&mut self.children)
             } else {
                 Vec::new()
@@ -1602,6 +1660,13 @@ impl Weather {
                 previous_sprites,
                 previous_depths,
                 fade_start: if self.key.is_some() { t } else { t - 0.95 },
+                glass_start: if keep_glass {
+                    self.glass_start
+                } else if self.key.is_some() {
+                    t
+                } else {
+                    t - 0.48
+                },
                 drift: self.drift,
                 key: Some(key),
                 next_flash: t + 7.,
@@ -1614,9 +1679,12 @@ impl Weather {
             (t - self.previous).clamp(0., crate::MAX_STEP)
         };
         self.previous = t;
+        self.last_wind = wind;
         let step = dt * 60.;
         self.drift += dt * wind * 19.;
         let sleet = k == 13;
+        // Change the balance continuously without reallocating emitters on every temperature sample.
+        let wet_mix = ((p[27] - 0.11) / 0.15).clamp(0., 1.);
         let heavy = lvl == 3;
         let rng = &mut self.rng;
         let extra_rng = &mut self.extra_rng;
@@ -1626,12 +1694,7 @@ impl Weather {
         self.ambient_slots.clear();
         if init && self.drops.is_empty() && (rain || residue > 0.06) {
             for (g, count) in [
-                [
-                    (90. + 180. * residue.clamp(0.2, 1.)).round() as usize,
-                    580,
-                    380,
-                    440,
-                ][lvl],
+                [residual_count(residue), 580, 380, 440][lvl],
                 [0, 0, 18, 54][lvl],
                 [0, 0, 3, 9][lvl],
             ]
@@ -1642,6 +1705,9 @@ impl Weather {
                     self.drops.push(Drop::new(g as u8, lvl, w, h, true, rng))
                 }
             }
+        }
+        if rain && lvl >= 2 {
+            Drop::merge(&mut self.drops, dt);
         }
         self.children.retain_mut(|d| {
             d.age += dt;
@@ -1664,7 +1730,8 @@ impl Weather {
         });
         let trails = out.len();
         let mut beads = 0;
-        for d in &mut self.drops {
+        let drying = !rain && !sleet;
+        self.drops.retain_mut(|d| {
             let fast = d.group == 2;
             let mut angle = d.seed;
             let mut stretch = 1.;
@@ -1723,15 +1790,26 @@ impl Weather {
                     }
                 }
             }
-            d.y += d.vy * dt;
+            if !drying {
+                d.y += d.vy * dt;
+            }
             if d.age >= d.life || d.y > h + 24. + 6. * d.group as f32 {
+                if drying {
+                    return false;
+                }
                 *d = Drop::new(d.group, lvl, w, h, false, rng);
-                continue;
+                return true;
             }
             let u = d.age / d.life;
-            let a = d.alpha
-                * (u / if fast { 0.06 } else { 0.08 }).min(1.)
-                * ((1. - u) / [0.14, 0.16, 0.15][d.group as usize]).min(1.);
+            let a = if drying {
+                // Leftover moisture evaporates in place, with no new impacts.
+                d.sz = d.sz.min(11.);
+                d.alpha * (1. - u)
+            } else {
+                d.alpha
+                    * (u / if fast { 0.06 } else { 0.08 }).min(1.)
+                    * ((1. - u) / [0.14, 0.16, 0.15][d.group as usize]).min(1.)
+            };
             if a > 0.01 {
                 beads += usize::from(d.group == 0);
                 out.push([
@@ -1745,14 +1823,21 @@ impl Weather {
                     d.refract,
                 ])
             }
-        }
+            true
+        });
         // Static beads, shrinking trails, then sliding drops.
         out[..trails + beads].rotate_left(trails);
+        let glass_count = out.len();
         let mut r = || rng.next();
         if k == 8 {
             if t > self.next_flash {
                 self.flash = 0.2 + r() * 0.12;
-                self.echo = t + 0.15 + r() * 0.08;
+                self.flash_center = [0.12 + 0.76 * r(), 0.025 + 0.25 * r()];
+                self.echo = if r() < 0.72 {
+                    t + 0.09 + r() * 0.19
+                } else {
+                    0.
+                };
                 self.next_flash = t + 7. + r() * 11.;
             }
             if self.echo > 0. && t >= self.echo {
@@ -1764,29 +1849,6 @@ impl Weather {
 
         if init {
             self.next_shoot = t + 8. + r() * 14.;
-            if k >= 4 {
-                for i in 0..if k == 4 {
-                    if p[10] > 0.85 || l == 3 { 24 } else { 16 }
-                } else {
-                    [0, 4, 7, 11][l]
-                } {
-                    let b = i % 3;
-                    self.fog.push([
-                        r() * (w + 600.) - 300.,
-                        h * ([0.08, 0.36, 0.64][b] + r() * [0.22, 0.24, 0.28][b]),
-                        (if k == 4 { 280. } else { 230. }) + r() * 340.,
-                        (if k == 4 { 70. } else { 58. }) + r() * 90.,
-                        (0.14 + r() * 0.26) * (0.75 + l as f32 * 0.25),
-                        r() * TAU,
-                        (if k == 4 {
-                            if b == 2 { 0.44 } else { 0.32 }
-                        } else {
-                            0.12 + l as f32 * 0.06
-                        }) * (0.75 + r() * 0.45),
-                        0.,
-                    ]);
-                }
-            }
             if rain || sleet {
                 for _ in 0..[210, 175, 380, 720][lvl] {
                     let d = r();
@@ -1819,7 +1881,7 @@ impl Weather {
                     };
                     self.rain_rank.push(d);
                     self.rain
-                        .push([r() * (w + 420.), r() * h, wid, len, vx, vy, a, 0.]);
+                        .push([r() * (w + 80.) - 40., r() * h, wid, len, vx, vy, a, 0.]);
                 }
             }
             if sleet {
@@ -1873,22 +1935,27 @@ impl Weather {
                     }
                 }
             }
-            if k == 0 {
-                for _ in 0..58 {
+            // A stable sky independent of precipitation and leaf generation.
+            let density = ((w * h / (1920. * 1080.)).sqrt()).clamp(0.64, 1.85);
+            let mut sky_rng = Random(8528);
+            let mut sky = || sky_rng.next();
+            if k <= 2 {
+                for _ in 0..(240. * density) as usize {
+                    let magnitude = sky().powi(5);
                     self.lights.push([
-                        r() * w,
-                        r() * h * 0.44,
-                        0.65 + r().powf(1.8) * 1.35,
-                        0.8 + r() * 1.8,
-                        r() * TAU,
+                        sky() * w,
+                        sky() * h * 0.68,
+                        1.35 + 2.65 * magnitude,
+                        0.45 + sky() * 1.42,
+                        sky() * TAU,
                         -6.,
-                        0.26 + r() * 0.56,
-                        0.,
-                    ])
+                        0.16 + 0.72 * magnitude,
+                        sky(),
+                    ]);
                 }
             }
             if k <= 2 {
-                for _ in 0..18 {
+                for _ in 0..(22. * density) as usize {
                     let d = r();
                     self.lights.push([
                         r() * w,
@@ -1903,11 +1970,11 @@ impl Weather {
                 }
             }
             if key.3 {
-                for _ in 0..15 {
+                for _ in 0..(23. * density) as usize {
                     self.lights.push([
                         r() * w,
                         h * (0.64 + r() * 0.33),
-                        (1.8 + r() * 1.8) * 5.2,
+                        5.2 + r() * 7.6,
                         (r() - 0.5) * 0.35,
                         r() * TAU,
                         -7.,
@@ -2019,7 +2086,7 @@ impl Weather {
                     };
                     self.rain_rank.push(d);
                     self.rain.push([
-                        er() * (w + 420.),
+                        er() * (w + 80.) - 40.,
                         er() * h,
                         wid,
                         len * 1.06,
@@ -2092,89 +2159,113 @@ impl Weather {
                 }
             }
         }
-        let stars = if k == 0 {
+        let stars = if k <= 2 {
             let v = ((night - 0.64) / 0.36).clamp(0., 1.);
             v * v * (3. - 2. * v)
         } else {
             0.
         };
         if stars > 0.65 && t > self.next_shoot {
+            let lifetime = 0.43 + r() * 0.54;
+            let vx = (330. + r() * 530.) * if r() < 0.42 { -1. } else { 1. };
             self.shoot = [
-                w * (0.2 + r() * 0.55),
+                w * (0.24 + r() * 0.52),
                 h * (0.04 + r() * 0.16),
-                460. + r() * 200.,
-                150. + r() * 90.,
-                0.62,
-                0.,
-                0.,
-                0.,
+                vx,
+                125. + r() * 210.,
+                lifetime,
+                lifetime,
+                0.085 + r() * 0.13,
+                0.55 + r() * 0.38,
             ];
-            self.next_shoot = t + 14. + r() * 16.;
+            self.next_shoot = t + 39. + r() * 77.;
         }
         let a = &mut self.shoot;
         if a[4] > 0. {
             a[4] -= dt;
             a[0] += dt * a[2];
             a[1] += dt * a[3];
+            let life = (1. - a[4] / a[5]).clamp(0., 1.);
+            let trail = a[6].min(life * a[5]);
+            let alpha = stars * a[7] * (life * 6.).min(1.) * ((1. - life) * 2.8).min(1.);
             out.push([
-                a[0] - a[2] * 0.07,
-                a[1] - a[3] * 0.07,
-                a[2].hypot(a[3]) * 0.14,
-                1.5,
+                a[0] - a[2] * trail * 0.5,
+                a[1] - a[3] * trail * 0.5,
+                a[2].hypot(a[3]) * trail,
+                5.,
                 a[3].atan2(a[2]),
                 -11.,
-                stars * 0.72 * (a[4] / 0.62 * TAU * 0.5).sin().max(0.),
-                0.,
+                alpha,
+                life,
             ]);
         }
         let cloud = p[29]
             .max(0.3 * p[10] * p[10])
             .max(p[28] * p[28] * (3. - 2. * p[28]) * (0.56 + 0.34 * p[10]));
         let sun = (1. - cloud * cloud * (3. - 2. * cloud)) * (1. - night) * (0.64 + 0.36 * p[25]);
-        if k <= 2 && sun > 0.01 && p[28] > 0. {
-            for i in [0., 1.] {
-                let rx = w * (0.34 + i * 0.08);
-                let x = (i * w * 0.65 - w * 0.15
-                    + self.drift * 60. / 19. * (0.18 + i * 0.10)
-                    + rx
-                    + 120.)
-                    % (w + rx * 2. + 240.)
-                    - rx
-                    - 120.;
-                out.push([
-                    x,
-                    h * (0.28 + i * 0.22),
-                    rx * 2.,
-                    h * (0.36 + i * 0.10),
-                    0.,
-                    -12.,
-                    (0.055 + i * 0.02) * sun * p[28],
-                    0.,
-                ])
-            }
-        }
+        // Wrap along the sky rather than rotating a rectangular star field
+        // off the screen over a long night.
+        let travel = t * 0.00007292 * h;
         for (id, m) in self.lights.iter_mut().enumerate() {
             let alpha = match m[5] as i32 {
-                -6 => m[6] * (0.45 + 0.55 * (t * m[3] + m[4]).sin()) * stars,
-                -7 => {
-                    m[0] += (m[3] + (t * 0.7 + m[4]).sin() * 0.25) * step;
-                    m[1] += (m[7] + (t * 0.55 + m[4]).cos() * 0.16) * step;
-                    if m[0] < -15. {
-                        m[0] = w + 15.
+                -6 => {
+                    if stars > 0. {
+                        let x = (m[0] + travel + 5.).rem_euclid(w + 10.) - 5.;
+                        let height =
+                            m[1] / h + 0.06 * ((x / w - 0.5).powi(2) - (m[0] / w - 0.5).powi(2));
+                        let phase = t * m[3] + m[4];
+                        let scintillation = 0.65 * phase.sin() + 0.35 * (phase * 2.74 + m[4]).sin();
+                        let fading = ((0.63 - height) / 0.30).clamp(0., 1.);
+                        let brightness =
+                            stars * m[6] * fading * (0.87 + (0.08 + 0.21 * height) * scintillation);
+                        if brightness > 0.005 {
+                            out.push([
+                                x,
+                                height * h,
+                                m[2] * 2.,
+                                m[2] * 2.,
+                                0.,
+                                -6.,
+                                brightness,
+                                m[7],
+                            ]);
+                        }
                     }
-                    if m[0] > w + 15. {
-                        m[0] = -15.
-                    }
-                    if m[1] < h * 0.6 {
-                        m[7] = m[7].abs()
-                    }
-                    if m[1] > h * 0.98 {
-                        m[7] = -m[7].abs()
-                    }
-                    stars * (0.5 + 0.5 * (t * m[6] + m[4]).sin()).powf(2.2)
+                    continue;
                 }
+                -7 if stars <= 0. => continue,
+                -7 => {
+                    // Depth scenes project their own flight around a habitat in apply().
+                    if !self.depth_enabled {
+                        let flight = noise(t * 0.5, m[4]) * 1.65;
+                        m[0] += (m[3] + (noise(t * 0.52, m[4] + 21.) - 0.5) * 0.85) * step * flight;
+                        m[1] += (m[7] + (noise(t * 0.43, m[4] + 12.) - 0.5) * 0.43) * step * flight;
+                        if m[0] < -15. {
+                            m[0] = w + 15.
+                        }
+                        if m[0] > w + 15. {
+                            m[0] = -15.
+                        }
+                        if m[1] < h * 0.6 {
+                            m[7] = m[7].abs()
+                        }
+                        if m[1] > h * 0.98 {
+                            m[7] = -m[7].abs()
+                        }
+                    }
+                    let cycle = t * (0.15 + 0.115 * m[6]) + m[4] + 0.19 * noise(t * 0.46, m[4]);
+                    let phase = cycle.fract();
+                    let pulse = (phase / 0.09).min(1.)
+                        * (-4.6 * (phase - 0.21).max(0.)).exp()
+                        * ((1. - phase) / 0.13).min(1.);
+                    let chorus = 0.76 + 0.24 * noise(t * 0.5, (id / 5) as f32);
+                    stars * pulse * chorus * (0.72 + 0.38 * depth_jitter(id, cycle as usize))
+                }
+                _ if sun <= 0. => continue,
                 _ => {
-                    m[0] += (m[3] * wind + (t * 0.45 + m[4]).sin() * 0.08) * step;
+                    let (gust, lift) = eddy(m[0], m[1], t, self.drift);
+                    m[0] += (m[3] * wind + gust * 0.13) * step;
+                    m[1] += lift * 0.12 * step;
                     m[1] += (m[7] + (t * 0.38 + m[4]).cos() * 0.06) * step;
                     if m[0] > w + 12. {
                         m[0] = -12.
@@ -2185,55 +2276,17 @@ impl Weather {
                     if m[1] > h * 0.64 {
                         m[1] = -10.
                     }
-                    m[6] * (0.5 + 0.5 * (t * 1.1 + m[4]).sin()) * sun
+                    m[6] * (0.31 + 0.69 * noise(t * 0.56, m[4])) * sun
                 }
             };
             let airborne = self.depth_enabled && matches!(m[5] as i32, -7 | -8);
             if alpha > 0.001 || airborne {
                 if airborne {
-                    self.ambient_slots.push((out.len(), id));
+                    self.ambient_slots.push((out.len() - glass_count, id));
                 }
                 out.push([m[0], m[1], m[2] * 2., m[2] * 2., 0., m[5], alpha, 0.])
             }
         }
-        if p[10] > 0.01 {
-            for i in 0..6 {
-                let b = (i % 2) as f32;
-                let x = ((i as f32 * 0.57 + self.drift * (0.22 + 0.16 * b) / w) % 2. - 0.5) * w;
-                let y = h * (0.48 + 0.1 * b + 0.023 * (t * 0.11 + i as f32).sin());
-                out.push([
-                    x,
-                    y,
-                    w * 0.96,
-                    h * 0.2,
-                    0.,
-                    -4.,
-                    p[10] * (1. - night * 0.7) * if b > 0. { 0.52 } else { 0.85 },
-                    0.,
-                ]);
-            }
-        }
-        for c in &mut self.fog {
-            c[0] += c[4] * wind * step;
-            if c[0] - c[2] > w + 120. {
-                c[0] = -c[2] - 120.
-            }
-            let a = c[6]
-                * (0.85 + 0.15 * (t * 0.35 + c[5]).sin())
-                * (0.45 + p[10] * 0.75)
-                * (1. - night * 0.68);
-            out.push([
-                c[0],
-                c[1] + (t * 0.28 + c[5]).sin() * 10.,
-                c[2] * 2.,
-                c[3] * 2.,
-                0.,
-                -4.,
-                a,
-                0.,
-            ])
-        }
-
         let shift = if sleet {
             (t * 0.5).sin() * 0.6
         } else {
@@ -2244,39 +2297,21 @@ impl Weather {
             if extra && !self.depth_enabled {
                 continue;
             }
-            let vx = (shift + d[4]) * wind;
+            let (gust, _) = eddy(d[0], d[1], t, self.drift);
+            let vx = (shift + d[4] * (1. + 0.19 * gust)) * wind;
             d[0] += vx * step;
             d[1] += d[5] * step;
             if d[1] > h + 30. {
-                if !extra
-                    && rain
-                    && r() < [0., 0.08, 0.22, 0.38][l]
-                    && self.splashes.len() < [0, 8, 24, 64][l]
-                {
-                    self.splashes.push([
-                        d[0],
-                        h - 4. - r() * 16.,
-                        1.,
-                        0.,
-                        0.,
-                        -5.,
-                        if heavy { 0.32 } else { 0.22 },
-                        [0., 5., 7., 9.][l] + r() * if heavy { 12. } else { 7. },
-                    ]);
-                }
+                // Recycling at the screen edge is not a surface impact.
                 let dy = if extra { er() } else { r() };
                 d[1] = -30. - dy * if sleet { 60. } else { 80. };
                 let spawn = if extra { er() } else { r() };
                 // Sample the whole wrap interval. Starting at x=0 leaves an
                 // upwind gap across the first column of desktop icons.
-                d[0] = if !self.icons.is_empty() && self.rain_rank[i] > NEAR_RAIN_RANK && !extra {
-                    spawn * (w + 80.) - 40.
-                } else {
-                    spawn * w
-                };
+                d[0] = spawn * (w + 80.) - 40.;
             }
-            if d[0] > w + 40. {
-                d[0] = -40.
+            if d[0] > w + 40. || d[0] < -40. {
+                d[0] = (d[0] + 40.).rem_euclid(w + 80.) - 40.;
             }
             let dx = vx * d[3] / d[5];
             out.push([
@@ -2286,21 +2321,10 @@ impl Weather {
                 dx.hypot(d[3]),
                 -dx.atan2(d[3]),
                 -1.,
-                d[6],
+                d[6] * if sleet { 0.45 + 0.8 * wet_mix } else { 1. },
                 d[2],
             ]);
         }
-        self.splashes.retain_mut(|d| {
-            d[2] += 0.44 * step;
-            d[6] *= 0.89f32.powf(step);
-            if d[2] >= d[7] || d[6] < 0.015 {
-                return false;
-            }
-            if !self.depth_enabled && self.taskbar.is_none() {
-                out.push([d[0], d[1], 2. * d[2], 0.64 * d[2], 0., -5., d[6], 0.]);
-            }
-            true
-        });
         let gust = ((t * 0.32).sin() * 0.7 + (t * 0.83).sin() * 0.3) * [0., 0.32, 0.62, 1.35][l];
         for (i, d) in self.snow.iter_mut().enumerate() {
             let extra = i >= self.base_counts[1];
@@ -2313,8 +2337,18 @@ impl Weather {
             } else {
                 gust * [0.35, 0.85, 1.35][z]
             };
-            d[1] += d[3] * step;
-            d[0] += ((d[4] + g) * wind + (t * d[6] + d[7]).sin() * d[5]) * step;
+            let (cross, lift) = eddy(d[0], d[1], t, self.drift);
+            let force = if k == 12 {
+                2.2
+            } else if sleet {
+                0.24
+            } else {
+                0.64
+            };
+            let swirl = force * (0.4 + 0.6 * wind);
+            d[1] += (d[3] + lift * swirl) * step;
+            let vx = (d[4] + g) * wind + cross * swirl + (t * d[6] + d[7]).sin() * d[5];
+            d[0] += vx * step;
             if d[1] > h + 24. {
                 d[1] = -24.;
                 d[0] = (if extra { er() } else { r() }) * w;
@@ -2331,11 +2365,15 @@ impl Weather {
                 d[0],
                 d[1],
                 diameter,
-                diameter,
-                0.,
+                diameter * (1. + if k == 12 { 0.06 * vx.abs().min(6.) } else { 0. }),
+                if k == 12 {
+                    -vx.atan2(d[3])
+                } else {
+                    d[7] + t * d[6] * 0.58
+                },
                 if z == 2 { -3. } else { -2. },
-                d[8],
-                0.,
+                d[8] * if sleet { 1. - 0.62 * wet_mix } else { 1. },
+                d[7] / TAU,
             ]);
         }
         let gust = 0.5 + 0.5 * (t * 0.52).sin() * (t * 0.23 + 0.6).sin();
@@ -2344,6 +2382,8 @@ impl Weather {
             if extra && !self.depth_enabled {
                 continue;
             }
+            let (cross, lift) = eddy(b[0], b[1], t, self.drift);
+            let gust = (gust + 0.32 * cross).clamp(0., 1.);
             b[11] += (b[3] * (0.65 + gust * 1.45) * (0.24 + 0.76 * wind) - b[11])
                 * (1. - 0.965f32.powf(step));
             let petal = key.2 == 4;
@@ -2360,10 +2400,11 @@ impl Weather {
                     1.
                 }
                 + (t * 1.4 + b[9]).cos() * 0.34
+                + lift * (0.65 + 0.42 * wind)
                 - if gust > 0.8 { 0.32 } else { 0. })
                 * step;
             b[5] += b[6] * (0.32 + wind * 0.53 + gust * 0.85) * step;
-            b[7] += b[8] * step;
+            b[7] += b[8] * step * (0.84 + 0.38 * gust + 0.22 * lift);
             if b[0] > w + 38. {
                 b[0] = -30. - (if extra { er() } else { r() }) * 40.;
                 b[1] = (if extra { er() } else { r() }) * h * 0.85;
@@ -2380,21 +2421,41 @@ impl Weather {
                 b[1],
                 b[2] * 2.,
                 b[2] * 2. * (0.28 + 0.72 * b[7].cos().abs()),
-                b[5],
+                b[5] + 0.31 * b[7].sin(),
                 if petal { -9. } else { -10. },
                 b[10],
-                if petal { i % 3 } else { 3 + i % 4 } as f32,
+                (if petal { i % 3 } else { 3 + i % 4 }) as f32 + 0.5 + b[7].cos() * 0.49,
             ]);
         }
+        // Glass is the last optical layer, in front of the falling drops.
+        out.rotate_left(glass_count);
         self.active_count = out.len();
         let age = t - self.fade_start;
         if age < 0.95 {
             let u = (age / 0.95).clamp(0., 1.);
             let opacity = 1. - u * u * (3. - 2. * u);
-            out.extend(self.previous_sprites.iter().copied().map(|mut v| {
-                v[6] *= opacity;
-                v
-            }));
+            // Stars and motes already follow the smoothed sunlight and night factors.
+            // Crossfade incoming weather as outgoing emitters continue to move.
+            for s in out.iter_mut().take(self.active_count - glass_count) {
+                if !matches!(s[5], -6. | -8.) {
+                    s[6] *= 1. - opacity;
+                }
+            }
+            out.extend(
+                self.previous_sprites
+                    .iter()
+                    .copied()
+                    .map(|(mut v, velocity)| {
+                        let elapsed = age.max(0.);
+                        v[0] += elapsed * velocity[0];
+                        v[1] += elapsed * velocity[1];
+                        if matches!(v[5], -2. | -3. | -9. | -10.) {
+                            v[4] += elapsed;
+                        }
+                        v[6] *= opacity;
+                        v
+                    }),
+            );
         } else {
             self.previous_sprites.clear();
             self.previous_depths.clear();
@@ -2458,24 +2519,212 @@ fn glass_transition() {
     p[13] = 3.;
     weather.update(&p, [1720., 720.]);
     let life = weather.drops[0].life;
+    let bead_x = weather.drops[0].x;
     p[12] = 7.;
     p[15] = 0.1;
     weather.update(&p, [1720., 720.]);
     assert_eq!(weather.drops[0].life, life);
-    assert_eq!(weather.glass_opacity(), 0.);
+    assert_eq!(weather.glass_opacity(), 1.);
     p[2] = 0.24;
     weather.update(&p, [1720., 720.]);
-    assert!((0.0..1.).contains(&weather.glass_opacity()));
+    assert_eq!(weather.glass_opacity(), 1.);
     p[2] = 0.48;
     weather.update(&p, [1720., 720.]);
     assert_eq!(weather.glass_opacity(), 1.);
     p[12] = 0.;
     weather.update(&p, [1720., 720.]);
     assert_eq!(weather.drops.len(), 126);
+    assert_eq!(weather.drops[0].x, bead_x);
+    assert_eq!(weather.glass_opacity(), 1.);
     assert!(weather.children.is_empty());
     p[15] = 0.;
     weather.update(&p, [1720., 720.]);
     assert!(weather.batch.iter().all(|v| v[5] < 0.));
+    p[12] = 5.;
+    weather.update(&p, [1720., 720.]);
+    assert_eq!(weather.glass_opacity(), 0.);
+}
+
+#[test]
+fn drizzle_marks_stay_put_and_dry_without_respawning() {
+    let mut w = Weather::default();
+    let mut p = [0.; 32];
+    p[12] = 5.;
+    p[13] = 1.;
+    let viewport = [3440., 1440.];
+    w.update(&p, viewport);
+    let still = w.drops.iter().filter(|d| d.vy == 0.).count();
+    assert!(still > w.drops.len() / 2 && still < w.drops.len());
+    assert!(w.drops.iter().all(|d| d.group == 0 && d.sz <= 11.));
+
+    p[12] = 0.;
+    p[15] = 0.65;
+    let positions: Vec<_> = w.drops.iter().map(|d| (d.x, d.y)).collect();
+    for i in 1..=630 {
+        p[2] = i as f32 / 30.;
+        w.update(&p, viewport);
+        if i == 30 {
+            assert!(!w.drops.is_empty());
+            assert!(w.drops.iter().all(|d| positions.contains(&(d.x, d.y))));
+        }
+    }
+    assert!(w.drops.is_empty());
+    assert!(w.batch.iter().all(|s| s[5] < 0.));
+}
+
+#[test]
+fn outgoing_particles_keep_moving_while_new_weather_fades_in() {
+    let mut w = Weather::default();
+    let mut p = crate::depth_demo_params("rain", 0.);
+    w.update(&p, [960., 540.]);
+    p = crate::depth_demo_params("snow", 0.1);
+    w.update(&p, [960., 540.]);
+    let first = *w.batch.iter().find(|s| s[5] == -1.).unwrap();
+    assert!(w.batch.iter().filter(|s| s[5] == -2.).all(|s| s[6] == 0.));
+    p[2] += 0.1;
+    w.update(&p, [960., 540.]);
+    let moved = w.batch.iter().find(|s| s[5] == -1.).unwrap();
+    assert!(moved[1] > first[1] && moved[6] < first[6]);
+    assert!(w.batch.iter().any(|s| s[5] == -2. && s[6] > 0.));
+    p[2] += 1.;
+    w.update(&p, [960., 540.]);
+    assert!(w.batch.iter().all(|s| s[5] != -1.));
+}
+
+#[test]
+fn sliding_drop_collects_each_bead_only_once() {
+    let make = |group, vy| Drop {
+        group,
+        vy,
+        sz: 10.,
+        age: 1.,
+        life: 4.,
+        ..Default::default()
+    };
+    let mut drops = [make(0, 0.), make(1, 32.), make(2, 64.)];
+    Drop::merge(&mut drops, 1. / 60.);
+    assert_eq!(drops[0].age, drops[0].life);
+    assert!(drops[1].sz > 10. && drops[1].vy > 32.);
+    assert_eq!(drops[2].sz, 10.);
+
+    // Pass a near miss and collect the largest bead near the swept boundary.
+    let mut drops = [make(0, 0.), make(0, 0.), make(1, 120.)];
+    drops[0].x = 6.;
+    drops[0].y = 7.;
+    drops[1].sz = Drop::MAX_BEAD_SIZE;
+    drops[1].x = 10.8;
+    drops[1].y = 2.;
+    Drop::merge(&mut drops, 1. / 30.);
+    assert_ne!(drops[0].age, drops[0].life);
+    assert_eq!(drops[1].age, drops[1].life);
+
+    // A large sliding drop can still collect a bead at the size limit.
+    let mut drops = [make(0, 0.), make(2, 90.)];
+    drops[0].sz = Drop::MAX_BEAD_SIZE;
+    drops[1].sz = 32.;
+    Drop::merge(&mut drops, 1. / 30.);
+    assert_eq!(drops[1].sz, 36.);
+    assert!(drops[1].vy > 90.);
+}
+
+#[test]
+fn residual_glass_does_not_displace_ambient_depth_slots() {
+    let mut w = Weather {
+        depth_enabled: true,
+        ..Default::default()
+    };
+    let mut p = [0.; 32];
+    p[8] = 1.;
+    p[15] = 0.4;
+    p[30] = 1.;
+    w.update(&p, [960., 540.]);
+    assert!(w.batch.last().unwrap()[5] >= 0.);
+    assert!(!w.ambient_slots.is_empty());
+    for &(idx, id) in &w.ambient_slots {
+        assert_eq!(w.batch[idx][5], w.lights[id][5]);
+        assert!(matches!(w.batch[idx][5], -7. | -8.));
+    }
+}
+
+#[test]
+fn ambient_motion_follows_light_and_projection() {
+    let map = crate::real_lighthouse_depth();
+    let mut w = Weather::default();
+    let mut p = [0.; 32];
+    p[30] = 1.;
+    let viewport = [960., 540.];
+    w.update_with_depth(&p, viewport, Some(&map));
+    assert!(w.ambient.habitat.is_none());
+    assert!(!w.batch.iter().any(|s| s[5] == -7.));
+    let positions = |w: &Weather| {
+        w.lights
+            .iter()
+            .filter(|s| matches!(s[5], -7. | -8.))
+            .map(|s| [s[0], s[1]])
+            .collect::<Vec<_>>()
+    };
+    let start = positions(&w);
+    p[8] = 1.;
+    for i in 1..=5 {
+        p[2] = i as f32 / 30.;
+        w.update_with_depth(&p, viewport, Some(&map));
+        assert!(!w.batch.iter().any(|s| s[5] == -8.));
+    }
+    assert!(w.ambient.habitat.is_some());
+    assert_eq!(
+        positions(&w),
+        start,
+        "no hidden dust or duplicate flat flight"
+    );
+    p[2] += 0.03;
+    p[8] = 0.5;
+    w.update_with_depth(&p, viewport, Some(&map));
+    assert!(w.batch.iter().any(|s| s[5] == -8. && s[6] > 0.));
+    p[2] += 0.03;
+    p[8] = 1.;
+    let before = positions(&w);
+    w.update_with_depth(&p, viewport, None);
+    assert_ne!(
+        positions(&w),
+        before,
+        "flat scenes still move their fireflies"
+    );
+}
+
+#[test]
+fn night_sky_remains_populated_and_sleet_tracks_temperature() {
+    let mut w = Weather::default();
+    let mut p = [0.; 32];
+    p[8] = 1.;
+    p[12] = 2.;
+    for t in [0., 21600., 43200.] {
+        p[2] = t;
+        w.update(&p, [3440., 1440.]);
+        for col in 0..4 {
+            let n = w
+                .batch
+                .iter()
+                .filter(|s| s[5] == -6. && (s[0] / 860.) as i32 == col)
+                .count();
+            assert!(n > 35);
+        }
+    }
+    let mut mix = |temp| {
+        let mut w = Weather::default();
+        p[12] = 13.;
+        p[27] = temp;
+        w.update(&p, [960., 540.]);
+        let energy = |tile| {
+            w.batch
+                .iter()
+                .filter(|s| s[5] == tile)
+                .map(|s| s[6])
+                .sum::<f32>()
+        };
+        (energy(-1.), energy(-2.))
+    };
+    let (cold, warm) = (mix(0.1), mix(0.3));
+    assert!(cold.0 < warm.0 && cold.1 > warm.1);
 }
 
 #[test]
@@ -2554,6 +2803,7 @@ fn depth_candidate_natural_batch_and_legacy_regression() {
             assert_eq!(depth.depths.len(), depth.batch.len());
             // Ambient lights now keep stable slots even between blinks; water
             // rings are generated only by real contacts, not by screen wrap.
+            assert!(legacy.batch.iter().all(|s| s[5] != -5.));
             let primary = |b: &[Sprite]| {
                 b.iter()
                     .filter(|v| matches!(v[5] as i32, -1 | -2 | -3 | -9 | -10))

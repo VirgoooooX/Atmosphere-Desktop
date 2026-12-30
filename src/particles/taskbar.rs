@@ -138,11 +138,15 @@ impl Edge {
             for i in 0..(self.width / spacing) as usize {
                 let x = (i as f32 + depth_jitter(i, 18)) * spacing;
                 let k = depth_jitter(i, 19);
-                let h = 1.5 + 3.5 * k;
+                let growth = (alpha * 1.4 - 0.4 * depth_jitter(i, 23)).clamp(0., 1.);
+                if growth == 0. {
+                    continue;
+                }
+                let h = (1.5 + 3.5 * k) * growth.sqrt();
                 batch.push([
                     x,
                     self.top - self.height(x) - h * 0.5,
-                    h * 1.5,
+                    h * (1.08 + depth_jitter(i, 20)),
                     h,
                     0.,
                     tile,
@@ -177,9 +181,9 @@ impl Edge {
                     let pos = dx * i as f32;
                     10. + 6.
                         * (0.50
-                            + 0.27 * (pos * 0.022).sin()
-                            + 0.16 * (pos * 0.063).cos()
-                            + 0.07 * (pos * 0.167).sin())
+                            + 0.56 * (super::noise(pos * 0.011, 3.) - 0.5)
+                            + 0.31 * (super::noise(pos * 0.042, 7.) - 0.5)
+                            + 0.13 * (depth_jitter(i, 15) - 0.5))
                 })
                 .collect();
         }
@@ -191,8 +195,9 @@ impl Edge {
             step.apply(h, &mut self.deposited[i], self.profile[i]);
         }
         self.impacts.retain_mut(|hit| hit.advance(dt));
-        self.resting.retain_mut(|(_, age)| {
-            *age += dt;
+        self.resting.retain_mut(|(leaf, age)| {
+            let variation = depth_jitter(leaf[0].to_bits() as usize, 12);
+            *age += dt * (0.53 + 0.58 * variation + 0.26 * p[14].min(2.));
             *age < 2.
         });
         for (slot, (idx, s, tip, eligible)) in desktop_particles(
@@ -243,7 +248,7 @@ impl Edge {
                 if self.impacts.len() < [0, 22, 74, 160][level]
                     && chance < [0., 0.36, 0.60, 0.78][level]
                 {
-                    self.impacts.push(RainHit::new(x, kind));
+                    self.impacts.push(RainHit::new(x, kind, -s[4].tan()));
                 }
             } else if step.falling {
                 self.deposit(x, s[2], kind);
@@ -270,9 +275,11 @@ impl Edge {
         }
         for (mut leaf, age) in self.resting.iter().copied() {
             let lift = (age - 1.).max(0.);
-            leaf[0] += lift * lift * p[14] * 85.;
-            leaf[1] = self.top - self.height(leaf[0]) - leaf[3] * 0.30 - lift * 28.;
-            leaf[4] += lift * 3.;
+            let flutter = (leaf[0] * 0.08 + lift * 5.).sin();
+            leaf[0] += lift * lift * (p[14] * 85. + flutter * 13.);
+            leaf[1] =
+                self.top - self.height(leaf[0]) - leaf[3] * 0.30 - lift * (25. + 9. * flutter);
+            leaf[4] += lift * (3. + flutter);
             leaf[6] *= 1. - lift;
             w.batch.push(leaf);
         }
@@ -333,7 +340,7 @@ mod tests {
         w.update_with_depth(&p, viewport, None);
         let edge = w.taskbar.as_mut().unwrap();
         edge.snow.fill(10.);
-        edge.impacts.push(RainHit::new(400., 6));
+        edge.impacts.push(RainHit::new(400., 6, 0.));
         let mut splash = false;
         for i in 1..=60 {
             p[2] = i as f32 / 30.;

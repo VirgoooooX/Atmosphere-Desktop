@@ -125,7 +125,8 @@ fn paint_snow(pixels: &mut [u32], stride: usize, side: usize, snow: &[f32; 12], 
                 continue;
             }
             let fill = (py - top + 0.5).min(bottom - py + 0.5).clamp(0., 1.);
-            let shade = ((py - top) / (bottom - top).max(1.)).clamp(0., 1.).powi(2);
+            let grain = ((x * 73 + y * 131 + x * y * 19) % 29) as f32 / 29.;
+            let shade = ((py - top) / (bottom - top).max(1.)).clamp(0., 1.).powi(2) + 0.10 * grain;
             let alpha = fill * depth.min(1.) * taper;
             let channel = |v: f32| (v * alpha).round() as u32;
             pixels[y * stride + x] = ((alpha * 255.).round() as u32) << 24
@@ -394,14 +395,20 @@ impl Icon {
 
     fn full_depth(i: usize, phase: f32) -> f32 {
         let wave = 0.13 * (i as f32 * 1.6 + phase).sin() + 0.08 * (i as f32 * 2.3 - phase).cos();
-        12. * (0.86 + wave)
+        12. * (0.86 + wave + 0.07 * (i as f32 * 0.64 + phase * 3.).cos())
     }
 
-    fn impact(&mut self, x: f32, kind: usize) {
+    fn condensation_site(&self, i: usize) -> (f32, f32) {
+        let k = (i as f32 * 4.63 + self.phase).sin();
+        let x = 2. + i as f32 * 3. + (i as f32 * 2.21 - self.phase).cos();
+        (x, k)
+    }
+
+    fn impact(&mut self, x: f32, kind: usize, slant: f32) {
         let gain = match kind {
             5..=8 | 13 => {
                 if self.drops.len() < 10 {
-                    self.drops.push(RainHit::new(x, kind));
+                    self.drops.push(RainHit::new(x, kind, slant));
                     self.dirty = true;
                 }
                 return;
@@ -491,13 +498,24 @@ impl Icon {
             }
         };
         for i in 0..21 {
-            let x = 2. + i as f32 * 3.;
-            let k = (i as f32 * 4.63).sin();
+            let (x, k) = self.condensation_site(i);
             if self.frost > 0. {
-                dot(x, shoulder(x, r), 2.6 + k, self.frost * 0.85, true);
+                dot(
+                    x,
+                    shoulder(x, r),
+                    (2.6 + k) * self.frost.sqrt(),
+                    self.frost * 0.85,
+                    true,
+                );
             }
             if self.dew > 0. && i % 4 == 1 {
-                dot(x, shoulder(x, r) + 0.6, 2.2 + k, self.dew * 0.86, false);
+                dot(
+                    x,
+                    shoulder(x, r) + 0.6,
+                    (2.2 + k) * self.dew.sqrt(),
+                    self.dew * 0.86,
+                    false,
+                );
             }
         }
         // Short tapered streaks use premultiplied source-over, including on the
@@ -572,7 +590,11 @@ impl Icon {
         }
         for i in 0..21 {
             let wet = if i % 4 == 1 { self.dew } else { 0. };
-            glint(arc(2. + i as f32 * 3.), 3.5, self.frost.max(wet) * 0.42);
+            glint(
+                arc(self.condensation_site(i).0),
+                3.5,
+                self.frost.max(wet) * 0.42,
+            );
         }
         for hit in &self.drops {
             let start = arc(hit.x);
@@ -734,7 +756,7 @@ impl Field {
                 (left..left + width).contains(&tip[0]) && (surface..bottom).contains(&tip[1]);
             if (crosses || inside) && visible(if crosses { hit } else { tip }) {
                 if crosses {
-                    icon.impact(x, self.kind);
+                    icon.impact(x, self.kind, dx / dy);
                 }
                 *track = Some((tip, true));
                 return true;
@@ -1015,7 +1037,7 @@ mod tests {
             let p = crate::depth_demo_params("rain", 0.);
             icon.advance(&SnowStep::new(&p, 0.4), (0., 0.), 0.4);
             assert!(icon.paint().iter().all(|&p| p == 0));
-            icon.impact(21., 6);
+            icon.impact(21., 6, 0.);
             let px = icon.paint();
             assert_eq!(px.len(), width * height);
             assert!(px[y * width..(y + 2) * width].iter().any(|&v| v != 0));
@@ -1184,10 +1206,10 @@ mod tests {
     fn snow_keeps_shape_when_moved_and_scales_to_top_row() {
         let mut icon = icon_at(203.);
         assert!(icon.paint().iter().all(|&v| v == 0));
-        icon.impact(24., 9);
+        icon.impact(24., 9, 0.);
         assert!(icon.paint().iter().all(|&v| v == 0));
         for _ in 0..50 {
-            icon.impact(24., 12);
+            icon.impact(24., 12, 0.);
         }
         let mut p = crate::depth_demo_params("snow", 0.);
         p[11] = 1.;
@@ -1369,7 +1391,7 @@ mod tests {
         let mut icon = icon_at(200.);
         let dry = icon.paint();
         let w = icon.dimensions().0;
-        icon.impact(24., 6);
+        icon.impact(24., 6, 0.);
         let step = SnowStep::new(&[0.; 32], 0.);
         icon.advance(&step, (0., 0.), 0.075);
         let spray = icon.paint();
@@ -1390,7 +1412,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Actual lighthouse rain and seven desktop icons at native resolution"]
+    #[ignore = "Actual lighthouse rain and three columns of desktop icons at native resolution"]
     fn foreground_rain_on_desktop_icons() {
         let map = crate::real_lighthouse_depth();
         let mut w = particles::Weather::default();
@@ -1400,10 +1422,17 @@ mod tests {
         w.distribution_v2 = true;
         w.perceptual_density = 1;
         w.set_taskbar_top(Some(1392.));
+        // Compare uninterrupted vertical shadows with staggered icons in
+        // the same shower. No changes to trajectories or impact probability.
         for i in 0..7 {
-            let mut icon = icon_at(5. + 113. * i as f32);
-            icon.origin[0] = 0.;
-            w.icons.items.insert(vec![i], icon);
+            for (col, x) in [0., 480., 960. + 130. * (i % 2) as f32]
+                .into_iter()
+                .enumerate()
+            {
+                let mut icon = icon_at(5. + 113. * i as f32);
+                icon.origin[0] = x;
+                w.icons.items.insert(vec![i, col as u8], icon);
+            }
         }
         let mut scene = crate::Scene::preset(16);
         scene.kind = 7;
@@ -1411,18 +1440,19 @@ mod tests {
         let mut sim = crate::Simulation::default();
         sim.tick(&scene, &crate::Config::default(), 0.);
         let mut p = sim.params;
-        let mut hits = [0; 7];
+        let mut hits = [[0; 7]; 3];
         let mut spray = 0;
         for frame in 0..3600 {
             p[2] = frame as f32 / 60.;
             w.update_with_depth(&p, [3440., 1440.], Some(&map));
             for (key, icon) in &w.icons.items {
-                hits[key[0] as usize] += icon.drops.iter().filter(|d| d.age == 0.).count();
+                hits[key[1] as usize][key[0] as usize] +=
+                    icon.drops.iter().filter(|d| d.age == 0.).count();
             }
             spray += usize::from(w.batch.iter().any(|s| s[5] == -16. && s[1] < 1389.));
         }
         println!("lighthouse 60s top hits {hits:?} taskbar spray frames {spray}/3600");
-        assert!(hits.iter().all(|&h| h > 0) && spray > 0);
+        assert!(hits.iter().flatten().all(|&h| h > 0) && spray > 0);
     }
 
     #[test]
@@ -1435,7 +1465,7 @@ mod tests {
         icon.advance(&dry, (0., 0.), 2.);
         assert!(icon.dew > 0. && icon.frost == 0.);
         assert_ne!(ice, icon.paint());
-        icon.impact(33., 6);
+        icon.impact(33., 6, 0.);
         assert!(!icon.drops.is_empty());
         icon.advance(&dry, (0., 0.), 5.);
         assert!(icon.paint().iter().all(|&v| v == 0));

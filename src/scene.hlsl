@@ -11,6 +11,7 @@ cbuffer Frame : register(b0) {
  float hasField,hasSky,legacy,covered;
  float wet,glassOpacity,richSnow,hasSnowSky;
  float hasDepth,depthMix,hasDepthA,hasDepthB;
+ float2 flashCenter;float depthNear,depthLog;
 }
 // Preserve the nine historical slots and particle atlas t9 for format 1/2 packs.
 Texture2D summer:register(t0),spring:register(t1),autumn:register(t2),winter:register(t3),
@@ -24,6 +25,7 @@ Texture2D<float> sceneDepth:register(t22),sceneDepthB:register(t23);
 Texture2D controls:register(t24);
 // Steady-state screen-resolution pre-composited background (10-bit RGB).
 Texture2D cachedBg:register(t25);
+Texture2D lunarMap:register(t26);
 float4 previewPS(float4 pos:SV_Position):SV_Target {
  float3 c=controls.Load(int3(pos.xy,0)).bgr;
  float fade=smoothstep(.50,1.,pos.y/size.y)*.69;
@@ -199,10 +201,8 @@ float3 richBackground(float2 uv){
  else if(pack>.25)c=authoredSnow(c,uv,cloud);
 #endif
  else {
-  bool activeSnow=(pack>0 || (kind>=9 && kind<=12));
-  // Model uses winter as a substrate under autumn/spring; compute its final visible weight.
-  float ww=activeSnow?1:saturate(season.w*(1-season.y)*(1-season.z));
-  // Natural winter vegetation even if custom snow scene was explicitly set to summer.
+  // Seasonal substrate is already eased by Simulation, including the first snowfall.
+  float ww=saturate(season.w*(1-season.y)*(1-season.z));
   [branch]if(ww>=.999)c=winter.SampleLevel(s,uv,0).rgb;
   else c=baseSeason(uv);
   [branch]if(cloud>.001){
@@ -331,13 +331,24 @@ float cirrusAlpha(float2 p,float cov,float overcast){
  float amount=smoothstep(.08,.36,cov)*(1.-overcast*.88);
  return smoothstep(.58,.87,streak)*patch*amount*.12;
 }
+float lightning(float2 screen){
+ float2 d=(screen-flashCenter)*float2(size.x/size.y,1.);
+ return .19+.81*exp(-dot(d,d)*3.6);
+}
+float overcastLevel(){return max(covered,smoothstep(.78,1.,cover));}
+float cloudThreshold(){return lerp(.632,.350,pow(saturate(cover),1.55));}
+float cloudOpacity(float density,float threshold){
+ float o=overcastLevel();
+ float d=saturate((density-threshold)/lerp(.175,.28,o));
+ return 1.-exp(-pow(d,1.08)*lerp(4.6,3.0,o));
+}
 float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  // Canonical 16:9 camera ray keeps cloud proportions 1:1 across 16:9, 21:9 and portrait.
  float2 ndc=float2((uv.x-.5)*(16./9.),.59-uv.y);
  float horizonFade=smoothstep(-.01,.055,ndc.y);
  if(horizonFade<=.001)return c;
  float3 rd=normalize(float3(ndc.x,max(ndc.y,.012),1.45));
- float overcast=max(covered,smoothstep(.78,1.,cover));
+ float overcast=overcastLevel();
  float fogDamp=smoothstep(.35,.95,fog);
  float covIn=smoothstep(.01,.10,cover);
  float daylight=1.-night;
@@ -355,7 +366,8 @@ float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  // 1. Delicate high-altitude cirrus veil behind the cumulus deck.
  float tCirrus=shellHit(rd.y,R_SKY,2.5);
  float2 pCirrus=rd.xz*tCirrus-windDrift*.42;
- float ca=cirrusAlpha(pCirrus,cover,overcast)*horizonFade*covIn*(1.-fogDamp);
+ float ca=0.;
+ [branch]if(fogDamp<1.&&cover>.08)ca=cirrusAlpha(pCirrus,cover,overcast)*horizonFade*covIn*(1.-fogDamp);
  if(ca>.001){
   float3 cirrusCol=lerp(lerp(float3(.96,.98,1.),warmSun*.96,twi*.84),ambNight+float3(.16,.22,.32)*moonRim,night);
   float aerialC=saturate((1.-exp(-max(0.,tCirrus-5.0)*.10))*.68);
@@ -371,18 +383,17 @@ float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  // cover=0.25 (少云) -> ~15% airy scattered fair-weather cumulus with vast open blue sky
  // cover=0.55 (多云) -> ~35% sculpted cumulus clouds with generous open blue sky breathing room
  // cover=1.00 (阴天) -> cohesive soft layered stratocumulus overcast deck
- float thresh=lerp(.632,.350,pow(saturate(cover),1.55));
+ float thresh=cloudThreshold();
  float span=lerp(.175,.28,overcast);
  float f=cloudField(p,lod,evolve,thresh);
  float dens=saturate((f-thresh)/span);
  if(dens<=.002)return c;
  // Physical Beer-Lambert optical opacity: feathery translucent fringes, dense opaque cores.
- float cloudAlpha=1.-exp(-pow(dens,1.08)*lerp(4.6,3.0,overcast));
+ float cloudAlpha=cloudOpacity(f,thresh);
  // 5-step continuous directional self-shadow march along sun direction on the cloud dome.
  // In cloud-plane coords, -z is UP on screen (smaller t), -x is LEFT on screen.
- // Upper-left sun makes upper-left cauliflower crowns dazzle bright white while
- // lower-right cloud undersides naturally collect soft cool sky-blue self-shadow!
- float2 sunDir2=normalize(float2(morning>.5?-.62:-.52,lerp(-.45,-.84,saturate(noon*.85+.25))));
+ // Match the warm side of the sky without a direction jump at noon.
+ float2 sunDir2=normalize(float2((morning?-.62:.62)*sqrt(saturate(1.-noon))-.14*noon,lerp(-.45,-.84,saturate(noon*.85+.25))));
  float s0=cloudMid4(p+sunDir2*.022,evolve);
  float s1=cloudMid4(p+sunDir2*.060,evolve);
  float s2=cloudMid4(p+sunDir2*.135,evolve);
@@ -421,7 +432,7 @@ float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  cloudCol=lerp(cloudCol,nightCloud,night);
  // Thunderstorm lightning illuminates storm cloud undersides from within.
  if(flash>.004){
-  cloudCol+=float3(.80,.90,1.)*flash*(.24+.56*dens)*overcast;
+  cloudCol+=float3(.80,.90,1.)*flash*lightning(screen)*(.24+.56*dens)*overcast;
  }
  // Soft photographic highlight rolloff above 0.94.
  float3 overKnee=max(0.,cloudCol-.94);
@@ -430,30 +441,149 @@ float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  float aerial=saturate((1.-exp(-max(0.,tBase-2.6)*lerp(.12,.18,overcast)))*.74);
  cloudCol=lerp(cloudCol*exposure,skyBase,aerial);
  float opacityCap=lerp(.96,.64,overcast)*lerp(1.,.82,night);
- return lerp(c,saturate(cloudCol),cloudAlpha*opacityCap*horizonFade*covIn*(1.-fogDamp*.75));
+ // Retain the sky's photographic contrast cap, but let dense clouds
+ // extinguish the lunar disc behind them instead of leaving a ghost image.
+ float extinction=cloudAlpha*horizonFade*covIn*(1.-fogDamp*.75);
+ if(fraction>.0001)c=lerp(c,skyBase,saturate(extinction*(1.-opacityCap)/max(.01,1.-extinction*opacityCap)));
+ return lerp(c,saturate(cloudCol),extinction*opacityCap);
+}
+float lunarRadius(){return max(9,min(viewport.x,viewport.y)*.021);}
+float2 lunarOffset(float2 screen){return (screen-moon)*viewport/lunarRadius();}
+float3 moonlight(float3 c,float2 screen){
+ float2 b=lunarOffset(screen);
+ float r=lunarRadius(),m=length(b),disk=saturate(.5+(1.-m)*r);
+ float elevation=smoothstep(.05,.39,moon.y);
+ float3 tintMoon=lerp(float3(.90,.953,1.),float3(1.,.873,.705),elevation*elevation);
+ float a=smoothstep(.61,.995,night)*(1.-smoothstep(.62,1.,cover))*(1.-.75*fog);
+ float outer=exp(-m/(2.4+3.5*damp))*(.053+.074*damp);
+ float inner=exp(-max(0.,m-1.)*1.68)*.157;
+ c+=a*fraction*tintMoon*(inner+outer);
+ [branch]if(disk>0.){
+  float z=sqrt(saturate(1.-dot(b,b)));
+  // Longitude zero is the near side. Keep geography independent of the terminator.
+  float2 st=float2(.5+atan2(b.x,max(.0001,z))*.15915494,.5+asin(clamp(b.y,-1.,1.))*.31830989);
+  float lod=max(0.,log2(81.49/r));
+  float albedo=lunarMap.SampleLevel(s,st,lod).r;
+  float sunZ=2.*fraction-1.;
+  float sunX=sqrt(saturate(1.-sunZ*sunZ));
+  float mu=dot(b,float2(cos(rotation),sin(rotation)))*sunX+z*sunZ;
+  float penumbra=.043+.58/r;
+  float day=smoothstep(-penumbra,penumbra,mu);
+  float reflectance=lerp(.69,1.05,sqrt(saturate(2.*max(0.,mu)/max(.035,mu+z))));
+  float3 lit=tintMoon*(.265+.96*albedo)*reflectance;
+  float3 earthshine=float3(.064,.092,.139)*(.56+albedo)*(1.-.62*fraction);
+  c=lerp(c,lerp(earthshine,lit,day),a*disk);
+ }
+ return c;
+}
+// Attenuate only the few pixels covered by a star or a meteor, using the same
+// dome projection, drift, density and cirrus as the main sky pass.
+float skyTransmission(float2 screen,float2 uv){
+ float a=skyWeight(uv);
+ if(fraction>.0001){
+  float d=length(lunarOffset(screen));
+  a*=smoothstep(1.,1.+1./lunarRadius(),d)*(1.-.86*fraction*exp(-d*.32));
+ }
+ if(cover<=.01||a<=0.)return a;
+ float2 ndc=float2((uv.x-.5)*(16./9.),.59-uv.y);
+ float3 rd=normalize(float3(ndc.x,max(ndc.y,.012),1.45));
+ float dist=shellHit(rd.y,34.,1.);
+ float2 flow=float2(drift*.0018,drift*.00035);
+ float threshold=cloudThreshold();
+ float density=cloudField(rd.xz*dist-flow,saturate(1.-(dist-2.2)/5.),drift*.00038,threshold);
+ float horizon=smoothstep(-.01,.055,ndc.y)*smoothstep(.01,.10,cover);
+ float fogDamp=smoothstep(.35,.95,fog);
+ float cirrus=cirrusAlpha(rd.xz*shellHit(rd.y,34.,2.5)-flow*.42,cover,overcastLevel())*horizon*(1.-fogDamp);
+ return a*(1.-cirrus)*(1.-cloudOpacity(density,threshold)*horizon*(1.-fogDamp*.75))*(1.-fog);
 }
 float3 air(float3 c,float2 screen){
-#ifndef ATMOSPHERE_FULL_MIX
- [branch]if(cover<=.01 && !(kind==0 && night>.01 && fraction>=.001))return c;
-#endif
+ bool showMoon=night>.61&&fraction>.0001;
+ [branch]if(cover<=.01&&!showMoon)return c;
  float2 uv=crop(screen);
+ // Below the cloud horizon, refracted terrain needs no sky-mask lookup.
+ [branch]if(!showMoon&&uv.y>=.60)return c;
  float visible=skyWeight(uv);
  float3 base=c;
- [branch]if((cover>.01||night>.01)&&visible>0){
- if(kind==0&&night>.01&&fraction>=.001){
- float r=max(9,min(viewport.x,viewport.y)*.021);
- float2 b=(screen-moon)*viewport/r;
- float m=length(b),a=night*(1-cover)*.92;
- c=lerp(c,float3(182,213,255)/255,a*fraction*.3*saturate((6-m)/5));
- b=float2(dot(b,float2(cos(rotation),sin(rotation))),dot(b,float2(-sin(rotation),cos(rotation))));
- float lit=saturate(.5+r*(b.x-(1-2*fraction)*sqrt(saturate(1-b.y*b.y))));
- c=lerp(c,float3(236,245,255)/255,a*lit*saturate(.5+r*(1-m)));
- }
- [branch]if(cover>.01){
-  c=renderClouds(c,base,screen,uv);
- }
+ [branch]if(visible>0){
+  [branch]if(showMoon)c=moonlight(c,screen);
+  [branch]if(cover>.01)c=renderClouds(c,base,screen,uv);
  }
  return lerp(base,c,visible);
+}
+float3 atmosphere(float3 c,float2 screen,float direct){
+ float warm=(glow+gold*.38)*direct;
+ float twilight=saturate(warm+blue*(1.-covered));
+ bool shadows=cover>.01&&direct>.015&&night<.99;
+ bool needsDistance=shadows||fog>.025||flash>.001;
+ [branch]if(twilight<=.001&&!needsDistance)return c;
+ float2 uv=crop(screen);
+ float2 pos=float2(uv.x*1.77778,uv.y);
+ float sky=skyWeight(uv);
+ float side=(morning?-.36:.36)*sqrt(saturate(1.-noon));
+ float2 sun=float2(.5+side,.47-noon*.62);
+ float2 ds=(uv-sun)*float2(1.77778,1.);
+ [branch]if(twilight>.001){
+  float h2=(uv.y-.49)*(uv.y-.49);
+  float low=exp(-sqrt(h2+.00045)*4.6);
+  float front=exp(-dot(ds,ds)*2.8);
+  float3 hue=morning?float3(1.,.664,.383):float3(1.,.492,.26);
+  float horizon=exp(-h2*146.);
+  float nearSun=exp(-dot(ds,ds)*23.);
+  float scatter=low*(.095+.47*front)+horizon*.19*front;
+  c=lerp(c,hue,saturate(warm*scatter)*lerp(.13,1.,sky));
+  c+=warm*nearSun*sky*float3(.29,.153,.061);
+  c=lerp(c,float3(.12,.24,.46),(.17*blue+.07*warm*(1.-front))*sky*(1.-covered));
+  c*=1.+float3(.139,.013,-.115)*warm*(.36+.64*front)*(1.-sky);
+ }
+ [branch]if(!needsDistance)return c;
+ float dist=1.-smoothstep(.33,1.,uv.y);
+ [branch]if(hasDepth&&sky<.999){
+  float da=hasDepthA?sceneDepth.SampleLevel(s,uv,0):1.;
+  float db=hasDepthB?sceneDepthB.SampleLevel(s,uv,0):1.;
+  float2 z=depthNear*exp2(float2(da,db)*depthLog);
+  float2 farMix=1.-exp(-z*.036);
+  if(da>=.9999)farMix.x=dist;
+  if(db>=.9999)farMix.y=dist;
+  dist=lerp(farMix.x,farMix.y,depthMix);
+ }
+ [branch]if(shadows&&sky<.999){
+  // Low-frequency projection of the same wind-driven cloud deck onto visible terrain.
+  float2 p=float2((uv.x-.5)*4.4-side*.85,2.35+2.8*dist+.55*(.6-uv.y));
+  p-=float2(drift*.0018,drift*.00035);
+  float cloud=cloudMacro2(p,drift*.00038);
+  float shade=smoothstep(cloudThreshold()-.04,cloudThreshold()+.125,cloud);
+  c*=1.-float3(.19,.16,.12)*shade*direct*(1.-night)*(1.-sky)*smoothstep(.01,.30,cover)*(1.-.43*dist);
+ }
+ [branch]if(fog>.025){
+  float2 windUV=float2(drift*.0019,drift*.00024);
+  float valley=exp(-abs(uv.y-.525)*10.);
+  float low=perlin2(pos*float2(2.7,10.8)-windUV);
+  float billows=perlin2(pos*float2(4.9,19.5)-windUV*1.45+float2(low,t*.027));
+  float strands=smoothstep(.27,.74,.54*low+.46*billows);
+  float optical=fog*((.14+.55*valley)*strands+.32*dist);
+  optical*=lerp(1.,.19,sky)*(kind==4?.79:.41);
+  float3 haze=lerp(float3(.76,.83,.90),float3(.10,.17,.255),night);
+  haze+=float3(.13,.045,-.028)*warm;
+  c=lerp(c,haze,1.-exp(-optical));
+ }
+ [branch]if(flash>.001)c+=float3(.59,.71,.92)*flash*lightning(screen)*(.32+.54*sky+.21*dist);
+ return c;
+}
+float3 rainbowLight(float3 c,float2 screen,float sunFactor){
+ float aspect=size.x/size.y;
+ float2 center=float2(lerp(.50,morning?.68:.32,smoothstep(.8,1.55,aspect)),.61+.10*noon);
+ float radius=(.42-.035*noon)*min(size.y,size.x*1.35);
+ float2 delta=(screen-center)*size;
+ float width=.042*min(size.x,size.y);
+ float d=length(delta);
+ float u=(d-radius)/width+.5;
+ // Evaluate the spectrum only across the visible band.
+ [branch]if(u<-.4||u>1.5||delta.y>=0.)return c;
+ float arc=smoothstep(0.,.82,-delta.y/radius)*skyWeight(crop(screen));
+ float3 spectrum=(u-float3(.79,.54,.245))*float3(4.2,4.6,4.3);
+ spectrum=exp(-spectrum*spectrum);
+ float band=max(spectrum.x,max(spectrum.y,spectrum.z));
+ return lerp(c,float3(1.,.90,1.)*spectrum+.12,rainbow*sunFactor*arc*.20*band);
 }
 float4 ps(float4 pos:SV_Position):SV_Target{
  float2 screen=pos.xy/size;
@@ -461,39 +591,8 @@ float4 ps(float4 pos:SV_Position):SV_Target{
  float3 c=air(background(screen),screen);
  float direct=(1-covered)*(1-smoothstep(0,1,cloudAmount()));
  float sunFactor=direct*(1-night)*(.64+.36*noon);
- float twilight=(glow+gold*.38)*direct;
- if(sunFactor>.01&&twilight>.02){
- float4 peak=morning?float4(255,206,168,.18):float4(255,178,122,.22);
- float4 end=float4(255,164,120,.07);
- float4 dg=screen.y<.42?lerp(float4(end.rgb,0),peak,screen.y/.42):screen.y<.60?lerp(peak,end,(screen.y-.42)/.18):float4(end.rgb,.07*(1-screen.y)/.4);
- c=lerp(c,dg.rgb/255,dg.a*twilight*.92*skyWeight(crop(screen)));
- }
- if(rainbow>.08&&sunFactor>.01){
-  // One circular arch in physical screen units, with a natural taper and thin prism band.
-  // Identical background sample UV for occlusion on every monitor aspect ratio.
-  float aspect=size.x/size.y;
-  float2 center=float2(lerp(.50,.70,smoothstep(.8,1.55,aspect)),.66);
-  float radius=.41*min(size.y,size.x*1.35);
-  float thickness=.045*min(size.x,size.y);
-  float2 delta=(screen-center)*size;
-  float u=(length(delta)-(radius-thickness*.5))/thickness;
-  float angle=atan2(delta.y,delta.x);
-  float endpoint=smoothstep(-3.141593,-2.94,angle)*(1-smoothstep(-.20,0,angle));
-  float visible=skyWeight(crop(screen));
-  static const float4 stops[7]={
-    float4(124,73,215,0),float4(111,140,255,.78),float4(54,198,255,.90),
-    float4(78,230,109,.92),float4(255,235,65,.91),float4(255,145,62,.82),float4(239,69,61,0)};
-  if(u>0&&u<1&&endpoint>0&&visible>0){
-   float x=u<.18?u/.18:u>.82?5+(u-.82)/.18:1+(u-.18)/.16;
-   int i=min(5,(int)x);
-   float4 band=lerp(stops[i],stops[i+1],x-i);
-   c=lerp(c,band.rgb/255,.43*band.a*rainbow*sunFactor*endpoint*visible*(.94+.06*sin(t*.25)));
-  }
- }
- if(flash>.004&&screen.y<.62){
- float d=length((screen-float2(.72,.10))*size)/(.68*size.x);
- c=lerp(c,lerp(float3(225,240,255),float3(180,210,248),saturate(d/.55))/255,flash*.92*lerp(1,.42,saturate(d/.55))*saturate((1-d)/.45));
- }
+ c=atmosphere(c,screen,direct);
+ [branch]if(rainbow>.08&&sunFactor>.01)c=rainbowLight(c,screen,sunFactor);
  if(frame>=0){
  float2 q=(screen-float2(.44,.46))*100;
  if(all(q>=-1)&&q.x<25&&q.y<6){
@@ -554,10 +653,20 @@ float4 spritePS(Vertex v):SV_Target{
  float diameter=max(1,min(v.dim.x*size.x/viewport.x,v.dim.y*size.y/viewport.y));
  float4 normal=atlas.SampleLevel(s,tc,log2(247.808/diameter));
  clip(normal.a-.02);
+ bool rain=kind>=5&&kind<=8;
+ float glass=rain ? 1 : saturate(residue*1.6);
+ float opacity=normal.a*a*glass*glassOpacity;
+ clip(opacity-.00001);
  float2 n=normal.rg*2-1;
  float sn=sin(v.meta.x),cs=cos(v.meta.x);
  float2 rn=float2(n.x*cs-n.y*sn,n.x*sn+n.y*cs);
- float3 col=background(clamp(screen-rn*float2(size.y/size.x,1)*k,.002,.998));
+ // Use logical size so changing render scale cannot turn a wet mark into a bead.
+ float bead=tile>=12.||kind==13 ? 1. : (rain?smoothstep(8.,11.,v.dim.x):0.);
+ float2 refracted=clamp(screen-rn*float2(size.y/size.x,1)*k*lerp(.06,1.,bead),.002,.998);
+ float3 col=background(refracted);
+ [branch]if(diameter>5.)col=air(col,refracted);
+ float3 film=col*(.87+.08*rn.y)+.015;
+ [branch]if(bead==0.)return float4(film,opacity);
  float rim=smoothstep(.5,.98,length(rn));
  float bottom=smoothstep(.12,.95,rn.y),top=smoothstep(.12,.95,-rn.y);
  col*=1+bottom*.20-top*.18;
@@ -565,11 +674,12 @@ float4 spritePS(Vertex v):SV_Target{
  // A narrow reflection breaks up on subpixel beads. Widen only the small glints.
  float focus=smoothstep(4,15,diameter);
  float spec=pow(saturate(dot(normalize(float3(rn,max(.05,normal.b*2-1))),normalize(float3(-.34,-.52,.78)))),lerp(12,42,focus));
- col+=float3(.95,.98,1)*spec*lerp(.40,.62,focus)+float3(.82,.90,1)*flash*(.25+rim*.55);
- // Mirror WebGL SRC_ALPHA on transparent glass, then fade the entire glass layer.
- float opacity=normal.a*a;
- float glass=(kind>=5&&kind<=8) || residue==0 ? 1 : saturate(residue*1.6);
- return float4(col*opacity,opacity*opacity*glass*glassOpacity);
+ col+=float3(.95,.98,1)*spec*lerp(.40,.62,focus);
+ [branch]if(flash>0.)col+=float3(.82,.90,1)*flash*lightning(screen)*(.25+rim*.55);
+ // Only sliding drops use tiles 12-15. Shade the soft edge, never the clear center.
+ if(tile>=12.)col*=1.-.75*normal.a*(1.-normal.a);
+ // Straight alpha. Fade the layer once, preserving refraction at the rim.
+ return float4(lerp(film,col,bead),opacity);
  }
  // Desktop-edge sprites are already in viewport space. Interpolate the two
  // adjacent snow heights so adjoining strips meet even at reduced scale.
@@ -578,6 +688,7 @@ float4 spritePS(Vertex v):SV_Target{
  float y=(1-q.y)*v.dim.y*.5;
  float alpha=saturate(.5+(h-y)*size.y/viewport.y)*saturate(h*1.4);
  float3 snow=lerp(float3(.64,.76,.88),float3(.995,1,1),smoothstep(0,.92,y/max(h,.01)));
+ snow*=.96+.07*hash(floor(v.pos.xy));
  return float4(snow*lerp(1,.67,night),alpha);
  }
  if(tile==-14){
@@ -589,7 +700,8 @@ float4 spritePS(Vertex v):SV_Target{
  // Irregular facets of a small frost cluster rooted at the exposed edge.
  float y=(1-q.y)*.5;
  float x=q.x-y*(k-.5)*.45;
- float tips=max(1-abs(x)*2.7,max(.64-abs(x+.5)*1.9,.42+.35*k-abs(x-.48)*2.6));
+ float tips=max(1-abs(x)*(2.1+k),max(.38+.48*k-abs(x+.43)*2.,.78-.37*k-abs(x-.48)*2.6));
+ tips+=.085*sin((x+k)*19.);
  float ice=saturate(.5+(tips-y)*v.dim.y*size.y/viewport.y);
  return float4(lerp(float3(.65,.81,.96),float3(.97,1,1),saturate(y*1.5)),ice*a);
  }
@@ -602,44 +714,75 @@ float4 spritePS(Vertex v):SV_Target{
  // The foreground bokeh is on the separate, full-opacity surface canvas.
  if(tile!=-3&&tile!=-9&&tile!=-10)a*=.92;
  if(tile==-1){
- bool tail=q.y<.04;
- float width=k*(tail?.58:1);
+ float progress=q.y*.5+.5;
+ float width=k*lerp(.37,1.,smoothstep(.05,.88,progress));
  float aa=min(width,saturate(.5+(width-abs(q.x)*v.dim.x)*.5));
- // A rain streak is translucent water, not a luminous white wire.
- float contrast=lerp(.64,.49,saturate(night));
- return float4((tail?float3(191,208,224):float3(211,225,238))/255,a*aa*(tail?.38:1)*contrast);
+ float taper=smoothstep(.01,.32,progress)*(1.-smoothstep(.93,1.,progress));
+ float energy=(.20+.84*progress)*taper;
+ float luma=dot(background(screen),float3(.21,.72,.07));
+ float contrast=lerp(.56,.86,luma)*(1.-night*.22);
+ float3 color=lerp(float3(.66,.76,.86),float3(.94,.975,1.),progress);
+ return float4(color,a*aa*energy*contrast);
  }
- if(tile==-2||tile==-3||tile==-4){
- bool misty=tile==-4;
- // Keep small flakes legible against the sharper native background.
- if(tile==-2){
- float mid=smoothstep(4,7,v.dim.x);
- r*=lerp(.90,.95,mid);
- a=min(1,a*lerp(1.12,1.06,mid));
+ if(tile==-2||tile==-3){
+  float near=smoothstep(4.,15.,v.dim.x);
+  float angle=atan2(q.y,q.x);
+  float wobble=sin(k*29.+t*(.7+k));
+  float fold=1.+near*(.12*sin(angle*3.+k*23.)+.09*cos(angle*5.+k*15.)+.24*wobble*q.y*q.y);
+  float d=length(float2(q.x*(1.+.24*near),q.y))*fold;
+  float focused=exp(-d*d*3.5)*1.07;
+  float soft=exp(-r*r*4.9)*.51;
+  float alpha=tile==-3?lerp(focused*.78,soft,.65+.3*wobble):focused;
+  float sheen=.95+.05*wobble;
+  return float4(float3(.94,.969,1.)*sheen,a*alpha*(1.-smoothstep(.75,1.,r))*(kind==13?.76:1.));
  }
- float4 values=misty?float4(.30,.15,.04,0):tile==-2?float4(.96,.72,.18,0):float4(.50,.28,.05,0);
- float2 stops=misty?float2(.38,.72):tile==-2?float2(.42,.75):float2(.45,.82);
- float u=saturate(r/stops.x),w=saturate((r-stops.x)/(stops.y-stops.x));
- float alpha=lerp(lerp(values.x,values.y,u),values.z,w)*saturate((1-r)/(1-stops.y));
- float3 c=misty?lerp(lerp(float3(228,238,248),float3(214,228,242),u),float3(195,214,234),w):lerp(lerp(float3(255,255,255),float3(242,248,255),u),float3(230,242,255),w);
- return float4(c/255,alpha*a);
+ if(tile==-5){
+  float width=max(.035,1.4/v.dim.y);
+  float wave=exp(-abs(r-.81)/width)-.54*exp(-abs(r-.66)/width)+.45*exp(-abs(r-.39)/width);
+  float2 offset=q*wave*float2(size.y/size.x,1.)*.0017;
+  float3 reflection=background(saturate(screen+offset));
+  float light=wave*(.34-.14*q.y);
+  return float4(saturate(reflection+light),a*(1.-smoothstep(.85,1.,r))*1.55);
  }
- if(tile==-5)return float4(float3(225,240,255)/255,a*saturate(.9-abs(r-1)*v.dim.y*.5));
  if(tile==-6||tile==-11){
- float2 uv=crop(screen);
- a*=skyWeight(uv);
- return float4(float3(232,244,255)/255,a*(tile==-6?saturate(.5+(1-r)*v.dim.x*.5):(.5+.5*q.x)));
+  a*=skyTransmission(screen,crop(screen));
+  if(tile==-6){
+   float3 tintStar=lerp(float3(1.,.82,.65),float3(.68,.82,1.),smoothstep(.12,.86,k));
+   float psf=exp(-r*r*12.)+.11*exp(-r*r*3.);
+   return float4(tintStar,a*psf*(1.-smoothstep(.8,1.,r)));
+  }
+  float u=.5+.5*q.x;
+  float trail=u*u*exp(-q.y*q.y*14.);
+  float2 delta=float2((1.-u)*v.dim.x-1.3,q.y*2.5);
+  float head=exp(-dot(delta,delta)*.45);
+  return float4(lerp(float3(.60,.76,1.),float3(1.,.98,.90),head),a*(.63*trail*(1.-k)+head));
  }
- if(tile==-7)return float4(lerp(float3(240,255,195),float3(190,245,130),saturate(r/.35))/255,a*lerp(.88,.36,saturate(r/.35))*saturate((1-r)/.65));
- if(tile==-8)return float4(float3(255,246,220)/255,a*lerp(.78,.26,saturate(r/.45))*saturate((1-r)/.55));
- if(tile==-12)return float4(float3(18,36,60)/255,a*lerp(lerp(1,.55,saturate(r/.42)),.14,saturate((r-.42)/.34))*saturate((1-r)/.24));
+ if(tile==-7){
+  float core=exp(-dot(q,q)*min(50.,.23*v.dim.x*v.dim.x));
+  float halo=exp(-r*3.9)*smoothstep(.12,.78,a);
+  float3 fly=lerp(float3(.58,.94,.22),float3(1.,.99,.65),saturate(core*2.4));
+  return float4(fly,a*saturate(core+.59*halo)*(1.-smoothstep(.7,1.,r)));
+ }
+ if(tile==-8){
+  float side=morning?.19:.81;
+  float light=.45+.55*exp(-abs(screen.x-side)*2.);
+  return float4(float3(1.,.947,.78),a*light*exp(-r*r*4.));
+ }
  static const float3 palette[7]={float3(255,224,234),float3(255,238,243),float3(252,206,222),float3(222,154,66),float3(204,102,48),float3(182,68,48),float3(176,130,72)};
+ float face=frac(k)*2.-1.;
+ k=floor(k);
  float3 paint=palette[(int)k]/255;
- float2 u=float2(q.x,abs(q.y));
+ float2 folded=q;
+ folded.y+=.12*(1.-q.x*q.x)*face+.043*sin(5.*q.x+k);
+ float2 u=float2(folded.x,abs(folded.y));
  bool petal=tile==-9;
+ // Fade detail by rendered pixels, independent of viewport scale.
+ float pixels=v.dim.x*size.x/viewport.x;
+ float detail=smoothstep(6.,12.,pixels);
  float shape=0;
  if(!petal&&(k==3||k==5)){
- // Upper half of the Web maple polygon, mirrored across its vein.
+ // Irregular serrated maple lobes with a curved midrib.
+ [branch]if(detail>0.)u.y+=detail*(.024*sin(43.*u.x+q.y*k)+.014*sin(24.*q.y));
  static const float2 path[7]={float2(-.82,0),float2(-.45,.22),float2(-.62,.62),float2(-.12,.48),float2(.18,.92),float2(.34,.36),float2(1.02,0)};
  [unroll]for(int j=0;j<6;j++){
  float2 edge=path[j+1]-path[j],d=u-path[j];
@@ -664,6 +807,24 @@ float4 spritePS(Vertex v):SV_Target{
  paint=lerp(lerp(float3(255,250,252)/255,paint,saturate(d/.65)),float3(244,198,212)/255,saturate((d-.65)/.35));
  }
  }
- if(!petal&&u.x<.76)paint=lerp(paint,float3(62,26,10)/255,.36*saturate(.875-u.y*v.dim.x*.5));
+ float foldLight=saturate(.52+.38*face+.21*folded.y+.12*sin(v.meta.x*2.));
+ [branch]if(detail>0.){
+  float3 basePaint=paint;
+  float vein=saturate(.9-u.y*v.dim.y*.48)*saturate(2.-2.*u.x);
+  if(!petal){
+   float fleck=perlin2(folded*5.1+k);
+   float rib=abs(frac((u.x-u.y*.65)*4.+k*.17)-.5);
+   float secondary=(1.-smoothstep(.0,.09,rib))*smoothstep(10.,25.,pixels);
+   paint*=.85+.24*fleck;
+   paint=lerp(paint,float3(.30,.155,.047),.39*vein+.22*secondary);
+   paint=lerp(paint,float3(.79,.44,.105),.21*smoothstep(.53,.8,fleck));
+   shape=max(shape,detail*saturate(.58-u.y*v.dim.y*.38)*step(u.x,-.68));
+  }else{
+   paint+=float3(.02,.05,.041)*vein;
+   paint*=.96+.04*cos(11.*u.y+u.x*3.);
+  }
+  paint=lerp(basePaint,paint,detail);
+ }
+ paint*=lerp(float3(.73,.70,.73),float3(1.07,1.03,.96),foldLight)*(1.-.48*night);
  return float4(paint,a*shape);
 }

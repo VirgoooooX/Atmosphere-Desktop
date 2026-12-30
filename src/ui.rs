@@ -616,7 +616,7 @@ fn time_title(scene: &Scene) -> String {
             .hour
             .map(|h| format!("{:02}:00", h as u32))
             .unwrap_or_else(|| "自动".into()),
-        1 | 11 => "日出".into(),
+        1 | 11 | 16 => "日出".into(),
         19 => "日出后 48 分".into(),
         12 => "日落前 28 分".into(),
         5 | 10 | 15 | 20 => "日落后 2 小时".into(),
@@ -3743,7 +3743,7 @@ impl Panel {
         self.draw_dropdown(
             cv,
             BoxF::new(c2.x + s(CARD_PAD), d2y, dw, dh),
-            "月相（晴夜可见）",
+            "月相（夜间可见）",
             &p_val,
             17,
             &s,

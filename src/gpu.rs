@@ -317,12 +317,7 @@ pub fn required_layers_for_params(
             add_stage(&mut color, 1);
             add_stage(&mut color, 2);
         } else {
-            let active_snow = pack_amt > 0. || (9.0..=12.0).contains(&kind);
-            let ww = if active_snow {
-                1.
-            } else {
-                (season[3] * (1. - season[1]) * (1. - season[2])).clamp(0., 1.)
-            };
+            let ww = (season[3] * (1. - season[1]) * (1. - season[2])).clamp(0., 1.);
             if ww >= 0.999 {
                 color |= 1 << 3;
             } else {
@@ -382,8 +377,10 @@ pub fn required_layers_for_params(
     let sun_factor = direct * (1. - night) * (0.64 + 0.36 * noon);
     let twilight = (glow + gold * 0.38) * direct;
     let need_sky = cover > 0.01
-        || (kind == 0. && night > 0.01)
-        || (sun_factor > 0.01 && twilight > 0.02)
+        || (night > 0.01 && (kind <= 2. || params[20] > 0.))
+        || twilight + params[16] * (1. - covered) > 0.001
+        || fog > 0.025
+        || kind == 8.
         || (rainbow > 0.08 && sun_factor > 0.01)
         || has_depth;
     if need_sky {
@@ -398,6 +395,17 @@ pub fn required_layers_for_params(
     }
 
     (color & available_layers, masks & available_layers)
+}
+
+#[test]
+fn humidity_alone_does_not_require_a_fog_mask() {
+    let mut p = [0.; 32];
+    p[4] = 1.;
+    p[10] = 1.;
+    let mask = |p: &[f32; 32]| required_layers_for_params(p, true, false, false, u32::MAX, false).1;
+    assert_eq!(mask(&p) & (1 << pack::SKY), 0);
+    p[29] = 0.5;
+    assert_ne!(mask(&p) & (1 << pack::SKY), 0);
 }
 
 pub fn required_depths_for_params(
@@ -664,6 +672,7 @@ struct Pipeline {
     bc4_cs: ID3D11ComputeShader,
     compress_cb: ID3D11Buffer,
     atlas: Rc<RefCell<Option<ID3D11ShaderResourceView>>>,
+    lunar: Option<ID3D11ShaderResourceView>,
     blend: ID3D11BlendState,
     buffer: ID3D11Buffer,
     depth_buffer: ID3D11Buffer,
@@ -744,7 +753,7 @@ impl Renderer {
         )?;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 192,
+                ByteWidth: 208,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
                 ..Default::default()
             },
@@ -881,6 +890,7 @@ impl Renderer {
                 bc4_cs: bc4_cs.unwrap(),
                 compress_cb: compress_cb.unwrap(),
                 atlas: Rc::new(RefCell::new(None)),
+                lunar: None,
                 blend: blend.unwrap(),
                 buffer: buffer.unwrap(),
                 depth_buffer: depth_buffer.unwrap(),
@@ -928,7 +938,7 @@ impl Renderer {
             gpu.bg_cache = None;
             gpu.bg_stable_frames = 0;
             unsafe {
-                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 26]));
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 27]));
             }
         }
     }
@@ -979,6 +989,7 @@ impl Renderer {
                 bc4_cs: gpu.bc4_cs.clone(),
                 compress_cb: gpu.compress_cb.clone(),
                 atlas: gpu.atlas.clone(),
+                lunar: gpu.lunar.clone(),
                 blend: gpu.blend.clone(),
                 buffer: gpu.buffer.clone(),
                 depth_buffer: gpu.depth_buffer.clone(),
@@ -1397,7 +1408,7 @@ impl Renderer {
         if let Some(gpu) = &mut self.pipeline {
             gpu.bg_cache = None;
             gpu.bg_stable_frames = 0;
-            gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 26]));
+            gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 27]));
         }
         // Detach this renderer's Rc<LayerPool> without clobbering any sibling
         // monitor or preview still sharing the pool. When the last holder
@@ -1417,10 +1428,7 @@ impl Renderer {
     pub fn is_frame_static(&self) -> bool {
         // Only on a settled clear day (checked by StaticState) may the
         // daylight motes and faint humidity wisps hold their current pose.
-        self.weather
-            .batch
-            .iter()
-            .all(|s| s[5] == -8. || s[5] == -4.)
+        self.weather.batch.iter().all(|s| s[5] == -8.)
             && !self.weather.icons.visible()
             && self.last_flash <= 0.004
     }
@@ -1744,7 +1752,7 @@ impl Renderer {
         }
         if evicted {
             if let Some(gpu) = &self.pipeline {
-                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 26]));
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 27]));
             }
             self.trim();
         }
@@ -2072,7 +2080,7 @@ impl Renderer {
             };
         }
 
-        let mut frame = [0f32; 48];
+        let mut frame = [0f32; 52];
         frame[44] = enable_depth as u8 as f32;
         frame[45] = mix;
         frame[46] = has_a as u8 as f32;
@@ -2095,6 +2103,21 @@ impl Renderer {
             },
         ));
         self.last_flash = frame[32];
+        frame[48..50].copy_from_slice(&self.weather.flash_center);
+        if let Some(map) = &enabled_depth {
+            frame[50] = map.near / self.weather.scene_scale.max(0.01);
+            frame[51] = (map.far / map.near).log2() * (65535. / 65534.);
+        }
+        if params[20] > 0.
+            && self
+                .pipeline
+                .as_ref()
+                .is_some_and(|gpu| gpu.lunar.is_none())
+        {
+            let pixels: &[u8; 512 * 256] = include_bytes!("../assets/lroc.r8");
+            let view = self.texture(512, 256, pixels, true, true)?;
+            self.pipeline.as_mut().unwrap().lunar = view;
+        }
         frame[41] = self.weather.glass_opacity();
         frame[42] = self.layers.rich_snow as u8 as f32;
 
@@ -2255,6 +2278,8 @@ impl Renderer {
         }]));
         gpu.ctx.PSSetShaderResources(0, Some(&bind_views));
         gpu.ctx.PSSetShaderResources(22, Some(&[view_a, view_b]));
+        gpu.ctx
+            .PSSetShaderResources(26, Some(std::slice::from_ref(&gpu.lunar)));
         if use_cached && let Some(cache) = &gpu.bg_cache {
             gpu.ctx
                 .PSSetShaderResources(25, Some(&[Some(cache.srv.clone())]));
@@ -2389,7 +2414,7 @@ impl Drop for Pipeline {
         unsafe {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 26]));
+                .PSSetShaderResources(0, Some(&[const { None }; 27]));
         }
     }
 }
@@ -2399,7 +2424,7 @@ unsafe fn sample_background(r: &Renderer, srv: ID3D11ShaderResourceView) -> Vec<
     let [w, h] = r.size;
     // Render pure background via bgPS (no weather particles) 1:1 on a 16:9 viewport.
     let gpu = r.pipeline.as_ref().unwrap();
-    let mut frame = [0f32; 48];
+    let mut frame = [0f32; 52];
     frame[0] = w as f32;
     frame[1] = h as f32;
     frame[3] = 1.0; // exposure
@@ -3605,6 +3630,136 @@ fn rendered_ambient_sky_and_ripple() {
                     times[(times.len() * 95 / 100).min(times.len() - 1)]
                 );
             }
+            // With no moon or sunlight, humidity alone must not paint a haze.
+            r.reset_weather_for_scene();
+            let mut clear = [0.; 32];
+            clear[4] = 1.;
+            clear[8] = 1.;
+            clear[22] = -1.;
+            r.draw(clear, false).unwrap();
+            let dry = r.capture_rgba8().unwrap();
+            clear[10] = 1.;
+            r.draw(clear, false).unwrap();
+            assert!(dry == r.capture_rgba8().unwrap());
+            clear[29] = 0.55;
+            r.draw(clear, false).unwrap();
+            assert!(dry != r.capture_rgba8().unwrap());
+
+            // Put the dark portion of a crescent over an actual bright star.
+            // Its entire interior should be stable even when that star twinkles.
+            r.reset_weather_for_scene();
+            let mut p = [0.; 32];
+            p[4] = 1.;
+            p[8] = 1.;
+            p[22] = -1.;
+            r.draw(p, false).unwrap();
+            let star = *r
+                .weather
+                .batch
+                .iter()
+                .filter(|s| {
+                    s[5] == -6.
+                        && s[0] > 0.4 * w as f32
+                        && s[0] < 0.95 * w as f32
+                        && s[1] > 0.04 * h as f32
+                        && s[1] < 0.27 * h as f32
+                })
+                .max_by(|a, b| a[6].total_cmp(&b[6]))
+                .unwrap();
+            p[18] = star[0] / w as f32;
+            p[19] = star[1] / h as f32;
+            p[20] = 0.17;
+            let mut center = None;
+            for i in 0..6 {
+                p[2] = i as f32 * 0.6;
+                r.draw(p, false).unwrap();
+                let pixels = r.capture_rgba8().unwrap();
+                let idx = 4 * (star[1] as usize * w as usize + star[0] as usize);
+                let rgb = &pixels[idx..idx + 3];
+                assert!(rgb.iter().all(|c| *c < 90));
+                assert_eq!(center.get_or_insert_with(|| rgb.to_vec()).as_slice(), rgb);
+            }
+            p[12] = 2.;
+            p[28] = 0.55;
+            p[18] = 0.65;
+            p[19] = 0.2;
+            p[20] = 0.76;
+            r.draw(p, false).unwrap();
+            if let Some(ref dir) = out {
+                std::fs::write(
+                    dir.join(format!("cloudy-night-{w}x{h}.rgba")),
+                    r.capture_rgba8().unwrap(),
+                )
+                .unwrap();
+            }
+            // Exercise the actual named presets as well as the isolated effects.
+            if w == 960 {
+                let video = std::env::var_os("ATMOSPHERE_QA_VIDEO").is_some();
+                for (id, label) in [
+                    (4, "quarter"),
+                    (9, "flies"),
+                    (14, "full"),
+                    (15, "sunrise"),
+                    (10, "frost"),
+                    (17, "fog"),
+                    (8, "after-rain"),
+                    (7, "thunder"),
+                    (3, "petals"),
+                    (13, "leaves"),
+                    (16, "blizzard"),
+                ] {
+                    r.reset_weather_for_scene();
+                    let mut sim = crate::Simulation::default();
+                    let sc = crate::Scene::preset(id);
+                    sim.tick(&sc, &crate::Config::default(), 0.);
+                    let mut p = sim.params;
+                    p[22] = -1.;
+                    let last = if id == 7 { 211 } else { 64 };
+                    let mut clip = out
+                        .as_ref()
+                        .filter(|_| video && matches!(id, 9 | 17 | 7 | 3 | 13 | 16))
+                        .map(|dir| {
+                            std::fs::File::create(dir.join(format!("{label}-{w}x{h}.raw"))).unwrap()
+                        });
+                    let start = if id == 7 { 150 } else { 0 };
+                    let end = if clip.is_some() { start + 119 } else { last };
+                    let mut peak = 0.0_f32;
+                    for i in 0..=end {
+                        p[2] = i as f32 / 30.;
+                        r.draw(p, false).unwrap();
+                        peak = peak.max(r.last_flash);
+                        if i >= start
+                            && let Some(file) = clip.as_mut()
+                        {
+                            std::io::Write::write_all(file, &r.capture_rgba8().unwrap()).unwrap();
+                        }
+                        if i == last
+                            && let Some(ref dir) = out
+                        {
+                            std::fs::write(
+                                dir.join(format!("{label}-{w}x{h}.rgba")),
+                                r.capture_rgba8().unwrap(),
+                            )
+                            .unwrap();
+                        }
+                        if (id == 7 && i == 209 || id == 17 && i == 1)
+                            && let Some(ref dir) = out
+                        {
+                            std::fs::write(
+                                dir.join(format!("{label}-before-{w}x{h}.rgba")),
+                                r.capture_rgba8().unwrap(),
+                            )
+                            .unwrap();
+                        }
+                    }
+                    if id == 7 {
+                        assert!(peak > 0.05);
+                    }
+                    if id == 9 {
+                        assert!(r.weather.batch.iter().any(|s| s[5] == -7. && s[6] > 0.2));
+                    }
+                }
+            }
             // Natural rainfall through the same format5 renderer, not target coordinates.
             r.reset_weather_for_scene();
             let mut ring_frames = 0;
@@ -4117,7 +4272,7 @@ fn alpine_meadow_render_all_modes_and_optics() {
                     if n % 20 == 0 {
                         measure(&r, 0.);
                     }
-                    if night && meteor > 0 && meteor <= 2 {
+                    if night && meteor == 4 {
                         capture(&r, "meteor-frame");
                     }
                 }

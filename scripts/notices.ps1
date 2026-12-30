@@ -11,5 +11,13 @@ try {
         "=== $($package.name) $($package.version) · $($package.license) ==="
         foreach ($file in $files) { (Get-Content $file.FullName -Raw).Trim() -replace '[ \t]+(?=\r?\n)', '' }
     }
-    ($notices -join "`n`n") | Set-Content docs/third-party.txt -Encoding utf8NoBOM
+    $moon = @'
+=== Lunar surface · CGI Moon Kit ===
+
+NASA's Scientific Visualization Studio / Ernie Wright
+LRO/LROC imagery courtesy of NASA/GSFC/Arizona State University.
+https://svs.gsfc.nasa.gov/4720/
+lroc_color_2k.jpg converted to a 512 x 256 grayscale texture (lroc.r8).
+'@
+    (@($moon) + $notices -join "`n`n") | Set-Content docs/third-party.txt -Encoding utf8NoBOM
 } finally { Pop-Location }
