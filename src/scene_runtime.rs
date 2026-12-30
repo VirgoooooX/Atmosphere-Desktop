@@ -35,7 +35,13 @@ pub fn desired_frozen(scene: &Scene, cfg: &Config, meta: &gpu::SceneMeta, stamp:
         };
         let d = scene.date.unwrap_or(dt.date_naive());
         let md = d.month() * 100 + d.day();
-        if (405..1112).contains(&md) {
+        // New discrete packages use the exact same authored date boundaries
+        // as simulation, even for an explicit scene-local date.
+        if if meta.rules.discrete {
+            crate::model::calendar_season(d, meta.rules.schedule) != 3
+        } else {
+            (405..1112).contains(&md)
+        } {
             return false;
         }
     }
@@ -49,6 +55,80 @@ pub fn desired_frozen(scene: &Scene, cfg: &Config, meta: &gpu::SceneMeta, stamp:
 // or per-frame metadata allocation for an unsupported capability).
 pub fn desired_layers(scene: &Scene, cfg: &Config, layers: &gpu::Layers, stamp: i64) -> bool {
     layers.supports_frozen && desired_frozen(scene, cfg, &layers.meta(), stamp)
+}
+
+/// Display-ready discrete switching. Pass the *resolved* base identity
+/// (not season ordinal); variants can use disjoint ids. Do not call with
+/// elapsed time that wasn't actually displayed (lock/sleep/device rebuild).
+#[derive(Clone, Copy, Debug)]
+pub struct CutFrame {
+    pub shown: u8,
+    pub target: u8,
+    pub brightness: f32,
+    /// Pending readiness or actual fade, both prohibit desktop hibernation.
+    pub active: bool,
+}
+#[derive(Clone, Copy, Debug)]
+pub struct CutTransition {
+    shown: Option<u8>,
+    brightness: f32,
+    recovering: bool,
+}
+impl Default for CutTransition {
+    fn default() -> Self {
+        Self {
+            shown: None,
+            brightness: 1.,
+            recovering: false,
+        }
+    }
+}
+impl CutTransition {
+    pub fn step(&mut self, target: u8, ready: bool, dt: f32) -> CutFrame {
+        // Initial frames are handled by the normal first-frame loader. No
+        // extra fade; there is no earlier complete frame to dim.
+        if self.shown.is_none() {
+            if ready {
+                self.shown = Some(target);
+            }
+            return CutFrame {
+                shown: target,
+                target,
+                brightness: 1.,
+                active: !ready,
+            };
+        }
+        const MIN_LIGHT: f32 = 0.15;
+        let dt = dt.max(0.).min(0.15);
+        let shown = self.shown.unwrap();
+        if shown != target && !ready && self.brightness < 1. {
+            self.recovering = true;
+        }
+        if shown != target && ready && !self.recovering {
+            self.brightness = (self.brightness - (1. - MIN_LIGHT) * dt / 0.15).max(MIN_LIGHT);
+            if self.brightness <= MIN_LIGHT + 1e-6 {
+                self.brightness = MIN_LIGHT;
+                // First present the new fully bound frame at the valley.
+                // Never consume remaining time from this call on the rise.
+                self.shown = Some(target);
+            }
+        } else {
+            // A changed/unready target while dimming must recover the old
+            // complete picture, never wait in the valley.
+            self.brightness = (self.brightness + (1. - MIN_LIGHT) * dt / 0.20).min(1.);
+            if self.brightness >= 1. - 1e-6 {
+                self.brightness = 1.;
+                self.recovering = false;
+            }
+        }
+        let shown = self.shown.unwrap();
+        CutFrame {
+            shown,
+            target,
+            brightness: self.brightness,
+            active: shown != target || self.brightness < 1.,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -471,5 +551,36 @@ mod tests {
         add_site(&mut s, &cfg, &sc, &w, true);
         assert_eq!(s.len(), 1);
         assert!(s.values().next().unwrap().history);
+    }
+}
+
+#[cfg(test)]
+mod discrete_cut_tests {
+    use super::*;
+    #[test]
+    fn cut_waits_lit_retargets_and_never_overlaps_scenes() {
+        let mut cut = CutTransition::default();
+        let initial = cut.step(0, true, 0.);
+        assert_eq!(initial.shown, 0);
+        assert!(!initial.active);
+        let pending = cut.step(1, false, 0.15);
+        assert_eq!(pending.shown, 0);
+        assert_eq!(pending.brightness, 1.);
+        assert!(pending.active);
+        let dim = cut.step(1, true, 0.08);
+        assert_eq!(dim.shown, 0);
+        assert!(dim.brightness < 1.);
+        let retarget = cut.step(2, false, 0.15);
+        assert_eq!(retarget.shown, 0);
+        assert_eq!(retarget.brightness, 1.);
+        let valley = cut.step(2, true, 0.15);
+        assert_eq!(valley.shown, 2);
+        assert!((valley.brightness - 0.15).abs() < 0.00001);
+        assert!(valley.active);
+        let _ = cut.step(2, true, 0.1);
+        let light = cut.step(2, true, 0.1);
+        assert_eq!(light.shown, 2);
+        assert_eq!(light.brightness, 1.);
+        assert!(!light.active);
     }
 }

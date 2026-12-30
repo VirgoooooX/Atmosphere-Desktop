@@ -126,8 +126,8 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, a: usize, b: isize) -> isize {
             }
             WM_GETMINMAXINFO => {
                 let mmi = &mut *(b as *mut MINMAXINFO);
-                let dpi = panel_ptr(h)
-                    .map_or_else(|| GetDpiForWindow(h).max(96) as i32, |p| p.dpi());
+                let dpi =
+                    panel_ptr(h).map_or_else(|| GetDpiForWindow(h).max(96) as i32, |p| p.dpi());
                 mmi.ptMinTrackSize.x = (920.0 * dpi as f32 / 96.0).round() as i32;
                 mmi.ptMinTrackSize.y = (600.0 * dpi as f32 / 96.0).round() as i32;
                 return 0;
@@ -283,7 +283,12 @@ fn format_tray_tip(names: &[&str], active: usize, independent: bool) -> String {
     if cur.is_empty() {
         return "Atmosphere".into();
     }
-    if independent && names.len() > 1 && names.iter().any(|&n| !n.trim().is_empty() && n.trim() != cur) {
+    if independent
+        && names.len() > 1
+        && names
+            .iter()
+            .any(|&n| !n.trim().is_empty() && n.trim() != cur)
+    {
         format!("Atmosphere · {cur} 等 {} 屏", names.len())
     } else {
         format!("Atmosphere · {cur}")
@@ -376,6 +381,7 @@ impl StaticState {
         now >= since + Duration::from_secs(GRACE_STATIC_CONTENT)
     }
 
+    #[cfg(test)]
     fn unchanged(
         &self,
         scene: &Scene,
@@ -383,10 +389,20 @@ impl StaticState {
         cfg: &Config,
         location: Option<&City>,
     ) -> bool {
+        self.unchanged_rules(scene, sim, cfg, location, Default::default())
+    }
+    fn unchanged_rules(
+        &self,
+        scene: &Scene,
+        sim: &Simulation,
+        cfg: &Config,
+        location: Option<&City>,
+        rules: model::SeasonRules,
+    ) -> bool {
         // A zero step leaves interpolated sunlight and weather at their old values.
         // Probe the current target on a copy, without advancing the sleeping clock.
         let mut probe = sim.clone();
-        probe.tick_for(scene, cfg, location, 1.);
+        probe.tick_for_rules(scene, cfg, location, 1., rules);
         Self::clear_day(scene, &probe) && !params_changed(&probe.params, &self.snapshot, 0.002)
     }
 }
@@ -1127,12 +1143,26 @@ unsafe fn run(
         if let Ok(ev) = streamer.poll() {
             let matches =
                 |l: &gpu::Layers| l.pool_id() == ev.pool_id && l.source_key == ev.source_key;
-            let target = list
+            let index = ev.index;
+            let abandoned = ev.abandoned;
+            // A shared pool receives one event, even when several screens
+            // and the preview use it. Defer once before reporting a failure.
+            let deferred = ev.retryable
+                && list
+                    .iter()
+                    .map(|s| &s.gpu.layers)
+                    .chain(panel.preview.iter().map(|g| &g.layers))
+                    .chain(panel.draft_layers())
+                    .find(|l| matches(l))
+                    .is_some_and(|l| l.rules.modern && l.defer_stream(index, abandoned, now));
+            let result = if deferred {
+                Ok(())
+            } else if let Some(target) = list
                 .iter_mut()
                 .map(|s| &mut s.gpu)
                 .chain(panel.preview.iter_mut())
-                .find(|g| matches(&g.layers));
-            let result = if let Some(target) = target {
+                .find(|g| matches(&g.layers))
+            {
                 ev.part.and_then(|part| target.upload_part(part))
             } else if let Some(layers) = panel.draft_layers().filter(|l| matches(l)) {
                 // A DPI/layout refresh may drop the preview but retain its draft.
@@ -1146,9 +1176,15 @@ unsafe fn run(
                 // use the regular validated package restore with a bounded retry rate.
                 eprintln!("按需加载失败：{error}");
                 for s in list.iter_mut().filter(|s| matches(&s.gpu.layers)) {
-                    s.gpu.park_scene();
-                    s.last = None;
-                    s.restore_retry = Some(now + Duration::from_secs(3));
+                    if s.gpu.layers.rules.modern {
+                        // An unavailable new slot is not a reason to destroy
+                        // the last full image or retry corrupt data forever.
+                        s.gpu.layers.reject_stream(index, abandoned);
+                    } else {
+                        s.gpu.park_scene();
+                        s.last = None;
+                        s.restore_retry = Some(now + Duration::from_secs(3));
+                    }
                 }
                 if panel.preview.as_ref().is_some_and(|g| matches(&g.layers))
                     || panel.draft_layers().is_some_and(matches)
@@ -1201,7 +1237,13 @@ unsafe fn run(
                     || diagnostic
                     || s.gpu.layers.frozen_water != desired
                     || (due
-                        && !state.unchanged(scene, &s.sim, &cfg, s.gpu.layers.location.as_ref()))
+                        && !state.unchanged_rules(
+                            scene,
+                            &s.sim,
+                            &cfg,
+                            s.gpu.layers.location.as_ref(),
+                            s.gpu.layers.rules,
+                        ))
                 {
                     *state = StaticState::default();
                 } else {
@@ -1277,20 +1319,27 @@ unsafe fn run(
                 s.t += dt as f64;
             }
             if cfg.independent {
-                s.sim
-                    .tick_for(scene, &cfg, s.gpu.layers.location.as_ref(), dt);
+                s.sim.tick_for_rules(
+                    scene,
+                    &cfg,
+                    s.gpu.layers.location.as_ref(),
+                    dt,
+                    s.gpu.layers.rules,
+                );
             } else {
                 if !shared_updated {
-                    shared.tick_for(
+                    shared.tick_for_rules(
                         scene,
                         &cfg,
                         s.gpu.layers.location.as_ref(),
                         frame_step(now, playing),
+                        s.gpu.layers.rules,
                     );
                     playing = Some(now);
                     shared_updated = true;
                 }
-                if !s.sim.initialized
+                if s.gpu.layers.rules.modern
+                    || !s.sim.initialized
                     || (shared.elapsed - s.sim.elapsed).abs() <= dt as f64 + 0.005 && dt > 0.
                 {
                     s.sim = shared.clone()
@@ -1311,21 +1360,24 @@ unsafe fn run(
             params[22] = if diagnostic { s.frames as f32 } else { -1. };
             // Stream any newly required cold layers/depths off-thread without flashing
             // or blocking UI; retain the previous complete frame until ready (~100 ms).
-            if s.gpu.request_missing(&params, &streamer) {
+            s.gpu
+                .set_custom_options(!scene.custom_no_tint, scene.custom_sky);
+            let Some(params) = s
+                .gpu
+                .prepare_frame(params, s.sim.scene_snow(), dt, &streamer)
+            else {
                 // Advance simulation only once per interval while keeping the old image.
                 s.last = Some(now);
                 static_states[i].since = None;
                 next = next.min(now + interval);
                 continue;
-            }
+            };
             let primary = s.mon.rect.left == 0 && s.mon.rect.top == 0;
             let sample = primary
                 && accent
                     .as_mut()
                     .is_some_and(|sync| sync.due(scene, &params, now, s.layers_changed));
             s.layers_changed = false;
-            s.gpu
-                .set_custom_options(!scene.custom_no_tint, scene.custom_sky);
             match s.gpu.draw(params, sample) {
                 Ok(Some(color)) => {
                     if let Some(sync) = &mut accent {
@@ -1548,11 +1600,13 @@ unsafe fn run(
                 // Preserve previous preview while a full alternate is decoded.
                 panel.last = now;
             } else if now >= panel.last + Duration::from_millis(33) || !panel.sim.initialized {
-                panel.sim.tick_for(
+                let preview_dt = frame_step(now, Some(panel.last));
+                panel.sim.tick_for_rules(
                     sc,
                     &cfg,
                     preview.layers.location.as_ref(),
-                    frame_step(now, Some(panel.last)),
+                    preview_dt,
+                    preview.layers.rules,
                 );
                 let mut p = panel.sim.params;
                 p[2] = panel.sim.elapsed as _;
@@ -1566,7 +1620,9 @@ unsafe fn run(
                 p[22] = -1. - remaining * remaining;
                 panel.last = now;
                 preview.set_custom_options(!sc.custom_no_tint, sc.custom_sky);
-                if !preview.request_missing(&p, &streamer) {
+                if let Some(p) =
+                    preview.prepare_frame(p, panel.sim.scene_snow(), preview_dt, &streamer)
+                {
                     let child = GetDlgItem(h, 80);
                     if preview.draw(p, false).is_err() {
                         panel.preview = None;

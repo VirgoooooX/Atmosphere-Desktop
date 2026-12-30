@@ -1,7 +1,11 @@
 use crate::weather::*;
 use chrono::{Datelike, Local, NaiveDate, Timelike, Utc};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+};
 #[cfg(test)]
 pub const NAMES: [&str; 14] = [
     "晴朗",
@@ -24,22 +28,22 @@ pub const PICKS: [&str; 20] = [
     "春日暖阳",
     "春雨绵绵",
     "春风花落",
-    "春山月夜",
+    "春夜月色",
     "盛夏晴空",
     "夏日多云",
     "盛夏雷雨",
     "雨后彩虹",
     "夏夜流萤",
     "深秋薄霜",
-    "漫山金秋",
+    "金秋夕照",
     "秋雨萧瑟",
     "秋风落叶",
     "中秋满月",
-    "雪山日出",
+    "冬晨日出",
     "冬日飘雪",
-    "冬日雾凇",
+    "冬日寒雾",
     "晨光融霜",
-    "雪夜静谧",
+    "冬夜静谧",
 ];
 pub const MODES: [&str; 4] = ["实时同步", "四季流转", "固定场景", "完全随机"];
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
@@ -60,8 +64,8 @@ pub struct Scene {
     /// Explicit ice rendering for fixed winter mode, only on supported scenes.
     /// Live freezing uses real temperature state, not this preset field.
     pub frozen_water: bool,
-    /// Single-image custom wallpaper option: skip ambient day/weather color grading
-    /// to preserve 100% original image colors.
+    /// Custom wallpaper option: skip procedural ambient day/weather grading.
+    /// Actual image encoding/exposure/resizing still depends on the package.
     pub custom_no_tint: bool,
     /// Single-image custom wallpaper option: allow procedural sky/celestial effects
     /// (clouds, moon, stars, rainbow, twilight glow) over the upper frame.
@@ -139,6 +143,13 @@ pub struct WindowState {
     pub maximized: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperPreferences {
+    pub no_tint: bool,
+    pub sky: bool,
+}
+
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
@@ -147,6 +158,9 @@ pub struct Config {
     pub common: Scene,
     pub screens: BTreeMap<String, Scene>,
     pub favorites: Vec<Scene>,
+    /// Ownership is local provenance, never inferred from a package's claimed author.
+    pub workshop_owned: BTreeSet<String>,
+    pub workshop_preferences: BTreeMap<String, WallpaperPreferences>,
     pub city: Option<City>,
     pub cache: Option<Forecast>,
     /// Old configurations migrate to follow-scene; city remains their
@@ -551,13 +565,174 @@ pub fn remove_scene(id: &str) -> std::io::Result<()> {
         Ok(())
     }
 }
+// Recover exactly one interrupted local workshop apply. Old packages are
+// backed up before any replace; settings and package each use existing atomic
+// save. No journal paths come from the package or the WebView.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WorkshopTransaction {
+    id: String,
+    old: Option<(usize, u32)>,
+    new: (usize, u32),
+    settings_before: Option<(usize, u32)>,
+    settings_after: (usize, u32),
+}
+
+fn workshop_revision(bytes: &[u8]) -> (usize, u32) {
+    (bytes.len(), crc32fast::hash(bytes))
+}
+
+fn workshop_file_revision(p: &std::path::Path) -> Option<(usize, u32)> {
+    fs::read(p).ok().map(|data| workshop_revision(&data))
+}
+
+fn clear_workshop_transaction() -> Result<(), String> {
+    // Journal is removed first only after commit or a verified rollback.
+    // An orphan backup is harmless and never appears in the catalog.
+    fs::remove_file(path("workshop-transaction.json")).map_err(|e| e.to_string())?;
+    let _ = fs::remove_file(path("workshop-rollback.atmos.tmp"));
+    Ok(())
+}
+
+fn recover_workshop_transaction() -> Result<(), String> {
+    let journal = path("workshop-transaction.json");
+    if !journal.is_file() {
+        return Ok(());
+    }
+    let tx: WorkshopTransaction =
+        serde_json::from_slice(&fs::read(&journal).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+    if !valid_id(&tx.id) || crate::pack::builtin(&tx.id).is_some() {
+        return Err("工坊事务 ID 无效".into());
+    }
+    let settings = workshop_file_revision(&path("settings.json"));
+    let installed = find_scene_file(&tx.id).and_then(|p| workshop_file_revision(&p));
+    if installed == Some(tx.new) && settings == Some(tx.settings_after) {
+        return clear_workshop_transaction();
+    }
+    if settings != tx.settings_before {
+        return Err("设置或作品在事务中被外部修改；保留备份，未覆盖".into());
+    }
+    rollback_workshop_transaction(&tx, installed)
+}
+
+fn rollback_workshop_transaction(
+    tx: &WorkshopTransaction,
+    installed: Option<(usize, u32)>,
+) -> Result<(), String> {
+    if installed == tx.old {
+        return clear_workshop_transaction();
+    }
+    if installed != Some(tx.new) {
+        return Err("作品事务状态不一致；保留备份，未覆盖".into());
+    }
+    if let Some(old) = tx.old {
+        let bytes = fs::read(path("workshop-rollback.atmos.tmp")).map_err(|e| e.to_string())?;
+        if workshop_revision(&bytes) != old || crate::pack::parse(&bytes)?.0.id != tx.id {
+            return Err("作品恢复备份无效".into());
+        }
+        save_scene(&tx.id, &bytes).map_err(|e| e.to_string())?;
+    } else {
+        // A newly created package did not commit settings. Remove only that
+        // exact transaction revision; never select unrelated files.
+        remove_scene(&tx.id).map_err(|e| e.to_string())?;
+    }
+    clear_workshop_transaction()
+}
+
+pub fn commit_workshop_package(
+    id: &str,
+    data: &[u8],
+    next: &Config,
+    expected: Option<(usize, u32)>,
+) -> Result<(), String> {
+    if !valid_id(id) || crate::pack::builtin(id).is_some() || crate::pack::parse(data)?.0.id != id {
+        return Err("工坊作品 ID 无效".into());
+    }
+    recover_workshop_transaction()?;
+    let old = if let Some(p) = find_scene_file(id) {
+        let bytes = read_package(&p.to_string_lossy())?;
+        let revision = workshop_revision(&bytes);
+        if Some(revision) != expected || crate::pack::parse(&bytes)?.0.id != id {
+            return Err("作品已发生变化，请重新编辑或另存".into());
+        }
+        save("workshop-rollback.atmos.tmp", &bytes).map_err(|e| e.to_string())?;
+        Some(revision)
+    } else if expected.is_some() {
+        return Err("原作品已移除，请另存".into());
+    } else {
+        None
+    };
+    let settings_before = workshop_file_revision(&path("settings.json"));
+    let settings_after = workshop_revision(&serde_json::to_vec(next).map_err(|e| e.to_string())?);
+    let tx = WorkshopTransaction {
+        id: id.to_owned(),
+        old,
+        new: workshop_revision(data),
+        settings_before,
+        settings_after,
+    };
+    save(
+        "workshop-transaction.json",
+        &serde_json::to_vec(&tx).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Err(e) = save_scene(id, data) {
+        recover_workshop_transaction().map_err(|r| format!("保存失败：{e}；回滚失败：{r}"))?;
+        return Err(format!("作品保存失败：{e}"));
+    }
+    if let Err(e) = next.store() {
+        let installed = find_scene_file(id).and_then(|p| workshop_file_revision(&p));
+        rollback_workshop_transaction(&tx, installed)
+            .map_err(|r| format!("保存设置失败：{e}；回滚失败：{r}"))?;
+        return Err(format!("保存设置失败：{e}"));
+    }
+    // Both writes succeeded. If cleanup fails, startup recognizes the exact
+    // committed package and settings identity and finishes cleanup.
+    if let Err(e) = clear_workshop_transaction() {
+        eprintln!("清理工坊事务：{e}");
+    }
+    Ok(())
+}
+
 impl Config {
+    pub fn owns_workshop(&self, id: &str) -> bool {
+        self.workshop_owned
+            .iter()
+            .any(|key| key.eq_ignore_ascii_case(id))
+    }
+
+    pub fn workshop_effects(&self, id: &str) -> Option<WallpaperPreferences> {
+        self.workshop_preferences
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(id))
+            .map(|(_, prefs)| *prefs)
+    }
+
+    pub fn remember_workshop_effects(&mut self, scene: &Scene) {
+        if !self.owns_workshop(&scene.package) {
+            return;
+        }
+        self.workshop_preferences
+            .retain(|id, _| !id.eq_ignore_ascii_case(&scene.package));
+        self.workshop_preferences.insert(
+            scene.package.clone(),
+            WallpaperPreferences {
+                no_tint: scene.custom_no_tint,
+                sky: scene.custom_sky,
+            },
+        );
+    }
+
     pub fn store(&self) -> Result<(), String> {
         let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         save("settings.json", &data).map_err(|e| e.to_string())
     }
 
     pub fn forget_package(&mut self, id: &str) {
+        self.workshop_owned
+            .retain(|owned| !owned.eq_ignore_ascii_case(id));
+        self.workshop_preferences
+            .retain(|owned, _| !owned.eq_ignore_ascii_case(id));
         for scene in std::iter::once(&mut self.common)
             .chain(self.screens.values_mut())
             .chain(&mut self.favorites)
@@ -586,6 +761,9 @@ impl Config {
     }
 
     pub fn load() -> Self {
+        if let Err(e) = recover_workshop_transaction() {
+            eprintln!("工坊事务恢复：{e}");
+        }
         let mut cfg: Self = fs::read(path("settings.json"))
             .ok()
             .and_then(|data| serde_json::from_slice(&data).ok())
@@ -698,6 +876,127 @@ impl Config {
             .and_then(|city| self.forecast_for(city))
     }
 }
+/// The immutable authored season/ground-image capability of a scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SeasonRules {
+    pub discrete: bool,
+    /// March/June/September/December defaults; pack validation rejects invalid dates.
+    pub schedule: [u32; 4],
+    /// Bits 0/1/2 correspond to authored thin/medium/thick snow images.
+    pub snow_mask: u8,
+    pub has_winter: bool,
+    /// False for historical packages, whose weather and visual snow are unchanged.
+    pub modern: bool,
+}
+impl Default for SeasonRules {
+    fn default() -> Self {
+        Self {
+            discrete: false,
+            schedule: [301, 601, 901, 1201],
+            snow_mask: 7,
+            has_winter: true,
+            modern: false,
+        }
+    }
+}
+
+/// Runtime's existing index order: summer=0, spring=1, autumn=2, winter=3.
+pub fn calendar_season(date: NaiveDate, schedule: [u32; 4]) -> u8 {
+    let md = date.month() * 100 + date.day();
+    if md < schedule[0] || md >= schedule[3] {
+        3
+    } else if md < schedule[1] {
+        1
+    } else if md < schedule[2] {
+        0
+    } else {
+        2
+    }
+}
+
+/// Independent authored ground-image transition. Weather/icon snow remains
+/// driven by the physical accumulation and historical params[11].
+#[derive(Clone, Copy, Debug, Default)]
+struct VisualSnow {
+    target: f32,
+    from: f32,
+    visible: f32,
+    age: f32,
+    initialized: bool,
+    mask: u8,
+}
+impl VisualSnow {
+    fn step(&mut self, amount: f32, mask: u8, dt: f32) -> f32 {
+        let mask = mask & 7;
+        let mut next = 0.;
+        let mut previous = 0.;
+        for (i, level) in [0.25, 0.5, 1.].into_iter().enumerate() {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let threshold = if previous == 0. {
+                0.125
+            } else {
+                (previous + level) * 0.5
+            };
+            let margin = if self.target >= level && self.mask == mask {
+                0.05
+            } else {
+                0.
+            };
+            if amount < threshold - margin {
+                break;
+            }
+            next = level;
+            previous = level;
+        }
+        if !self.initialized || self.mask != mask {
+            self.from = next;
+            self.age = 2.;
+        } else if self.target != next {
+            self.from = self.visible;
+            self.age = 0.;
+        }
+        self.initialized = true;
+        self.mask = mask;
+        self.target = next;
+        self.age = (self.age + dt.max(0.)).min(2.);
+        self.visible = if self.age >= 2. {
+            next
+        } else {
+            self.from + (next - self.from) * layer_ease(self.age, 2.)
+        };
+        self.visible
+    }
+}
+
+/// Resolve visible snow between actual authored anchors; 0 is always valid.
+/// Both color and depth consumers must use this same pair and fraction.
+pub fn visual_snow_pair(amount: f32, mask: u8) -> (u8, u8, f32) {
+    let mut lower = 0_u8;
+    let amount = amount.clamp(0., 1.) * 100.;
+    for (i, upper) in [25_u8, 50, 100].into_iter().enumerate() {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        if amount == upper as f32 {
+            return (upper, upper, 0.);
+        }
+        if amount <= lower as f32 {
+            return (lower, lower, 0.);
+        }
+        if amount < upper as f32 {
+            return (
+                lower,
+                upper,
+                (amount - lower as f32) / (upper - lower) as f32,
+            );
+        }
+        lower = upper;
+    }
+    (lower, lower, 0.)
+}
+
 #[derive(Default, Clone)]
 pub struct Simulation {
     pub elapsed: f64,
@@ -712,6 +1011,11 @@ pub struct Simulation {
     fade_from: [f32; 32],
     fade_age: f32,
     last_pick: u8,
+    last_season: u8,
+    // Keep actual surface weather separate from sparse authored pictures.
+    visual_snow: VisualSnow,
+    scene_snow: f32,
+    desired_season: u8,
 }
 
 // Web CSS ease is cubic-bezier(.25,.1,.25,1). Solve the time component first.
@@ -757,7 +1061,10 @@ impl Simulation {
     }
 
     pub fn is_settled(&self) -> bool {
-        self.initialized && self.fade_age >= 1.8 && self.snow_age >= 2.
+        self.initialized
+            && self.fade_age >= 1.8
+            && self.snow_age >= 2.
+            && (!self.visual_snow.initialized || self.visual_snow.age >= 2.)
     }
 
     #[cfg(test)]
@@ -766,6 +1073,24 @@ impl Simulation {
     }
 
     pub fn tick_for(&mut self, scene: &Scene, cfg: &Config, location: Option<&City>, dt: f32) {
+        self.tick_for_rules(scene, cfg, location, dt, SeasonRules::default());
+    }
+
+    pub fn scene_snow(&self) -> f32 {
+        self.scene_snow
+    }
+    pub fn desired_season(&self) -> u8 {
+        self.desired_season
+    }
+
+    pub fn tick_for_rules(
+        &mut self,
+        scene: &Scene,
+        cfg: &Config,
+        location: Option<&City>,
+        dt: f32,
+        rules: SeasonRules,
+    ) {
         if !self.initialized {
             self.seed = Utc::now().timestamp_millis() as u32;
         }
@@ -794,10 +1119,14 @@ impl Simulation {
             seed % 4
         } else if scene.season > 0 {
             (scene.season - 1).min(3) as u32
+        } else if rules.discrete {
+            calendar_season(date, rules.schedule) as u32
         } else {
             [3, 3, 1, 1, 1, 0, 0, 0, 2, 2, 2, 3][date.month0() as usize]
         };
-        if flow {
+        if rules.discrete {
+            target[4 + season as usize] = 1.;
+        } else if flow {
             let x = (4. * part - 3.).max(0.);
             let fade = x * x * (3. - 2. * x);
             target[5] = [1. - fade, 0., 0., fade][index];
@@ -1035,10 +1364,25 @@ impl Simulation {
             self.residue = target[15];
         }
         target[11] = self.snow_cover(dt);
-        // Blend vegetation with the weather instead of hard-switching on the first flake.
-        if !flow && (self.snow_target > 0. || (9..=12).contains(&k)) {
+        self.scene_snow = if rules.modern {
+            self.visual_snow.step(self.surface, rules.snow_mask, dt)
+        } else {
+            self.visual_snow = VisualSnow::default();
+            target[11]
+        };
+        // New packages don't force unrelated absent winter images, nor discard
+        // the actual requested season. Snow leaves the winter override when
+        // the visible image transition has returned to zero.
+        let winter_override = if rules.modern {
+            rules.has_winter
+                && (self.scene_snow > 0. || self.visual_snow.target > 0. || (9..=12).contains(&k))
+        } else {
+            !flow && (self.snow_target > 0. || (9..=12).contains(&k))
+        };
+        if winter_override {
             target[4..8].copy_from_slice(&[0., 0., 0., 1.]);
         }
+        self.desired_season = if winter_override { 3 } else { season as u8 };
         target[16] = band(-60., -34., -6.);
         target[17] = band(-30., 0., 32.);
         if k <= 2 && edge < -18. {
@@ -1111,7 +1455,11 @@ impl Simulation {
         target[31] = if (pick == 4 && season == 1 || pick == 14 && season == 2) && edge >= -60. {
             pick as f32
         } else if live && edge >= -60. && wind >= 8. && (k == 0 || k == 4 && target[13] < 3.) {
-            match date.month() {
+            match if rules.discrete {
+                [6, 3, 10, 12][self.desired_season as usize]
+            } else {
+                date.month()
+            } {
                 3..=5 if (8.0..=26.0).contains(&temp) => 4.,
                 9 if temp < 20. => 14.,
                 10 | 11 if temp <= 22. => 14.,
@@ -1132,7 +1480,10 @@ impl Simulation {
         if !self.initialized {
             self.fade_age = 1.8;
         } else {
-            if self.params[12] != target[12] || self.last_pick != scene.pick {
+            if self.params[12] != target[12]
+                || self.last_pick != scene.pick
+                || (rules.modern && !rules.discrete && self.last_season != scene.season)
+            {
                 self.fade_from = self.params;
                 self.fade_age = 0.;
             }
@@ -1144,6 +1495,9 @@ impl Simulation {
             let layer = layer_ease(self.fade_age, 1.8);
             let light = layer_ease(self.fade_age, 1.6);
             for i in [0, 1, 4, 5, 6, 7, 8, 9, 10, 16, 17, 23, 24, 25, 27, 28, 29] {
+                if rules.discrete && (4..=7).contains(&i) {
+                    continue;
+                }
                 if self.fade_age < 1.8 && !flow && scene.day == 0 {
                     let weight = if (4..=9).contains(&i) { layer } else { light };
                     target[i] = self.fade_from[i] + (target[i] - self.fade_from[i]) * weight;
@@ -1154,6 +1508,7 @@ impl Simulation {
             }
         }
         self.last_pick = scene.pick;
+        self.last_season = scene.season;
         self.params = target;
         self.initialized = true;
     }
@@ -1789,5 +2144,247 @@ mod weather_site_tests {
             assert!(cfg.accept_forecast(&c, forecast(&c, now, 2)));
         }
         assert!(cfg.weather_caches.len() <= 32);
+    }
+}
+
+#[cfg(test)]
+mod format7_season_tests {
+    use super::*;
+
+    #[test]
+    fn calendar_boundaries_and_same_season_in_simulation() {
+        let schedule = [315, 615, 915, 1215];
+        for (month, day, expected) in [
+            (1, 1, 3),
+            (2, 29, 3),
+            (3, 14, 3),
+            (3, 15, 1),
+            (6, 14, 1),
+            (6, 15, 0),
+            (9, 14, 0),
+            (9, 15, 2),
+            (12, 14, 2),
+            (12, 15, 3),
+            (12, 31, 3),
+        ] {
+            let d = NaiveDate::from_ymd_opt(2028, month, day).unwrap();
+            assert_eq!(calendar_season(d, schedule), expected);
+            let rules = SeasonRules {
+                discrete: true,
+                schedule,
+                modern: true,
+                ..Default::default()
+            };
+            let scene = Scene {
+                mode: 0,
+                kind: 1,
+                date: Some(d),
+                ..Default::default()
+            };
+            let mut sim = Simulation::default();
+            sim.tick_for_rules(&scene, &Config::default(), None, 0., rules);
+            assert_eq!(sim.desired_season(), expected);
+            for index in 0..4 {
+                assert_eq!(
+                    sim.params[4 + index],
+                    if index == expected as usize { 1. } else { 0. }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_snow_eight_subsets_use_actual_endpoints_and_hysteresis() {
+        let expected = [
+            vec![],
+            vec![(0.125, 0.25)],
+            vec![(0.125, 0.5)],
+            vec![(0.125, 0.25), (0.375, 0.5)],
+            vec![(0.125, 1.)],
+            vec![(0.125, 0.25), (0.625, 1.)],
+            vec![(0.125, 0.5), (0.75, 1.)],
+            vec![(0.125, 0.25), (0.375, 0.5), (0.75, 1.)],
+        ];
+        for mask in 0..8_u8 {
+            let mut snow = VisualSnow::default();
+            assert_eq!(snow.step(0., mask, 0.), 0.);
+            let mut previous = 0.;
+            for &(threshold, anchor) in &expected[mask as usize] {
+                assert_eq!(snow.step(threshold - 0.001, mask, 2.), previous);
+                assert_eq!(snow.step(threshold, mask, 2.), anchor);
+                assert_eq!(snow.step(threshold - 0.025, mask, 2.), anchor);
+                assert_eq!(snow.step(threshold - 0.051, mask, 2.), previous);
+                assert_eq!(snow.step(threshold, mask, 2.), anchor);
+                previous = anchor;
+            }
+            assert_eq!(snow.step(1., mask, 2.), previous);
+            assert_eq!(snow.step(0., mask, 2.), 0.);
+        }
+        assert_eq!(visual_snow_pair(0.625, 5), (25, 100, 0.5));
+        assert_eq!(visual_snow_pair(0.4, 0), (0, 0, 0.));
+        assert_eq!(visual_snow_pair(1., 1), (25, 25, 0.));
+        let mut snow = VisualSnow::default();
+        snow.step(0.125, 5, 0.);
+        let mid = snow.step(1., 5, 0.5);
+        assert!(mid > 0.25 && mid < 1.);
+        assert_eq!(snow.step(0.125, 5, 0.), mid);
+        assert_eq!(snow.step(0.125, 5, 2.), 0.25);
+    }
+
+    #[test]
+    fn discrete_manual_switch_and_zero_snow_independent_of_desktop() {
+        let rules = SeasonRules {
+            discrete: true,
+            modern: true,
+            snow_mask: 0,
+            has_winter: true,
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let mut sim = Simulation::default();
+        let spring = Scene {
+            mode: 2,
+            season: 2,
+            kind: 1,
+            ..Default::default()
+        };
+        sim.tick_for_rules(&spring, &cfg, None, 0., rules);
+        assert_eq!(&sim.params[4..8], &[0., 1., 0., 0.]);
+        let snow = Scene {
+            kind: 13,
+            ..spring.clone()
+        };
+        sim.tick_for_rules(&snow, &cfg, None, 0.1, rules);
+        assert_eq!(sim.scene_snow(), 0.);
+        assert_eq!(&sim.params[4..8], &[0., 0., 0., 1.]);
+        sim.tick_for_rules(&snow, &cfg, None, 2., rules);
+        assert!(sim.params[11] > 0.);
+        sim.tick_for_rules(&spring, &cfg, None, 0.1, rules);
+        assert_eq!(&sim.params[4..8], &[0., 1., 0., 0.]);
+        assert_eq!(spring.season, 2);
+        let no_winter = SeasonRules {
+            has_winter: false,
+            ..rules
+        };
+        let mut sim = Simulation::default();
+        sim.tick_for_rules(&snow, &cfg, None, 0., no_winter);
+        assert_eq!(&sim.params[4..8], &[0., 1., 0., 0.]);
+    }
+
+    #[test]
+    fn gradual_manual_season_change_preserves_previous_visible_frame() {
+        let rules = SeasonRules {
+            modern: true,
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let mut sim = Simulation::default();
+        let spring = Scene {
+            mode: 2,
+            season: 2,
+            kind: 1,
+            ..Default::default()
+        };
+        sim.tick_for_rules(&spring, &cfg, None, 0., rules);
+        let autumn = Scene {
+            season: 3,
+            ..spring
+        };
+        sim.tick_for_rules(&autumn, &cfg, None, 0., rules);
+        assert_eq!(&sim.params[4..8], &[0., 1., 0., 0.]);
+        sim.tick_for_rules(&autumn, &cfg, None, 0.9, rules);
+        assert!(sim.params[5] > 0. && sim.params[6] > 0.);
+        sim.tick_for_rules(&autumn, &cfg, None, 0.9, rules);
+        assert_eq!(&sim.params[4..8], &[0., 0., 1., 0.]);
+    }
+
+    #[test]
+    fn old_settings_have_no_implicit_workshop_ownership() {
+        let cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.workshop_owned.is_empty());
+        let mut cfg = cfg;
+        cfg.workshop_owned.insert("user-photo".to_owned());
+        cfg.workshop_preferences.insert(
+            "user-photo".to_owned(),
+            WallpaperPreferences {
+                no_tint: true,
+                sky: true,
+            },
+        );
+        let mut cfg: Config = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
+        assert!(cfg.workshop_owned.contains("user-photo"));
+        assert!(cfg.workshop_preferences["user-photo"].sky);
+        assert!(cfg.owns_workshop("USER-photo"));
+        assert!(cfg.workshop_effects("USER-PHOTO").unwrap().sky);
+        cfg.remember_workshop_effects(&Scene {
+            package: "USER-photo".into(),
+            ..Default::default()
+        });
+        assert_eq!(cfg.workshop_preferences.len(), 1);
+        assert_eq!(cfg.workshop_effects("user-photo"), Some(Default::default()));
+        cfg.forget_package("USER-PHOTO");
+        assert!(cfg.workshop_owned.is_empty() && cfg.workshop_preferences.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod workshop_transaction_tests {
+    use super::*;
+    #[test]
+    #[ignore = "Requires isolated LOCALAPPDATA; simulates interrupted writes without touching real settings"]
+    fn interrupted_workshop_transaction_recovers_old_or_committed_revision() {
+        let root = std::env::var_os("LOCALAPPDATA").expect("isolated root");
+        assert!(std::path::PathBuf::from(&root).ends_with("workshop-transaction-sandbox"));
+        assert!(installed().unwrap().is_empty());
+        let mut bmp = vec![0u8; 54 + 64 * 64 * 3];
+        let len = bmp.len() as u32;
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&len.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&64u32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&64u32.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        let id = "custom-journal-qa";
+        let old = crate::pack::build_custom_scene(id, "old", 1, &[(0, bmp.clone())], None).unwrap();
+        let new = crate::pack::build_custom_scene(id, "new", 2, &[(0, bmp)], None).unwrap();
+        let mut cfg = Config::default();
+        cfg.workshop_owned.insert(id.into());
+        cfg.common.package = id.into();
+        commit_workshop_package(id, &old, &cfg, None).unwrap();
+        assert!(commit_workshop_package(id, &new, &cfg, None).is_err());
+        assert!(commit_workshop_package(id, &new, &cfg, Some(workshop_revision(&new))).is_err());
+        assert_eq!(fs::read(find_scene_file(id).unwrap()).unwrap(), old);
+        let mut next = cfg.clone();
+        next.common.custom_sky = true;
+        let tx = WorkshopTransaction {
+            id: id.into(),
+            old: Some(workshop_revision(&old)),
+            new: workshop_revision(&new),
+            settings_before: workshop_file_revision(&path("settings.json")),
+            settings_after: workshop_revision(&serde_json::to_vec(&next).unwrap()),
+        };
+        let stage = || {
+            save("workshop-rollback.atmos.tmp", &old).unwrap();
+            save(
+                "workshop-transaction.json",
+                &serde_json::to_vec(&tx).unwrap(),
+            )
+            .unwrap();
+            save_scene(id, &new).unwrap();
+        };
+        stage();
+        let recovered = Config::load();
+        assert!(!recovered.common.custom_sky);
+        assert_eq!(fs::read(find_scene_file(id).unwrap()).unwrap(), old);
+        assert!(!path("workshop-transaction.json").exists());
+        stage();
+        next.store().unwrap();
+        let recovered = Config::load();
+        assert!(recovered.common.custom_sky);
+        assert_eq!(fs::read(find_scene_file(id).unwrap()).unwrap(), new);
+        assert!(!path("workshop-transaction.json").exists());
+        eprintln!("V7_WORKSHOP_TRANSACTION_PASS old_rollback=true committed_cleanup=true");
     }
 }

@@ -13,7 +13,11 @@ cbuffer Frame : register(b0) {
  float hasDepth,depthMix,hasDepthA,hasDepthB;
  float2 flashCenter;float depthNear,depthLog;
  float singleImage,customTint,customSky,imageAspect;
+ float modernScene,topSnow,cutBrightness,visualSnow;
+ float4 colorSlots[7];
+ float4 cellWeights[2];
 }
+#define customCrop cellWeights[1].w
 // Preserve the nine historical slots and particle atlas t9 for format 1/2 packs.
 Texture2D summer:register(t0),spring:register(t1),autumn:register(t2),winter:register(t3),
  white:register(t4),mist:register(t5),dark:register(t6),terrain:register(t7),sky:register(t8),atlas:register(t9);
@@ -27,6 +31,7 @@ Texture2D controls:register(t24);
 // Steady-state screen-resolution pre-composited background (10-bit RGB).
 Texture2D cachedBg:register(t25);
 Texture2D lunarMap:register(t26);
+Texture2D springCloud:register(t27),springEvening:register(t28),autumnCloud:register(t29),autumnEvening:register(t30);
 float4 previewPS(float4 pos:SV_Position):SV_Target {
  float4 cfg=controls.Load(int3(0,0,0));
  float r=cfg.a*255.;
@@ -50,8 +55,10 @@ float hash(float2 p){
  return frac((a.x+a.y)*a.z);
 }
 float skyWeight(float2 uv){
- if(singleImage>.5){
-  return customSky>.5?smoothstep(.62,.16,uv.y):0.;
+ if(customCrop>.5 && !hasSky){
+  float sy=min(1.,max(imageAspect,.1)/(size.x/size.y));
+  float y=(uv.y-.5)/max(sy,.00001)+.5;
+  return customSky>.5?smoothstep(.62,.16,y):0.;
  }
  float visible=0;
  if(hasSky){
@@ -59,7 +66,7 @@ float skyWeight(float2 uv){
   // Conservative intersection while the geometry transitions.
   [branch]if(hasSnowSky&&pack>0){
    float snowySky=snowSky.SampleLevel(s,uv,0).r;
-   visible=pack>=1?snowySky:min(visible,snowySky);
+   visible=pack>=(modernScene>.5?topSnow:1.)?snowySky:min(visible,snowySky);
   }
  }else if(legacy)visible=1-terrain.SampleLevel(s,uv,0).r;
  return visible;
@@ -73,11 +80,11 @@ float digit(float2 p,float value){
 }
 
 float2 crop(float2 screen){
- float imgAspect=singleImage>.5?max(imageAspect,.1):(16./9.);
+ float imgAspect=customCrop>.5?max(imageAspect,.1):(16./9.);
  float aspect=size.x/size.y/imgAspect;
  float2 scale=min(1,float2(aspect,1/aspect));
  // Match Windows Fill: no overscan, centred horizontally, 1/3 top / 2/3 bottom vertically (centred for custom single images).
- float cy=singleImage>.5?.5:(1./3.);
+ float cy=customCrop>.5?.5:(1./3.);
  return float2(.5,cy)+(screen-float2(.5,cy))*scale;
 }
 float localSnow(float2 uv){
@@ -231,6 +238,7 @@ float3 richBackground(float2 uv){
   }
   c=authoredSnow(c,uv,cloud);
  }
+ if(customCrop>.5&&customTint<=.5)return saturate(c*exposure);
  float twilight=saturate((glow+gold*.35)*(1-night)*(1-cloud));
  float3 lightTint=morning?float3(1.06,1.01,.93):float3(1.075,.99,.91);
  return saturate(lerp(c,c*lightTint,twilight*.65)*exposure);
@@ -250,13 +258,85 @@ float3 singleImageBackground(float2 uv){
  c*=lerp(nightTint,warmTint,saturate(warmth*2.2)*(1.-night));
  return saturate(c*exposure);
 }
+// Slot indices are resolved on the CPU. Static cases work on SM5 without
+// relying on descriptor indexing, and avoid collisions with t22..t26.
+float3 slotImage(int n,float2 uv){
+ [branch]switch(n){
+ case 0:return summer.SampleLevel(s,uv,0).rgb;
+ case 1:return spring.SampleLevel(s,uv,0).rgb;
+ case 2:return autumn.SampleLevel(s,uv,0).rgb;
+ case 3:return winter.SampleLevel(s,uv,0).rgb;
+ case 4:return white.SampleLevel(s,uv,0).rgb;
+ case 5:return mist.SampleLevel(s,uv,0).rgb;
+ case 6:return dark.SampleLevel(s,uv,0).rgb;
+ case 10:return thinSnow.SampleLevel(s,uv,0).rgb;
+ case 11:return mediumSnow.SampleLevel(s,uv,0).rgb;
+ case 12:return overcastSnow.SampleLevel(s,uv,0).rgb;
+ case 13:return nightSnow.SampleLevel(s,uv,0).rgb;
+ case 14:return thinOvercast.SampleLevel(s,uv,0).rgb;
+ case 15:return mediumOvercast.SampleLevel(s,uv,0).rgb;
+ case 16:return thinNight.SampleLevel(s,uv,0).rgb;
+ case 17:return mediumNight.SampleLevel(s,uv,0).rgb;
+ case 18:return overcastClear.SampleLevel(s,uv,0).rgb;
+ case 19:return winterCloud.SampleLevel(s,uv,0).rgb;
+ case 20:return winterNight.SampleLevel(s,uv,0).rgb;
+ case 22:return springCloud.SampleLevel(s,uv,0).rgb;
+ case 23:return springEvening.SampleLevel(s,uv,0).rgb;
+ case 24:return autumnCloud.SampleLevel(s,uv,0).rgb;
+ case 25:return autumnEvening.SampleLevel(s,uv,0).rgb;
+ default:return 0;
+ }
+}
+float3 sceneCell(float4 slots,float2 uv,float cloud,float fogMix){
+ int sun=(int)slots.x, cloudy=(int)slots.y, misty=(int)slots.z, evening=(int)slots.w;
+ if(night>=.999 && evening!=255)return slotImage(evening,uv);
+ float3 c=0;
+ [branch]if(cloud>=.999 && cloudy!=255)c=slotImage(cloudy,uv);
+ else{
+  c=slotImage(sun,uv);
+  [branch]if(cloud>.001){
+   if(cloudy!=255)c=lerp(c,slotImage(cloudy,uv),cloud);
+   else if(customTint>.5){
+    float gray=dot(c,float3(.213,.715,.072));
+    c=lerp(c,lerp(c,gray.xxx,.12)*(hasSky>.5?.86:.93),cloud);
+   }
+  }
+ }
+ [branch]if(fogMix>.001){
+  if(misty!=255)c=lerp(c,slotImage(misty,uv),fogMix);
+  else if(customTint>.5)c=lerp(c,lerp(dot(c,float3(.213,.715,.072)).xxx,c,.80)*.93+.04,fogMix*.55);
+ }
+ [branch]if(night>.001){
+  if(evening!=255)c=lerp(c,slotImage(evening,uv),night);
+  else if(customTint>.5){
+   float3 n=lerp(dot(c,float3(.213,.715,.072)).xxx,c,.80)*float3(.49,.53,.60);
+   c=lerp(c,n,night);
+  }
+ }
+ return c;
+}
+float3 modernBackground(float2 uv){
+ float cloud=authoredCloud(),f=kind==4?saturate(max(fog,mistAlpha)):0.;
+ float3 c=0;
+ [loop]for(int i=0;i<7;i++){
+  float w=cellWeights[i/4][i%4];
+  [branch]if(w>0.)c+=w*sceneCell(colorSlots[i],uv,cloud,f);
+ }
+ if(customTint>.5){
+  float twilight=saturate((glow+gold*.35)*(1-night)*(1-cloud));
+  c=lerp(c,c*(morning?float3(1.06,1.01,.93):float3(1.075,.99,.91)),twilight*.65);
+ }
+ return saturate(c*exposure);
+}
+
 float3 background(float2 screen){
 #ifdef ATMOSPHERE_CACHED_BG
  return cachedBg.SampleLevel(s,screen,0).rgb;
 #else
  float2 uv=crop(screen);
  float3 result=0;
- [branch]if(singleImage>.5)result=singleImageBackground(uv);
+ [branch]if(modernScene>.5)result=modernBackground(uv);
+ else if(singleImage>.5)result=singleImageBackground(uv);
  else if(richSnow)result=richBackground(uv);
  else result=legacyBackground(uv,screen);
  return result;
@@ -365,7 +445,7 @@ float cloudOpacity(float density,float threshold){
 }
 float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  // Canonical 16:9 camera ray keeps cloud proportions 1:1 across 16:9, 21:9 and portrait.
- float2 ndc=float2((uv.x-.5)*(16./9.),.59-uv.y);
+ float2 ndc=float2((uv.x-.5)*(customCrop>.5?imageAspect:16./9.),.59-uv.y);
  float horizonFade=smoothstep(-.01,.055,ndc.y);
  if(horizonFade<=.001)return c;
  float3 rd=normalize(float3(ndc.x,max(ndc.y,.012),1.45));
@@ -506,7 +586,7 @@ float skyTransmission(float2 screen,float2 uv){
   a*=smoothstep(1.,1.+1./lunarRadius(),d)*(1.-.86*fraction*exp(-d*.32));
  }
  if(cover<=.01||a<=0.)return a;
- float2 ndc=float2((uv.x-.5)*(16./9.),.59-uv.y);
+ float2 ndc=float2((uv.x-.5)*(customCrop>.5?imageAspect:16./9.),.59-uv.y);
  float3 rd=normalize(float3(ndc.x,max(ndc.y,.012),1.45));
  float dist=shellHit(rd.y,34.,1.);
  float2 flow=float2(drift*.0018,drift*.00035);
@@ -532,19 +612,19 @@ float3 air(float3 c,float2 screen){
  return lerp(base,c,visible);
 }
 float3 atmosphere(float3 c,float2 screen,float direct){
- bool singleNoTint=singleImage>.5&&customTint<=.5;
- if(singleNoTint&&customSky<=.5)return c;
+ bool singleNoTint=customCrop>.5&&customTint<=.5;
+ if(singleNoTint&&customSky<=.5&&!hasSky&&modernScene<=.5&&flash<=.001)return c;
  float warm=(glow+gold*.38)*direct;
  float twilight=saturate(warm+blue*(1.-covered));
  bool shadows=!singleNoTint&&cover>.01&&direct>.015&&night<.99;
  bool needsDistance=shadows||(!singleNoTint&&fog>.025)||flash>.001;
  [branch]if(twilight<=.001&&!needsDistance)return c;
  float2 uv=crop(screen);
- float2 pos=float2(uv.x*1.77778,uv.y);
+ float2 pos=float2(uv.x*(customCrop>.5?imageAspect:1.77778),uv.y);
  float sky=skyWeight(uv);
  float side=(morning?-.36:.36)*sqrt(saturate(1.-noon));
  float2 sun=float2(.5+side,.47-noon*.62);
- float2 ds=(uv-sun)*float2(1.77778,1.);
+ float2 ds=(uv-sun)*float2(customCrop>.5?imageAspect:1.77778,1.);
  [branch]if(twilight>.001&&(!singleNoTint||sky>.001)){
   float h2=(uv.y-.49)*(uv.y-.49);
   float low=exp(-sqrt(h2+.00045)*4.6);
@@ -624,7 +704,7 @@ float4 ps(float4 pos:SV_Position):SV_Target{
  }
  if(length(p-float2(.36*sin(t),.16))<.032)c=float3(1,.38,.09);
  }
- return float4(c,1);
+ return float4(c*cutBrightness,1);
 }
 struct Sprite {float4 rect;float4 meta;};
 cbuffer Batch : register(b1) {Sprite sprites[2048];}
@@ -656,7 +736,7 @@ float depthVisibility(Texture2D<float> map,float2 uv,float particleDepth){
  }
  return lerp(lerp(values.x,values.y,f.x),lerp(values.z,values.w,f.x),f.y);
 }
-float4 spritePS(Vertex v):SV_Target{
+float4 spriteColor(Vertex v){
  float2 q=v.q;
  float tile=v.meta.y,a=v.meta.z,k=v.meta.w,r=length(q);
  float2 screen=v.pos.xy/size;
@@ -851,3 +931,5 @@ float4 spritePS(Vertex v):SV_Target{
  paint*=lerp(float3(.73,.70,.73),float3(1.07,1.03,.96),foldLight)*(1.-.48*night);
  return float4(paint,a*shape);
 }
+
+float4 spritePS(Vertex v):SV_Target{float4 c=spriteColor(v);c.rgb*=cutBrightness;return c;}

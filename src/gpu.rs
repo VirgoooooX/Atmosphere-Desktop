@@ -22,6 +22,7 @@ pub struct SceneMeta {
     pub location: Option<City>,
     pub freeze_policy: Option<Policy>,
     pub frozen_water: bool,
+    pub rules: crate::model::SeasonRules,
 }
 impl SceneMeta {
     pub fn new(data: &[u8], manifest: &pack::Manifest, frozen_water: bool) -> Self {
@@ -36,6 +37,7 @@ impl SceneMeta {
                 .or_else(|| pack::default_location(&manifest.id)),
             freeze_policy: manifest.freeze_policy(),
             frozen_water,
+            rules: scene_rules(manifest),
         }
     }
 }
@@ -56,6 +58,8 @@ struct LayerPool {
     resident: bool,
     pending_layers: u32,
     pending_depths: u8,
+    failed_parts: u32,
+    retries: [Option<(std::time::Instant, u8)>; pack::PARTS + 4],
 }
 
 impl Default for LayerPool {
@@ -76,6 +80,8 @@ impl Default for LayerPool {
             resident: false,
             pending_layers: 0,
             pending_depths: 0,
+            failed_parts: 0,
+            retries: [None; pack::PARTS + 4],
         }
     }
 }
@@ -85,6 +91,8 @@ pub struct Layers {
     legacy: bool,
     rich_snow: bool,
     pub single_image: bool,
+    pub rules: crate::model::SeasonRules,
+    modern: bool,
     image_aspect: f32,
     pool: Rc<RefCell<LayerPool>>,
     exposure: f32,
@@ -105,6 +113,8 @@ impl Default for Layers {
             legacy: false,
             rich_snow: false,
             single_image: false,
+            rules: Default::default(),
+            modern: false,
             image_aspect: 16. / 9.,
             pool: Rc::new(RefCell::new(LayerPool::default())),
             exposure: 0.,
@@ -129,6 +139,7 @@ impl Layers {
             location: self.location.clone(),
             freeze_policy: self.freeze_policy,
             frozen_water: self.frozen_water,
+            rules: self.rules,
         }
     }
     // Rebuilt/parked screens retain only identity, never old device resources.
@@ -139,6 +150,7 @@ impl Layers {
         self.freeze_policy = meta.freeze_policy;
         self.supports_frozen = meta.freeze_policy.is_some();
         self.frozen_water = meta.frozen_water;
+        self.rules = meta.rules;
     }
     pub fn pool_id(&self) -> usize {
         self.pool.borrow().id
@@ -166,7 +178,6 @@ impl Layers {
             pool.backing = Some(Arc::new(updated));
         }
     }
-    #[cfg(test)]
     pub fn resident_layers_mask(&self) -> u32 {
         let pool = self.pool.borrow();
         let mut mask = 0u32;
@@ -177,12 +188,29 @@ impl Layers {
         }
         mask
     }
+    pub fn resident_depths_mask(&self) -> u8 {
+        let pool = self.pool.borrow();
+        let mut mask = 0;
+        for i in 0..4 {
+            if pool.depths[i].is_some() && pool.depth_views[i].is_some() {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
     pub fn available_layers(&self) -> u32 {
         self.pool.borrow().available_layers
     }
-    fn pending_masks(&self) -> (u32, u8) {
+    fn blocked_parts(&self, now: std::time::Instant) -> u32 {
         let pool = self.pool.borrow();
-        (pool.pending_layers, pool.pending_depths)
+        let mut blocked =
+            pool.failed_parts | pool.pending_layers | ((pool.pending_depths as u32) << pack::PARTS);
+        for (i, retry) in pool.retries.iter().enumerate() {
+            if retry.is_some_and(|(until, _)| now < until) {
+                blocked |= 1 << i;
+            }
+        }
+        blocked
     }
     fn mark_pending(&self, layers: u32, depths: u8) {
         let mut pool = self.pool.borrow_mut();
@@ -191,11 +219,37 @@ impl Layers {
     }
     pub fn finish_pending(&self, part: &crate::scene_loader::StreamPart) {
         use crate::scene_loader::StreamPart;
+        let index = match part {
+            StreamPart::Layer { index, .. } => *index,
+            StreamPart::Depth { anchor, .. } => pack::PARTS + *anchor,
+        };
+        self.finish_stream(index, 0, None);
+    }
+    fn finish_stream(&self, index: usize, abandoned: u32, retry: Option<(std::time::Instant, u8)>) {
         let mut pool = self.pool.borrow_mut();
-        match part {
-            StreamPart::Layer { index, .. } => pool.pending_layers &= !(1 << index),
-            StreamPart::Depth { anchor, .. } => pool.pending_depths &= !(1 << anchor),
-        }
+        pool.retries[index] = retry;
+        let all = (1u32 << index) | abandoned;
+        let layer_mask = (1u32 << pack::PARTS) - 1;
+        pool.pending_layers &= !(all & layer_mask);
+        pool.pending_depths &= !((all >> pack::PARTS) as u8);
+    }
+    // Only the next frame still needing the slot will resubmit it. Never
+    // sleep on the shared decoder, or delay another monitor's cold layers.
+    pub fn defer_stream(&self, index: usize, abandoned: u32, now: std::time::Instant) -> bool {
+        let attempt = self.pool.borrow().retries[index].map_or(0, |(_, count)| count);
+        let Some(&ms) = [150, 500, 1500, 3000].get(attempt as usize) else {
+            return false;
+        };
+        self.finish_stream(
+            index,
+            abandoned,
+            Some((now + std::time::Duration::from_millis(ms), attempt + 1)),
+        );
+        true
+    }
+    pub fn reject_stream(&self, index: usize, abandoned: u32) {
+        self.finish_stream(index, abandoned, None);
+        self.pool.borrow_mut().failed_parts |= 1 << index;
     }
     pub fn depth_at(&self, index: usize) -> Option<Arc<crate::depth::DepthMap>> {
         self.pool.borrow().depths.get(index).and_then(Clone::clone)
@@ -415,22 +469,212 @@ fn humidity_alone_does_not_require_a_fog_mask() {
     assert_ne!(mask(&p) & (1 << pack::SKY), 0);
 }
 
-pub fn required_depths_for_params(
-    params: &[f32; 32],
-    multi_depth: bool,
-    available_depths: u8,
-) -> u8 {
-    let Some((a, b, mix)) = pack::depth_anchor_mix(params[11], multi_depth) else {
-        return 0;
+// The resolved colour cells, coverage masks and depth pair are one source of
+// truth for prefetch, initial load, LRU and drawing. Logical slots never
+// overlap D3D depth/overlay/background registers.
+#[derive(Clone, Copy, Debug)]
+struct ColorCell {
+    slots: [u8; 4], // sunny, overcast, mist, night; 255 = procedural fallback
+    weight: f32,
+}
+impl Default for ColorCell {
+    fn default() -> Self {
+        Self {
+            slots: [255; 4],
+            weight: 0.,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, Default)]
+struct FramePlan {
+    colors: u32,
+    masks: u32,
+    depth: Option<(usize, usize, f32)>,
+    cells: [ColorCell; 7],
+    snow: f32,
+    top_snow: f32,
+    modern: bool,
+}
+fn snow_slots(mask: u32) -> u8 {
+    u8::from(mask & (1 << 10) != 0)
+        | (u8::from(mask & (1 << 11) != 0) << 1)
+        | (u8::from(mask & (1 << 4) != 0) << 2)
+}
+fn scene_rules(m: &pack::Manifest) -> crate::model::SeasonRules {
+    if m.format != 7 {
+        return Default::default();
+    }
+    let mask = m.slot_mask();
+    crate::model::SeasonRules {
+        modern: true,
+        discrete: m
+            .seasons
+            .is_some_and(|s| s.mode == pack::SeasonMode::Discrete),
+        schedule: m.seasons.map_or([301, 601, 901, 1201], |s| s.schedule),
+        snow_mask: snow_slots(mask),
+        has_winter: mask & (1 << 3) != 0,
+    }
+}
+const V7_CELL_SPECS: [[usize; 4]; 7] = [
+    [0, 18, 5, 6],
+    [1, 22, 255, 23],
+    [2, 24, 255, 25],
+    [3, 19, 255, 20],
+    [10, 14, 255, 16],
+    [11, 15, 255, 17],
+    [4, 12, 255, 13],
+];
+pub(crate) fn v7_base_source(mask: u32, season: usize) -> usize {
+    if season < 4 && mask & (1 << season) != 0 {
+        season
+    } else {
+        0
+    }
+}
+pub(crate) fn v7_cell_sources(mask: u32, base: usize) -> [Option<usize>; 3] {
+    let Some(spec) = V7_CELL_SPECS.iter().find(|spec| spec[0] == base) else {
+        return [None; 3];
     };
-    let mut mask = 0u8;
-    if available_depths & (1 << a) != 0 {
-        mask |= 1 << a;
+    [spec[1], spec[2], spec[3]].map(|i| (i < pack::PARTS && mask & (1 << i) != 0).then_some(i))
+}
+fn v7_cells(params: &[f32; 32], available: u32, snow: f32) -> FramePlan {
+    let mut plan = FramePlan {
+        modern: true,
+        snow,
+        ..Default::default()
+    };
+    let sm = snow_slots(available);
+    let top = if sm & 4 != 0 {
+        1.
+    } else if sm & 2 != 0 {
+        0.5
+    } else if sm & 1 != 0 {
+        0.25
+    } else {
+        0.
+    };
+    plan.top_snow = top;
+    plan.snow = snow.clamp(0., top);
+    // Rust chooses the actual picture; the shader only grades and samples it.
+    let pair = pack::depth_anchor_mix_sparse(plan.snow, (sm << 1) | 1).unwrap_or((0, 0, 0.));
+    plan.depth = Some(pair);
+    let (a, b, mix) = pair;
+    let mut base_weight = 0.;
+    let mut snow_weights = [0.; 4];
+    snow_weights[a] += 1. - mix;
+    snow_weights[b] += mix;
+    base_weight += snow_weights[0];
+    let y = params[5].clamp(0., 1.);
+    let z = params[6].clamp(0., 1.);
+    let w = params[7].clamp(0., 1.);
+    // The historic y/z/w order is successive lerp. Derive equivalent weights
+    // for new scenes, then fold aliases before the shader is invoked.
+    let seasonal = [
+        (1. - w) * (1. - y) * (1. - z),
+        y * (1. - z),
+        z,
+        w * (1. - y) * (1. - z),
+    ];
+    let mut weights = [0f32; 7];
+    for (i, x) in seasonal.into_iter().enumerate() {
+        let k = v7_base_source(available, i);
+        weights[k] += x * base_weight;
     }
-    if a != b && mix > 0. && available_depths & (1 << b) != 0 {
-        mask |= 1 << b;
+    weights[4..7].copy_from_slice(&snow_weights[1..4]);
+    let cloud = params[0]
+        .max(smoothstep(0.10, 0.50, params[9]))
+        .clamp(0., 1.);
+    let fog = if params[12] == 4. {
+        params[29].max(params[9]).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let night = params[8];
+    for (i, weight) in weights.into_iter().enumerate() {
+        if weight <= 0. {
+            continue;
+        }
+        let base = V7_CELL_SPECS[i][0];
+        let [cloud_slot, mist_slot, night_slot] = v7_cell_sources(available, base);
+        let slots = [
+            base as u8,
+            cloud_slot.map_or(255, |i| i as u8),
+            mist_slot.map_or(255, |i| i as u8),
+            night_slot.map_or(255, |i| i as u8),
+        ];
+        assert_ne!(slots[0], 255, "valid v7 must supply its actual sunny cell");
+        plan.cells[i] = ColorCell { slots, weight };
+        if night >= 0.999 && slots[3] != 255 {
+            plan.colors |= 1 << slots[3];
+            continue;
+        }
+        if cloud >= 0.999 && slots[1] != 255 {
+            plan.colors |= 1 << slots[1];
+        } else {
+            plan.colors |= 1 << slots[0];
+            if cloud > 0.001 && slots[1] != 255 {
+                plan.colors |= 1 << slots[1];
+            }
+        }
+        if fog > 0.001 && slots[2] != 255 {
+            plan.colors |= 1 << slots[2];
+        }
+        if night > 0.001 && slots[3] != 255 {
+            plan.colors |= 1 << slots[3];
+        }
     }
-    mask
+    // A real sky mask is never replaced by simulated sky. Only request the
+    // second mask while the actual visual snow amount is above zero.
+    plan.masks = available & (1 << pack::SKY);
+    if plan.snow > 0. {
+        plan.masks |= available & (1 << pack::SNOW_SKY);
+    }
+    plan
+}
+fn resolve_plan(
+    params: &[f32; 32],
+    rich: bool,
+    legacy: bool,
+    frozen: bool,
+    v7: bool,
+    single: bool,
+    avail: u32,
+    depths: u8,
+    multi: bool,
+    visual_snow: f32,
+) -> FramePlan {
+    if v7 && !single {
+        return v7_cells(params, avail, visual_snow);
+    }
+    if single {
+        // A one-photo scene has no seasonal source other than clear. Keep it
+        // unless the exact background cache is alive, never pin all colours.
+        return FramePlan {
+            colors: avail & 1,
+            ..Default::default()
+        };
+    }
+    let (colors, masks) =
+        required_layers_for_params(params, rich, legacy, frozen, avail, depths != 0);
+    FramePlan {
+        colors,
+        masks,
+        depth: pack::depth_anchor_mix(params[11], multi),
+        snow: params[11],
+        top_snow: 1.,
+        ..Default::default()
+    }
+}
+impl FramePlan {
+    fn depths(&self, available: u8) -> u8 {
+        self.depth.map_or(0, |(a, b, mix)| {
+            let mut mask = (1 << a) & available;
+            if a != b && mix > 0. {
+                mask |= (1 << b) & available;
+            }
+            mask
+        })
+    }
 }
 
 pub fn needs_atlas(params: &[f32; 32], has_glass_drops: bool) -> bool {
@@ -448,21 +692,24 @@ pub fn initial_masks_for_scene(
     available_layers: u32,
     available_depths: u8,
 ) -> (u32, u8) {
-    if format == pack::CUSTOM_SINGLE_FORMAT {
-        return (available_layers & 1, 0);
-    }
     let mut sim = crate::model::Simulation::default();
-    sim.tick_for(scene, cfg, meta.location.as_ref(), 0.);
-    let (color, masks) = required_layers_for_params(
+    sim.tick_for_rules(scene, cfg, meta.location.as_ref(), 0., meta.rules);
+    let v7 = format == 7;
+    let single = v7 && available_layers == 1 && available_depths == 0;
+    let plan = resolve_plan(
         &sim.params,
         (3..=6).contains(&format),
         format == 1,
         meta.frozen_water,
+        v7,
+        single,
         available_layers,
-        available_depths != 0,
+        available_depths,
+        (5..=6).contains(&format),
+        sim.scene_snow(),
     );
-    let mut depths =
-        required_depths_for_params(&sim.params, (5..=6).contains(&format), available_depths);
+    let (color, masks) = (plan.colors, plan.masks);
+    let mut depths = plan.depths(available_depths);
     // Keep clear anchor 0 when available so scene calibration and clear depth tests are ready.
     if available_depths & 1 != 0 {
         depths |= 1;
@@ -501,6 +748,11 @@ pub fn prepare_depth_masked(data: &[u8], m: &pack::Manifest, mask: u8) -> DepthM
             continue;
         }
         maps[i] = entry.and_then(|(blob, crc)| crate::depth::DepthMap::parse(blob, crc).ok());
+    }
+    if m.format == 7 {
+        for map in maps.iter_mut().flatten() {
+            map.crop_centered = true;
+        }
     }
     let first = maps.iter().position(Option::is_some);
     let mut out: DepthMaps = [None, None, None, None];
@@ -546,6 +798,9 @@ impl SceneUpload {
         self.meta = meta.clone();
     }
     pub fn bind_backing(&mut self, backing: Arc<pack::SceneBacking>) {
+        if self.format == 7 && backing.width > 0 && backing.height > 0 {
+            self.image_aspect = backing.width as f32 / backing.height as f32;
+        }
         self.backing = Some(backing);
     }
     pub unsafe fn layer(
@@ -574,6 +829,13 @@ impl SceneUpload {
     ) -> std::result::Result<Layers, String> {
         let mut depth_views: [Option<ID3D11ShaderResourceView>; 4] = [None, None, None, None];
         for i in 0..4 {
+            if self.meta.rules.modern
+                && let Some(map) = maps[i].as_mut()
+            {
+                if !map.crop_centered {
+                    Arc::make_mut(map).crop_centered = true;
+                }
+            }
             if let Some(map) = maps[i].as_deref() {
                 depth_views[i] = r.upload_depth_texture(map).ok().flatten();
                 if depth_views[i].is_none() {
@@ -640,10 +902,12 @@ impl SceneUpload {
             resident: true,
             pending_layers: 0,
             pending_depths: 0,
+            failed_parts: 0,
+            retries: [None; pack::PARTS + 4],
         }));
         Ok(Layers {
             depth: clear_depth,
-            multi_depth: (5..=6).contains(&self.format),
+            multi_depth: (5..=7).contains(&self.format),
             scene_id: self.meta.scene_id,
             location: self.meta.location,
             freeze_policy: self.meta.freeze_policy,
@@ -652,7 +916,9 @@ impl SceneUpload {
             pool,
             legacy: self.format == 1,
             rich_snow: (3..=6).contains(&self.format),
-            single_image: self.format == pack::CUSTOM_SINGLE_FORMAT,
+            single_image: self.format == 7 && available_layers == 1 && available_depths == 0,
+            rules: self.meta.rules,
+            modern: self.format == 7,
             image_aspect: self.image_aspect,
             exposure: self.exposure,
             name: self.name,
@@ -662,7 +928,7 @@ impl SceneUpload {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
-struct BgKey([u32; 22]);
+struct BgKey([u32; 24]);
 
 struct BgCache {
     key: BgKey,
@@ -712,6 +978,12 @@ pub struct Renderer {
     pub size: [f32; 2],
     custom_tint: bool,
     custom_sky: bool,
+    visual_snow: Option<f32>,
+    cut: crate::scene_runtime::CutTransition,
+    cut_source: (usize, u32),
+    cut_brightness: f32,
+    shown_frame: Option<([f32; 32], f32, u8)>,
+    pending_keep: (u32, u8),
     #[cfg(test)]
     pub qa_spatial_override: Option<bool>,
     #[cfg(test)]
@@ -773,7 +1045,7 @@ impl Renderer {
         )?;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 224,
+                ByteWidth: 384,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
                 ..Default::default()
             },
@@ -927,6 +1199,12 @@ impl Renderer {
             viewport: [width as _, height as _],
             custom_tint: true,
             custom_sky: false,
+            visual_snow: None,
+            cut: Default::default(),
+            cut_source: (0, 0),
+            cut_brightness: 1.,
+            shown_frame: None,
+            pending_keep: (0, 0),
             #[cfg(test)]
             qa_spatial_override: None,
             #[cfg(test)]
@@ -960,7 +1238,7 @@ impl Renderer {
             gpu.bg_cache = None;
             gpu.bg_stable_frames = 0;
             unsafe {
-                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 27]));
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 31]));
             }
         }
     }
@@ -1029,6 +1307,12 @@ impl Renderer {
             size: [width as _, height as _],
             custom_tint: self.custom_tint,
             custom_sky: self.custom_sky,
+            visual_snow: self.visual_snow,
+            cut: Default::default(),
+            cut_source: (0, 0),
+            cut_brightness: 1.,
+            shown_frame: None,
+            pending_keep: (0, 0),
             #[cfg(test)]
             qa_spatial_override: self.qa_spatial_override,
             #[cfg(test)]
@@ -1410,7 +1694,11 @@ impl Renderer {
             if layer_mask & (1u32 << i) == 0 {
                 continue;
             }
-            let (w, h, mut p) = pack::decode_for_format(m.format, b, i == pack::FIELD)?;
+            let (w, h, mut p) = pack::decode_for_format(
+                m.format,
+                b,
+                i == pack::FIELD || (m.format == 7 && matches!(i, pack::SKY | pack::SNOW_SKY)),
+            )?;
             on_layer(i, w, h, &p);
             prepare_pixels(i, m.format, w, h, &mut p);
             building.layer(self, i, w, h, &p)?;
@@ -1431,7 +1719,7 @@ impl Renderer {
         if let Some(gpu) = &mut self.pipeline {
             gpu.bg_cache = None;
             gpu.bg_stable_frames = 0;
-            gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 27]));
+            gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 31]));
         }
         // Detach this renderer's Rc<LayerPool> without clobbering any sibling
         // monitor or preview still sharing the pool. When the last holder
@@ -1453,12 +1741,111 @@ impl Renderer {
         self.custom_sky = sky;
     }
 
+    /// Prepare the actual next image. For a discrete base change only begin
+    /// dimming after all target inputs are ready; until then keep the last
+    /// submitted scene intact. Same resolved pictures do not flash.
+    pub fn prepare_frame(
+        &mut self,
+        params: [f32; 32],
+        snow: f32,
+        dt: f32,
+        streamer: &crate::scene_loader::LayerStreamer,
+    ) -> Option<[f32; 32]> {
+        if self.cut_source != self.layers.source_key {
+            self.cut_source = self.layers.source_key;
+            self.cut = Default::default();
+            self.shown_frame = None;
+            self.cut_brightness = 1.;
+            self.pending_keep = (0, 0);
+        }
+        self.visual_snow = self.layers.modern.then_some(snow);
+        let ready = !self.request_missing(&params, streamer);
+        if !self.layers.rules.discrete || !self.layers.modern {
+            self.cut_brightness = 1.;
+            self.pending_keep = (0, 0);
+            return ready.then_some(params);
+        }
+        let (target, plan) = {
+            let pool = self.layers.pool.borrow();
+            let base = (0..4)
+                .max_by(|&a, &b| params[4 + a].total_cmp(&params[4 + b]))
+                .unwrap_or(0);
+            let target = v7_base_source(pool.available_layers, base) as u8;
+            let plan = resolve_plan(
+                &params,
+                false,
+                false,
+                false,
+                true,
+                self.layers.single_image,
+                pool.available_layers,
+                pool.available_depths,
+                true,
+                snow,
+            );
+            let mut target = target;
+            // When both images are completely snow covered the underlying
+            // season is invisible. A calendar/manual change then cannot
+            // trigger a pointless cut of the identical snow background.
+            if plan.modern
+                && plan.cells[..4].iter().all(|c| c.weight == 0.)
+                && let Some((shown, old_snow, shown_key)) = self.shown_frame
+            {
+                let old = resolve_plan(
+                    &shown,
+                    false,
+                    false,
+                    false,
+                    true,
+                    self.layers.single_image,
+                    pool.available_layers,
+                    pool.available_depths,
+                    true,
+                    old_snow,
+                );
+                if old.cells[..4].iter().all(|c| c.weight == 0.) {
+                    target = shown_key;
+                }
+            }
+            (target, plan)
+        };
+        self.pending_keep = if ready && self.shown_frame.is_none() {
+            (0, 0)
+        } else {
+            (
+                plan.colors | plan.masks,
+                plan.depths(self.layers.pool.borrow().available_depths),
+            )
+        };
+        let cut = self.cut.step(target, ready, dt);
+        self.cut_brightness = cut.brightness;
+        if cut.shown == cut.target && ready {
+            self.shown_frame = Some((params, snow, cut.shown));
+            if !cut.active {
+                self.pending_keep = (0, 0);
+            }
+            return Some(params);
+        }
+        // During fade or retarget use the previously complete inputs. When
+        // missing (e.g. a new effect option invalidated a cached background),
+        // retain the actual swap-chain image and ask for those resources too.
+        let (shown, old_snow, _) = self.shown_frame?;
+        self.visual_snow = Some(old_snow);
+        if self.request_missing(&shown, streamer) {
+            None
+        } else {
+            Some(shown)
+        }
+    }
+
     pub fn is_frame_static(&self) -> bool {
         // Only on a settled clear day (checked by StaticState) may the
         // daylight motes and faint humidity wisps hold their current pose.
         self.weather.batch.iter().all(|s| s[5] == -8.)
             && !self.weather.icons.visible()
             && self.last_flash <= 0.004
+            && self.cut_brightness >= 0.999
+            && self.pending_keep == (0, 0)
     }
 
     pub fn has_glass_drops(&self) -> bool {
@@ -1479,7 +1866,9 @@ impl Renderer {
             | (((avail & (1 << pack::SKY) != 0) as u32) << 4)
             | ((self.layers.single_image as u32) << 5)
             | ((self.custom_tint as u32) << 6)
-            | ((self.custom_sky as u32) << 7);
+            | ((self.custom_sky as u32) << 7)
+            | ((self.layers.modern as u32) << 8)
+            | ((self.layers.rules.modern as u32) << 9);
         BgKey([
             w,
             h,
@@ -1517,6 +1906,8 @@ impl Renderer {
             } else {
                 params[27].to_bits() ^ params[25].to_bits().rotate_left(11)
             },
+            self.visual_snow.unwrap_or(params[11]).to_bits(),
+            self.layers.image_aspect.to_bits(),
         ])
     }
 
@@ -1556,14 +1947,19 @@ impl Renderer {
         if pool.backing.is_none() {
             return (0, 0);
         }
-        let (color_need, mask_need) = required_layers_for_params(
+        let plan = resolve_plan(
             params,
             self.layers.rich_snow,
             self.layers.legacy,
             self.layers.frozen_water,
+            self.layers.modern,
+            self.layers.single_image,
             pool.available_layers,
-            self.layers.any_depth(),
+            pool.available_depths,
+            self.layers.multi_depth,
+            self.visual_snow.unwrap_or(params[11]),
         );
+        let (color_need, mask_need) = (plan.colors, plan.masks);
         let bg_key = self.compute_bg_key(params);
         let need_layers = if self.bg_cache_ready(&bg_key) {
             mask_need
@@ -1576,8 +1972,7 @@ impl Renderer {
                 resident_layers |= 1u32 << i;
             }
         }
-        let need_depths =
-            required_depths_for_params(params, self.layers.multi_depth, pool.available_depths);
+        let need_depths = plan.depths(pool.available_depths);
         let mut resident_depths = 0u8;
         for i in 0..4 {
             if pool.depths[i].is_some() && pool.depth_views[i].is_some() {
@@ -1603,24 +1998,52 @@ impl Renderer {
             return (0, 0, false);
         }
         let pool = self.layers.pool.borrow();
-        let (color_need, mask_need) = required_layers_for_params(
+        let plan = resolve_plan(
             params,
             self.layers.rich_snow,
             self.layers.legacy,
             self.layers.frozen_water,
+            self.layers.modern,
+            self.layers.single_image,
             pool.available_layers,
-            self.layers.any_depth(),
+            pool.available_depths,
+            self.layers.multi_depth,
+            self.visual_snow.unwrap_or(params[11]),
         );
+        let (color_need, mask_need) = (plan.colors, plan.masks);
         let bg_key = self.compute_bg_key(params);
         let layers = if self.bg_cache_ready(&bg_key) {
             mask_need
         } else {
             color_need | mask_need
         };
-        let depths =
-            required_depths_for_params(params, self.layers.multi_depth, pool.available_depths);
+        let depths = plan.depths(pool.available_depths);
         let atlas = needs_atlas(params, self.has_glass_drops());
-        (layers, depths, atlas)
+        let (mut sl, mut sd) = (0, 0);
+        if self.layers.rules.discrete
+            && (self.pending_keep != (0, 0) || self.cut_brightness < 0.999)
+            && let Some((shown, snow, _)) = self.shown_frame
+        {
+            let previous = resolve_plan(
+                &shown,
+                self.layers.rich_snow,
+                self.layers.legacy,
+                self.layers.frozen_water,
+                self.layers.modern,
+                self.layers.single_image,
+                pool.available_layers,
+                pool.available_depths,
+                self.layers.multi_depth,
+                snow,
+            );
+            sl = previous.colors | previous.masks;
+            sd = previous.depths(pool.available_depths);
+        }
+        (
+            layers | sl | self.pending_keep.0,
+            depths | sd | self.pending_keep.1,
+            atlas,
+        )
     }
 
     pub fn request_missing(
@@ -1632,8 +2055,11 @@ impl Renderer {
         if layers == 0 && depths == 0 {
             return false;
         }
-        let (pl, pd) = self.layers.pending_masks();
-        let (layers, depths) = (layers & !pl, depths & !pd);
+        let blocked = self.layers.blocked_parts(std::time::Instant::now());
+        let (layers, depths) = (
+            layers & !blocked,
+            depths & !((blocked >> pack::PARTS) as u8),
+        );
         if (layers != 0 || depths != 0)
             && let Some(backing) = self.layers.backing()
         {
@@ -1682,6 +2108,7 @@ impl Renderer {
                 }
             }
             StreamPart::Depth { anchor, mut map } => {
+                map.crop_centered = self.layers.rules.modern;
                 if let Some(reference) = self.layers.pool.borrow().depths.iter().flatten().next() {
                     if !map.same_calibration(reference) {
                         return Err("深度图相机参数不一致".into());
@@ -1783,7 +2210,7 @@ impl Renderer {
         }
         if evicted {
             if let Some(gpu) = &self.pipeline {
-                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 27]));
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 31]));
             }
             self.trim();
         }
@@ -2029,20 +2456,25 @@ impl Renderer {
             let pool = self.layers.pool.borrow();
             (pool.available_layers, pool.available_depths)
         };
-        let (color_need, mask_need) = required_layers_for_params(
+        let plan = resolve_plan(
             &params,
             self.layers.rich_snow,
             self.layers.legacy,
             self.layers.frozen_water,
+            self.layers.modern,
+            self.layers.single_image,
             avail_layers,
-            self.layers.any_depth(),
+            avail_depths,
+            self.layers.multi_depth,
+            self.visual_snow.unwrap_or(params[11]),
         );
+        let (color_need, mask_need) = (plan.colors, plan.masks);
         #[cfg(test)]
         let depth_allowed = self.depth_enabled;
         #[cfg(not(test))]
         let depth_allowed = true;
         let need_depths = if depth_allowed {
-            required_depths_for_params(&params, self.layers.multi_depth, avail_depths)
+            plan.depths(avail_depths)
         } else {
             0
         };
@@ -2054,7 +2486,7 @@ impl Renderer {
         #[cfg(test)]
         self.ensure_resident_sync(&params);
 
-        let selection = pack::depth_anchor_mix(params[11], self.layers.multi_depth);
+        let selection = plan.depth;
         #[cfg(test)]
         let selection = selection.filter(|_| self.depth_enabled);
         let (a, b, mix) = selection.unwrap_or((0, 0, 0.));
@@ -2111,20 +2543,35 @@ impl Renderer {
             };
         }
 
-        let mut frame = [0f32; 56];
+        let mut frame = [0f32; 96];
         frame[44] = enable_depth as u8 as f32;
         frame[45] = mix;
         frame[46] = has_a as u8 as f32;
         frame[47] = has_b as u8 as f32;
-        frame[52] = self.layers.single_image as u8 as f32;
+        frame[52] = (self.layers.modern || self.layers.single_image) as u8 as f32;
         frame[53] = self.custom_tint as u8 as f32;
         frame[54] = self.custom_sky as u8 as f32;
         frame[55] = self.layers.image_aspect;
+        frame[56] = plan.modern as u8 as f32;
+        frame[57] = plan.top_snow;
+        frame[58] = self.cut_brightness;
+        frame[59] = plan.snow;
+        for (i, c) in plan.cells.iter().enumerate() {
+            for j in 0..4 {
+                frame[60 + i * 4 + j] = c.slots[j] as f32;
+            }
+            frame[88 + i] = c.weight;
+        }
+        // Separate v7 outer crop policy from selected inner format5 shader.
+        frame[95] = (self.layers.rules.modern || self.layers.modern) as u8 as f32;
         frame[39] = params[0]; // diffuse overcast light
         frame[40] = params[1]; // wet-weather exposure
         params[..2].copy_from_slice(&self.size);
         params[3] = self.layers.exposure;
         frame[..32].copy_from_slice(&params);
+        if plan.modern {
+            frame[11] = plan.snow;
+        }
         frame[32..36].copy_from_slice(&self.weather.update_with_anchor_depth(
             &params,
             self.viewport,
@@ -2197,7 +2644,8 @@ impl Renderer {
         frame[43] = has_snow_sky as u8 as f32;
 
         // Legacy fully blended frames have no inactive color image to skip.
-        let full_mix = !self.layers.rich_snow && params[5..=9].iter().all(|&w| w != 0.);
+        let full_mix =
+            !self.layers.modern && !self.layers.rich_snow && params[5..=9].iter().all(|&w| w != 0.);
         let want_bg_cache =
             !full_mix && self.should_use_bg_cache(color_need, has_glass) && timing.is_none();
 
@@ -2277,7 +2725,8 @@ impl Renderer {
                 }
                 if let Some(cache) = &mut gpu.bg_cache {
                     gpu.ctx.PSSetShaderResources(25, Some(&[None]));
-                    gpu.ctx.PSSetShaderResources(0, Some(&bind_views));
+                    gpu.ctx.PSSetShaderResources(0, Some(&bind_views[..22]));
+                    gpu.ctx.PSSetShaderResources(27, Some(&bind_views[22..]));
                     gpu.ctx
                         .UpdateSubresource(&gpu.constants, 0, None, frame.as_ptr().cast(), 0, 0);
                     gpu.ctx
@@ -2311,7 +2760,8 @@ impl Renderer {
             MaxDepth: 1.,
             ..Default::default()
         }]));
-        gpu.ctx.PSSetShaderResources(0, Some(&bind_views));
+        gpu.ctx.PSSetShaderResources(0, Some(&bind_views[..22]));
+        gpu.ctx.PSSetShaderResources(27, Some(&bind_views[22..]));
         gpu.ctx.PSSetShaderResources(22, Some(&[view_a, view_b]));
         gpu.ctx
             .PSSetShaderResources(26, Some(std::slice::from_ref(&gpu.lunar)));
@@ -2449,7 +2899,7 @@ impl Drop for Pipeline {
         unsafe {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 27]));
+                .PSSetShaderResources(0, Some(&[const { None }; 31]));
         }
     }
 }
@@ -2459,12 +2909,13 @@ unsafe fn sample_background(r: &Renderer, srv: ID3D11ShaderResourceView) -> Vec<
     let [w, h] = r.size;
     // Render pure background via bgPS (no weather particles) 1:1 on a 16:9 viewport.
     let gpu = r.pipeline.as_ref().unwrap();
-    let mut frame = [0f32; 56];
+    let mut frame = [0f32; 96];
     frame[0] = w as f32;
     frame[1] = h as f32;
     frame[3] = 1.0; // exposure
     frame[4] = 1.0; // pure summer
     frame[42] = 1.0; // richSnow
+    frame[58] = 1.0; // no cut
     gpu.ctx
         .OMSetRenderTargets(Some(std::slice::from_ref(&gpu.target)), None);
     gpu.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -3255,7 +3706,7 @@ fn rendered_formal_depth_particles() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 24]));
+                .PSSetShaderResources(0, Some(&[const { None }; 31]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -3269,7 +3720,7 @@ fn rendered_formal_depth_particles() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 24]));
+                .PSSetShaderResources(0, Some(&[const { None }; 31]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(&legacy_format4, |_, _, _, _| {}).unwrap();
@@ -3499,15 +3950,13 @@ fn rendered_real_snow_anchor_presets() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 24]));
+                .PSSetShaderResources(0, Some(&[const { None }; 31]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r
                 .prepare_layers(&pack::legacy_lighthouse_format4(), |_, _, _, _| {})
                 .unwrap();
-            assert!(
-                !r.layers.multi_depth && (1..4).all(|i| r.layers.depth_view_at(i).is_none())
-            );
+            assert!(!r.layers.multi_depth && (1..4).all(|i| r.layers.depth_view_at(i).is_none()));
             let mut sim = Simulation::default();
             sim.tick(&Scene::preset(16), &cfg, 0.);
             r.draw(sim.params, false).unwrap();
@@ -3516,13 +3965,11 @@ fn rendered_real_snow_anchor_presets() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 24]));
+                .PSSetShaderResources(0, Some(&[const { None }; 31]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
-            assert!(
-                !r.layers.any_depth() && (1..4).all(|i| r.layers.depth_view_at(i).is_none())
-            );
+            assert!(!r.layers.any_depth() && (1..4).all(|i| r.layers.depth_view_at(i).is_none()));
             // The 2D mountain has twelve authored winter backgrounds but no geometry.
             let mut frames = std::collections::HashSet::new();
             for light in ["day", "cloud", "night"] {
@@ -3552,7 +3999,7 @@ fn rendered_real_snow_anchor_presets() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 24]));
+                .PSSetShaderResources(0, Some(&[const { None }; 31]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(&package, |_, _, _, _| {}).unwrap();
@@ -3831,7 +4278,7 @@ fn rendered_ambient_sky_and_ripple() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 24]));
+                .PSSetShaderResources(0, Some(&[const { None }; 31]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -5153,5 +5600,993 @@ fn actual_format6_ice_particles_and_original_pixels() {
                 }
             }
         }
+    }
+}
+
+// R01: a single photograph is the actual background of every preset, even after
+// the normal LRU deadline; do not treat a black photograph as an error.
+#[test]
+#[ignore = "real hidden D3D11 regression: all 20 presets and a black photograph"]
+fn v7_single_image_eviction_20_presets() {
+    use crate::model::{Config, Scene, Simulation};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            128,
+            72,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let mut r = Renderer::new(hwnd, 128, 72).unwrap();
+        let cfg = Config::default();
+        let mut failures = Vec::new();
+        for rgb in [[153, 102, 51], [0, 0, 0]] {
+            let size = 54u32 + 64 * 64 * 3;
+            let mut bmp = vec![0u8; size as usize];
+            bmp[0..2].copy_from_slice(b"BM");
+            bmp[2..6].copy_from_slice(&size.to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bmp[18..22].copy_from_slice(&64i32.to_le_bytes());
+            bmp[22..26].copy_from_slice(&64i32.to_le_bytes());
+            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+            for px in bmp[54..].chunks_exact_mut(3) {
+                px.copy_from_slice(&[rgb[2], rgb[1], rgb[0]]);
+            }
+            let bytes: Arc<[u8]> = pack::build_custom_single_image("custom-r01", "R01", &bmp)
+                .unwrap()
+                .into();
+            for preset in 0..20 {
+                let sc = Scene::preset(preset);
+                let mut sim = Simulation::default();
+                sim.tick(&sc, &cfg, 0.);
+                let mut p = sim.params;
+                // isolate real source colour; keep actual preset seasonal coefficients
+                // that triggered the stale layer calculation.
+                p[0..4].fill(0.);
+                p[8..].fill(0.);
+                p[22] = -1.;
+                r.layers = r
+                    .prepare_layers_masked(
+                        &bytes,
+                        pack::BackingData::Owned(bytes.clone()),
+                        false,
+                        1,
+                        0,
+                        |_, _, _, _| {},
+                    )
+                    .unwrap();
+                r.reset_weather_for_scene();
+                r.set_custom_options(false, false);
+                r.draw(p, false).unwrap();
+                let before = r.capture_rgba8().unwrap();
+                // Actual tick progression, no artificial last_used adjustment.
+                for _ in 0..181 {
+                    r.draw(p, false).unwrap();
+                }
+                let (l, d, a) = r.active_keep_masks(&p);
+                r.evict_cold(l, d, a, 180);
+                r.draw(p, false).unwrap();
+                let after = r.capture_rgba8().unwrap();
+                if l & 1 == 0 || before != after {
+                    failures.push((rgb, preset, l));
+                    println!(
+                        "R01 failure colour={rgb:?} preset={preset} keep={l:#x} before={:?} after={:?}",
+                        &before[..4],
+                        &after[..4]
+                    );
+                }
+            }
+        }
+        drop(r);
+        DestroyWindow(hwnd);
+        assert!(failures.is_empty(), "R01 failed presets: {failures:?}");
+    }
+}
+
+// R14: freeze actual old-pack pixels with the production background shader,
+// for both ordinary/ultrawide output, without particle RNG or cached precision.
+#[test]
+#[ignore = "four official packages, actual D3D11 pixels (private local fixture)"]
+fn v7_legacy_background_snapshot() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let output = std::path::PathBuf::from(
+        std::env::var_os("ATMOS_V7_SNAPSHOTS").expect("snapshot output directory"),
+    );
+    std::fs::create_dir_all(&output).unwrap();
+    let palace = std::fs::read("assets/scenes/forbidden-city-corner-tower.atmos").unwrap();
+    for (name, bytes, frozen) in [
+        ("mountain", pack::BUILTIN, false),
+        ("lighthouse", pack::LIGHTHOUSE, false),
+        ("meadow", pack::ALPINE_MEADOW, false),
+        ("palace", &palace[..], false),
+        ("palace-ice", &palace[..], true),
+    ] {
+        for (width, height) in [(960u32, 540u32), (3440u32, 1440u32)] {
+            unsafe {
+                let hwnd = CreateWindowExW(
+                    0,
+                    windows_sys::core::w!("STATIC"),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    width as i32,
+                    height as i32,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                );
+                assert!(!hwnd.is_null());
+                let mut r = Renderer::new(hwnd, width, height).unwrap();
+                let source: Arc<[u8]> = Arc::from(bytes);
+                // Minimal load; actual draw test path asks for every later
+                // colour and depth through the same resource resolution.
+                r.layers = r
+                    .prepare_layers_masked(
+                        bytes,
+                        pack::BackingData::Owned(source),
+                        frozen,
+                        1,
+                        1,
+                        |_, _, _, _| {},
+                    )
+                    .unwrap();
+                for i in 0..10 {
+                    let mut p = [0f32; 32];
+                    p[4] = 1.;
+                    p[22] = -1.;
+                    match i {
+                        1 => {
+                            p[0] = 0.8;
+                        }
+                        2 => {
+                            p[9] = 0.6;
+                            p[12] = 4.;
+                            p[29] = 0.6;
+                        }
+                        3 => {
+                            p[8] = 1.;
+                        }
+                        4 => {
+                            p[5] = 0.73;
+                            p[7] = 0.37;
+                            p[0] = 0.4;
+                            p[8] = 0.23;
+                        }
+                        5 => {
+                            p[6] = 0.54;
+                            p[8] = 0.72;
+                        }
+                        6 => {
+                            p[7] = 1.;
+                            p[11] = 0.25;
+                        }
+                        7 => {
+                            p[7] = 1.;
+                            p[11] = 0.50;
+                            p[0] = 0.85;
+                        }
+                        8 => {
+                            p[7] = 1.;
+                            p[11] = 0.63;
+                            p[8] = 0.54;
+                        }
+                        9 => {
+                            p[7] = 1.;
+                            p[11] = 1.;
+                            p[8] = 0.8;
+                        }
+                        _ => {}
+                    }
+                    // Timed path disables background caching (the same production
+                    // direct resources/constants are bound); then draw pure bgPS.
+                    r.draw_timed(p, false).unwrap();
+                    let gpu = r.pipeline.as_ref().unwrap();
+                    gpu.ctx.VSSetShader(&gpu.vs, None);
+                    gpu.ctx.PSSetShader(&gpu.bg_ps, None);
+                    gpu.ctx.OMSetBlendState(None, None, u32::MAX);
+                    gpu.ctx.Draw(3, 0);
+                    let rgba = r.capture_rgba8().unwrap();
+                    let path = output.join(format!("{name}-{width}x{height}-{i}.rgba"));
+                    std::fs::write(path, &rgba).unwrap();
+                    println!(
+                        "{name} {width}x{height} frame={i} crc={:08x}",
+                        crc32fast::hash(&rgba)
+                    );
+                }
+                drop(r);
+                DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
+#[test]
+fn v7_stream_retries_are_bounded_and_shared_per_slot() {
+    let layers = Layers::default();
+    let peer = layers.clone();
+    let now = std::time::Instant::now();
+    let slot = 1 << 23;
+    let depth = 1 << (pack::PARTS + 1);
+    for i in 0..4 {
+        layers.mark_pending(slot, 2);
+        assert!(layers.defer_stream(23, depth, now));
+        assert_eq!(peer.blocked_parts(now), slot, "retry {i}");
+        assert_eq!(
+            peer.blocked_parts(now + std::time::Duration::from_secs(4)),
+            0
+        );
+    }
+    assert!(!peer.defer_stream(23, 0, now));
+    peer.reject_stream(23, 0);
+    assert_eq!(
+        layers.blocked_parts(now + std::time::Duration::from_secs(60)),
+        slot
+    );
+    assert!(layers.defer_stream(pack::PARTS + 1, 0, now));
+    assert_eq!(layers.blocked_parts(now), slot | depth);
+}
+
+#[test]
+fn v7_frame_plan_sparse_fallback_and_snow_are_exact() {
+    // No season-specific night may fall back to a different physical scene.
+    let mut p = [0.; 32];
+    p[5] = 1.;
+    p[8] = 1.;
+    let v = v7_cells(&p, (1 << 0) | (1 << 1) | (1 << 6), 0.);
+    assert_eq!(v.colors, 1 << 1);
+    let v = v7_cells(&p, (1 << 0) | (1 << 1) | (1 << 6) | (1 << 23), 0.);
+    assert_eq!(v.colors, 1 << 23);
+    let v = v7_cells(&p, (1 << 0) | (1 << 6), 0.);
+    assert_eq!(v.colors, 1 << 6);
+    for mask in 0..8u8 {
+        let avail = 1
+            | (if mask & 1 != 0 { 1 << 10 } else { 0 })
+            | (if mask & 2 != 0 { 1 << 11 } else { 0 })
+            | (if mask & 4 != 0 { 1 << 4 } else { 0 });
+        for step in 0..101 {
+            let mut p = [0.; 32];
+            p[7] = 1.;
+            let plan = v7_cells(&p, avail, step as f32 / 100.);
+            assert_eq!(plan.colors & !avail, 0);
+            assert_ne!(plan.colors, 0);
+            assert!((plan.cells.iter().map(|c| c.weight).sum::<f32>() - 1.).abs() < 0.00001);
+            let (a, b, m) = plan.depth.unwrap();
+            for (i, w) in [(a, 1. - m), (b, m)] {
+                if w > 0. && i != 0 {
+                    assert_ne!(mask & (1 << (i - 1)), 0);
+                }
+            }
+        }
+    }
+    let plan = v7_cells(
+        &p,
+        (1 << 0) | (1 << 1) | (1 << 8) | (1 << 21) | (1 << 10) | (1 << 4),
+        0.625,
+    );
+    assert_eq!(plan.depth, Some((1, 3, 0.5)));
+    assert_eq!(plan.colors, (1 << 10) | (1 << 4));
+    assert_eq!(plan.masks, (1 << 8) | (1 << 21));
+}
+
+#[test]
+#[ignore = "actual D3D11 sparse v7 at landscape, ultrawide and portrait aspect"]
+fn v7_real_sparse_shader_layers_and_cache() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    fn rgba(c: [u8; 4]) -> Vec<u8> {
+        let px = c.repeat(96 * 64);
+        let mut out = vec![];
+        image_webp::WebPEncoder::new(&mut out)
+            .encode(&px, 96, 64, image_webp::ColorType::Rgba8)
+            .unwrap();
+        out
+    }
+    let layers = vec![
+        (0, rgba([120, 85, 42, 255])),
+        (1, rgba([23, 190, 62, 255])),
+        (6, rgba([5, 17, 75, 255])),
+        (23, rgba([130, 50, 90, 255])),
+        (10, rgba([164, 160, 152, 255])),
+        (4, rgba([232, 233, 240, 255])),
+    ];
+    let bytes: Arc<[u8]> =
+        pack::build_custom_scene("custom-frame-v7", "Sparse v7", 1, &layers, None)
+            .unwrap()
+            .into();
+    unsafe {
+        for (w, h) in [(1920u32, 1080u32), (3440, 1440), (216, 384)] {
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                w as i32,
+                h as i32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let mut r = Renderer::new(hwnd, w, h).unwrap();
+            let mut p = [0.; 32];
+            p[5] = 1.;
+            p[8] = 1.;
+            p[22] = -1.;
+            r.layers = r
+                .prepare_layers_masked(
+                    &bytes,
+                    pack::BackingData::Owned(bytes.clone()),
+                    false,
+                    1 << 23,
+                    0,
+                    |_, _, _, _| {},
+                )
+                .unwrap();
+            r.set_custom_options(false, false);
+            assert_eq!(r.layers.resident_layers_mask(), 1 << 23);
+            r.draw(p, false).unwrap();
+            let cap = r.capture_rgba8().unwrap();
+            let i = ((h / 2 * w + w / 2) * 4) as usize;
+            for (v, t) in cap[i..i + 3].iter().zip([130u8, 50, 90]) {
+                assert!(
+                    v.abs_diff(t) <= 2,
+                    "authored spring night not sampled: {v} {t}"
+                );
+            }
+            // clear shared night must not replace independent spring sunny.
+            p[8] = 0.;
+            r.draw(p, false).unwrap();
+            let cap = r.capture_rgba8().unwrap();
+            assert!(cap[i + 1] > 170 && cap[i] < 40);
+            p[5] = 0.;
+            p[7] = 1.;
+            p[11] = 0.625;
+            r.draw(p, false).unwrap();
+            let cap = r.capture_rgba8().unwrap();
+            for (v, t) in cap[i..i + 3].iter().zip([198u8, 196, 196]) {
+                assert!(
+                    v.abs_diff(t) <= 3,
+                    "sparse snow 25/100 mix mismatch {v} {t}"
+                );
+            }
+            assert_eq!(r.layers.image_aspect, 96. / 64.);
+            let (l, d, a) = r.active_keep_masks(&p);
+            assert_eq!(l & (1 << 11), 0);
+            r.evict_cold(l, d, a, 0);
+            r.draw(p, false).unwrap();
+            assert_eq!(r.capture_rgba8().unwrap(), cap);
+            drop(r);
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+#[test]
+#[ignore = "local real v7 frozen and sparse depth fixtures constructed from exact existing assets"]
+fn v7_actual_metric_depth_frozen_and_sparse() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let frozen =
+        std::fs::read(std::env::var_os("ATMOS_V7_FROZEN_FIXTURE").expect("local fixture")).unwrap();
+    let sparse =
+        std::fs::read(std::env::var_os("ATMOS_V7_SPARSE_FIXTURE").expect("local fixture")).unwrap();
+    let (m, _) = pack::parse(&frozen).unwrap();
+    assert_eq!(m.format, 7);
+    assert!(m.freeze_policy().is_some());
+    assert!(
+        m.seasons
+            .is_some_and(|s| s.mode == pack::SeasonMode::Discrete)
+    );
+    let maps = pack::depth_attachments(&frozen, &m);
+    assert!(maps.iter().all(Option::is_some));
+    let (m, _) = pack::parse(&sparse).unwrap();
+    let a = pack::depth_attachments(&sparse, &m);
+    assert!(a[0].is_some() && a[1].is_some() && a[2].is_none() && a[3].is_some());
+    unsafe {
+        let w = 3440;
+        let h = 1440;
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            w,
+            h,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let mut r = Renderer::new(hwnd, w as u32, h as u32).unwrap();
+        let mut counts = vec![];
+        for ice in [false, true] {
+            let src: Arc<[u8]> = Arc::from(&frozen[..]);
+            r.layers = r
+                .prepare_layers_masked(
+                    &frozen,
+                    pack::BackingData::Owned(src),
+                    ice,
+                    (1 << 3) | (1 << 19) | (1 << 20),
+                    1,
+                    |_, _, _, _| {},
+                )
+                .unwrap();
+            let map = r.layers.depth_at(0).unwrap();
+            assert!(map.crop_centered);
+            assert_eq!(r.layers.frozen_water, ice);
+            let actual = map
+                .semantic
+                .iter()
+                .filter(|&&n| n == crate::depth::WATER)
+                .count();
+            counts.push(actual);
+            let vp = [w as f32, h as f32];
+            let uv = map.screen_uv([0., 0.], vp);
+            assert!((uv[1] - (0.5 - (16. / 9.) / (w as f32 / h as f32) * 0.5)).abs() < 1e-5);
+            let pos = map.uv_screen(uv, vp);
+            assert!(pos[1].abs() < 0.01);
+            let mut p = [0.; 32];
+            p[7] = 1.;
+            p[22] = -1.;
+            p[0] = 1.;
+            p[12] = 6.;
+            p[13] = 0.8;
+            // Draw true authored winter and actual water/solid geometry;
+            // GPU load must not fall back to another seasonal image.
+            r.draw(p, false).unwrap();
+            assert!(
+                r.capture_rgba8()
+                    .unwrap()
+                    .chunks_exact(4)
+                    .any(|v| v[0] != 0 || v[1] != 0 || v[2] != 0)
+            );
+        }
+        assert!(
+            counts[0] > counts[1] && counts[0] > 0,
+            "real liquid to solid coverage {counts:?}"
+        );
+        let src: Arc<[u8]> = Arc::from(&sparse[..]);
+        r.layers = r
+            .prepare_layers_masked(
+                &sparse,
+                pack::BackingData::Owned(src),
+                false,
+                1,
+                1,
+                |_, _, _, _| {},
+            )
+            .unwrap();
+        let mut p = [0.; 32];
+        p[7] = 1.;
+        p[11] = 0.625;
+        p[22] = -1.;
+        let available = r.layers.available_layers();
+        let plan = v7_cells(&p, available, 0.625);
+        assert_eq!(plan.depth, Some((1, 3, 0.5)));
+        assert_eq!(plan.depths(0b1011), 0b1010);
+        r.draw(p, false).unwrap();
+        assert!(
+            r.layers.depth_at(1).unwrap().crop_centered
+                && r.layers.depth_at(3).unwrap().crop_centered
+        );
+        assert!(r.layers.depth_at(2).is_none());
+        assert_eq!(r.layers.resident_layers_mask() & (1 << 11), 0);
+        assert_eq!(
+            pack::depth_contact_pair(1, 3, 0.5, true, false),
+            (None, None)
+        );
+        println!("v7 actual water classes, liquid/solid = {counts:?}; sparse actual 25/100 loaded");
+        drop(r);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+#[ignore = "real discrete target readiness and non-overlapping cut at D3D11 output"]
+fn v7_actual_discrete_cut_wait_and_retarget() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    fn image(rgb: [u8; 3]) -> Vec<u8> {
+        let mut bytes = vec![];
+        image_webp::WebPEncoder::new(&mut bytes)
+            .encode(&rgb.repeat(64 * 64), 64, 64, image_webp::ColorType::Rgb8)
+            .unwrap();
+        bytes
+    }
+    let bytes: Arc<[u8]> = pack::build_custom_scene(
+        "qa-cut-v7",
+        "Cut QA",
+        1,
+        &[(0, image([200, 40, 20])), (1, image([20, 200, 40]))],
+        Some(pack::Seasons {
+            mode: pack::SeasonMode::Discrete,
+            schedule: [301, 601, 901, 1201],
+        }),
+    )
+    .unwrap()
+    .into();
+    unsafe {
+        let (w, h) = (160u32, 90u32);
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let mut r = Renderer::new(hwnd, w, h).unwrap();
+        r.layers = r
+            .prepare_layers_masked(
+                &bytes,
+                pack::BackingData::Owned(bytes.clone()),
+                false,
+                1,
+                0,
+                |_, _, _, _| {},
+            )
+            .unwrap();
+        r.set_custom_options(false, false);
+        let streamer = crate::scene_loader::LayerStreamer::new();
+        let mut old = [0.; 32];
+        old[4] = 1.;
+        old[22] = -1.;
+        let mut spring = old;
+        spring[4] = 0.;
+        spring[5] = 1.;
+        let mut autumn = old;
+        autumn[4] = 0.;
+        autumn[6] = 1.;
+        let center = |r: &Renderer| -> [u8; 3] {
+            r.capture_rgba8().unwrap()[((w * (h / 2) + w / 2) * 4) as usize..][..3]
+                .try_into()
+                .unwrap()
+        };
+        let first = r.prepare_frame(old, 0., 0., &streamer).unwrap();
+        r.draw(first, false).unwrap();
+        let red = center(&r);
+        assert!(red[0] > 180 && r.cut_brightness == 1.);
+        // Autumn is absent: same actual main image and no fade.
+        let alias = r.prepare_frame(autumn, 0., 0.05, &streamer).unwrap();
+        r.draw(alias, false).unwrap();
+        assert_eq!(center(&r), red);
+        assert_eq!(r.cut_brightness, 1.);
+        // Reproduce a temporarily locked .atmos file while streaming spring.
+        let path = std::env::temp_dir().join(format!("atmos-cut-{}.atmos", std::process::id()));
+        std::io::Write::write_all(&mut std::fs::File::create_new(&path).unwrap(), &bytes).unwrap();
+        r.layers.rebind_backing_file(&path);
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert_eq!(r.prepare_frame(spring, 0., 0.05, &streamer), Some(autumn));
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(ev) = streamer.poll() {
+                assert!(ev.retryable && ev.part.is_err());
+                assert!(
+                    r.layers
+                        .defer_stream(ev.index, ev.abandoned, std::time::Instant::now())
+                );
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        drop(lock);
+        // Intentionally withhold worker upload; even dt=.15 cannot dim.
+        let pending = r.prepare_frame(spring, 0., 0.15, &streamer).unwrap();
+        r.draw(pending, false).unwrap();
+        assert_eq!(center(&r), red);
+        assert_eq!(r.cut_brightness, 1.);
+        let start = std::time::Instant::now();
+        loop {
+            assert_eq!(r.prepare_frame(spring, 0., 0.01, &streamer), Some(autumn));
+            if let Ok(ev) = streamer.poll() {
+                r.upload_part(ev.part.unwrap()).unwrap();
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::fs::remove_file(path).unwrap();
+        let mut actual = vec![];
+        for _ in 0..23 {
+            let p = r.prepare_frame(spring, 0., 1. / 60., &streamer).unwrap();
+            r.draw(p, false).unwrap();
+            let c = center(&r);
+            actual.push(c);
+            // Each sample belongs to one image (the shade changes, but never
+            // samples both a red physical season and a green one).
+            if c[0] > c[1] {
+                assert!(c[0] > c[1] * 2);
+            } else {
+                assert!(c[1] > c[0] * 2);
+            }
+        }
+        assert!(actual.first().unwrap()[0] > 100);
+        assert!(actual.last().unwrap()[1] > 180);
+        assert!(actual.iter().any(|c| c[0].max(c[1]) < 40));
+        assert_eq!(r.cut_brightness, 1.);
+        assert_eq!(r.layers.blocked_parts(std::time::Instant::now()), 0);
+        assert_eq!(r.pending_keep, (0, 0));
+        println!("actual cut RGB sequence {actual:?}");
+        drop(r);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+#[ignore = "real D3D11 custom-photo wet cache, cold eviction and effect toggle"]
+fn v7_custom_photo_cache_toggle_and_last_drop() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let mut webp = vec![];
+    image_webp::WebPEncoder::new(&mut webp)
+        .encode(
+            &[153u8, 102, 51].repeat(64 * 64),
+            64,
+            64,
+            image_webp::ColorType::Rgb8,
+        )
+        .unwrap();
+    let bytes: Arc<[u8]> = pack::build_custom_scene("qa-wet-v7", "Wet QA", 1, &[(0, webp)], None)
+        .unwrap()
+        .into();
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            640,
+            360,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let mut r = Renderer::new(hwnd, 640, 360).unwrap();
+        r.layers = r
+            .prepare_layers_masked(
+                &bytes,
+                pack::BackingData::Owned(bytes.clone()),
+                false,
+                1,
+                0,
+                |_, _, _, _| {},
+            )
+            .unwrap();
+        r.set_custom_options(false, false);
+        let streamer = crate::scene_loader::LayerStreamer::new();
+        let mut p = [0.; 32];
+        p[5] = 1.;
+        p[15] = 0.1;
+        p[22] = -1.;
+        let wait = |r: &mut Renderer, p: &[f32; 32]| {
+            let start = std::time::Instant::now();
+            while r.request_missing(p, &streamer) {
+                if let Ok(ev) = streamer.poll() {
+                    r.upload_part(ev.part.unwrap()).unwrap();
+                }
+                assert!(start.elapsed().as_secs() < 10);
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        };
+        wait(&mut r, &p);
+        for i in 0..12 {
+            p[2] = i as f32 / 60.;
+            r.draw(p, false).unwrap();
+        }
+        assert!(r.has_glass_drops() && r.bg_cache_ready(&r.compute_bg_key(&p)));
+        let (l, d, a) = r.active_keep_masks(&p);
+        r.evict_cold(l, d, a, 2);
+        assert_eq!(r.layers.resident_layers_mask() & 1, 0);
+        let held = r.capture_rgba8().unwrap();
+        // Production order: options first, then residency check. Never draw
+        // the new invalidated cache until the real source is ready.
+        r.set_custom_options(true, true);
+        assert!(r.request_missing(&p, &streamer));
+        assert_eq!(r.capture_rgba8().unwrap(), held);
+        wait(&mut r, &p);
+        r.draw(p, false).unwrap();
+        assert!(
+            r.capture_rgba8()
+                .unwrap()
+                .chunks_exact(4)
+                .any(|px| px[0] > 120)
+        );
+        // Warm the new cache then evict the source again and let the last
+        // droplet vanish, exercising the one-frame retained cache path.
+        r.set_custom_options(false, false);
+        wait(&mut r, &p);
+        for i in 0..12 {
+            p[2] += 1. / 60.;
+            r.draw(p, false).unwrap();
+            if i == 11 {
+                assert!(r.bg_cache_ready(&r.compute_bg_key(&p)));
+            }
+        }
+        let (l, d, a) = r.active_keep_masks(&p);
+        r.evict_cold(l, d, a, 2);
+        assert_eq!(r.layers.resident_layers_mask() & 1, 0);
+        p[15] = 0.05;
+        p[2] += 1. / 60.;
+        assert_eq!(r.missing_for(&p), (0, 0));
+        r.draw(p, false).unwrap();
+        let last = r.capture_rgba8().unwrap();
+        wait(&mut r, &p);
+        r.draw(p, false).unwrap();
+        let final_pixels = r.capture_rgba8().unwrap();
+        assert!(rgb_error(&last, &final_pixels).0 > 40.);
+        assert!(final_pixels.chunks_exact(4).all(|px| px[0] >= 145));
+        drop(r);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+#[ignore = "actual v7 async worker and GPU first-frame timings for 1/4/near-limit 4K layers"]
+fn v7_import_first_frame_measurement() {
+    use crate::model::{Config, Scene, Simulation};
+    use crate::scene_loader::{Event, Request, Source, Worker};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let (_, parts) = pack::parse(pack::ALPINE_MEADOW).unwrap();
+    let one = vec![(0, parts[0].to_vec())];
+    let four = [0, 1, 2, 3]
+        .into_iter()
+        .map(|i| (i, parts[i].to_vec()))
+        .collect::<Vec<_>>();
+    let mut large = vec![];
+    let mut total = 0usize;
+    for (i, src) in [
+        (0, 0),
+        (1, 1),
+        (2, 2),
+        (3, 3),
+        (4, 4),
+        (5, 5),
+        (6, 6),
+        (10, 10),
+        (11, 11),
+        (12, 12),
+        (13, 13),
+        (14, 14),
+        (15, 15),
+        (16, 16),
+        (17, 17),
+        (18, 18),
+        (19, 19),
+        (20, 20),
+        (22, 1),
+        (23, 1),
+        (24, 2),
+        (25, 2),
+        (8, 8),
+        (21, 21),
+    ] {
+        // This is a size/latency stress fixture, not a new authored scene:
+        // reuse the largest existing 4K colour payload to approach 64 MiB.
+        let src = if i == 8 || i == 21 { src } else { 2 };
+        if total + parts[src].len() < 64 * 1024 * 1024 - 4096 {
+            total += parts[src].len();
+            large.push((i, parts[src].to_vec()));
+        }
+    }
+    assert!(
+        total > 50 * 1024 * 1024,
+        "actual near-limit fixture {total}"
+    );
+    for (name, layers) in [("one", one), ("four", four), ("near-limit", large)] {
+        let bytes: Arc<[u8]> = pack::build_custom_scene("qa-v7-perf", "QA 4K", 1, &layers, None)
+            .unwrap()
+            .into();
+        let count = layers.len();
+        let bytes_len = bytes.len();
+        drop(layers);
+        unsafe {
+            let hwnd = CreateWindowExW(
+                0,
+                windows_sys::core::w!("STATIC"),
+                std::ptr::null(),
+                WS_POPUP,
+                0,
+                0,
+                1920,
+                1080,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let mut r = Renderer::new(hwnd, 1920, 1080).unwrap();
+            let cfg = Config::default();
+            let scene = Scene::preset(5);
+            let worker = Worker::new();
+            let clock = Instant::now();
+            let session = worker.start(Request::ExactFor {
+                source: Source::imported(bytes),
+                scene: Box::new(scene.clone()),
+                cfg: Box::new(cfg.clone()),
+                extra: Vec::new(),
+            });
+            let mut upload = None;
+            let mut slots = 0;
+            let mut max_ms = 0f64;
+            let mut begin_s = 0.;
+            loop {
+                let event = match session.poll() {
+                    Ok(e) => e,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        assert!(clock.elapsed().as_secs() < 120);
+                        continue;
+                    }
+                    Err(e) => panic!("{e}"),
+                };
+                let now = Instant::now();
+                match event {
+                    Event::Begin {
+                        format,
+                        exposure,
+                        name,
+                        source,
+                        backing,
+                    } => {
+                        begin_s = clock.elapsed().as_secs_f64();
+                        let mut u = SceneUpload::new(format, exposure, name);
+                        u.bind_meta(source.meta().unwrap());
+                        u.bind_backing(backing);
+                        upload = Some(u);
+                    }
+                    Event::Layer {
+                        index,
+                        w,
+                        h,
+                        pixels,
+                    } => {
+                        upload
+                            .as_mut()
+                            .unwrap()
+                            .layer(&r, index, w, h, &pixels)
+                            .unwrap();
+                        slots += 1;
+                        max_ms = max_ms.max(now.elapsed().as_secs_f64() * 1000.);
+                    }
+                    Event::Done { depth, .. } => {
+                        r.layers = upload.take().unwrap().finish(&r, depth).unwrap();
+                        max_ms = max_ms.max(now.elapsed().as_secs_f64() * 1000.);
+                        break;
+                    }
+                    Event::Failed(e) => panic!("real import {name}: {e}"),
+                }
+            }
+            let mut sim = Simulation::default();
+            sim.tick_for_rules(&scene, &cfg, r.layers.location.as_ref(), 0., r.layers.rules);
+            let mut p = sim.params;
+            p[22] = -1.;
+            r.draw(p, false).unwrap();
+            let first = r.capture_rgba8().unwrap();
+            assert!(first.iter().any(|&x| x != 0));
+            println!(
+                "V7_IMPORT name={name} declared={count} bytes={bytes_len} gpu_initial_layers={slots} validated_to_begin_s={begin_s:.4} first_frame_s={:.4} max_upload_submit_ms={max_ms:.3}",
+                clock.elapsed().as_secs_f64()
+            );
+            assert!(
+                slots <= 2,
+                "summer initial load should not permanently preload all layers"
+            );
+            drop(r);
+            DestroyWindow(hwnd);
+        }
+    }
+}
+
+#[test]
+#[ignore = "actual hidden v7 scene resource park/device release/wake, no system lock manipulation"]
+fn v7_actual_custom_park_wake_same_pixels() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let mut webp = vec![];
+    image_webp::WebPEncoder::new(&mut webp)
+        .encode(
+            &[171u8, 87, 119].repeat(64 * 64),
+            64,
+            64,
+            image_webp::ColorType::Rgb8,
+        )
+        .unwrap();
+    let bytes: Arc<[u8]> = pack::build_custom_scene("qa-wake-v7", "Wake QA", 1, &[(0, webp)], None)
+        .unwrap()
+        .into();
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            640,
+            360,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        );
+        assert!(!hwnd.is_null());
+        let mut r = Renderer::new(hwnd, 640, 360).unwrap();
+        r.layers = r
+            .prepare_layers_masked(
+                &bytes,
+                pack::BackingData::Owned(bytes.clone()),
+                false,
+                1,
+                0,
+                |_, _, _, _| {},
+            )
+            .unwrap();
+        let mut p = [0.; 32];
+        p[5] = 1.;
+        p[22] = -1.;
+        r.set_custom_options(false, false);
+        r.draw(p, false).unwrap();
+        let before = r.capture_rgba8().unwrap();
+        let key = r.layers.source_key;
+        r.park_scene();
+        assert!(!r.scene_resident());
+        assert_eq!(r.capture_rgba8().unwrap(), before);
+        assert!(r.sleep(hwnd));
+        assert_eq!(r.device_key(), 0);
+        assert_eq!(r.still.as_ref().unwrap().rgba(), before);
+        let start = std::time::Instant::now();
+        r.wake(hwnd, None).unwrap();
+        r.layers = r
+            .prepare_layers_masked(
+                &bytes,
+                pack::BackingData::Owned(bytes.clone()),
+                false,
+                1,
+                0,
+                |_, _, _, _| {},
+            )
+            .unwrap();
+        assert_eq!(r.layers.source_key, key);
+        r.draw(p, false).unwrap();
+        assert_eq!(r.capture_rgba8().unwrap(), before);
+        println!(
+            "V7_PARK_WAKE_PASS resume_ms={:.3}",
+            start.elapsed().as_secs_f64() * 1000.
+        );
+        drop(r);
+        DestroyWindow(hwnd);
     }
 }

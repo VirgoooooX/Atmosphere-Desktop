@@ -9,6 +9,7 @@ import {
   DialogSurface,
   DialogTitle,
   Menu,
+  MenuButton,
   MenuDivider,
   MenuItem,
   MenuList,
@@ -35,6 +36,7 @@ import {
   FullScreenMaximize16Regular,
   Heart16Filled,
   Heart16Regular,
+  Image16Regular,
   Info16Regular,
   MoreHorizontal16Regular,
   Pause16Regular,
@@ -166,8 +168,9 @@ function useHorizontalShelf(
 
   useEffect(() => {
     syncArrows();
+    const raf = requestAnimationFrame(syncArrows);
     const el = trackRef.current;
-    if (!el) return;
+    if (!el) return () => cancelAnimationFrame(raf);
     const ro = new ResizeObserver(syncArrows);
     ro.observe(el);
     const onScroll = () => syncArrows();
@@ -187,6 +190,7 @@ function useHorizontalShelf(
     el.addEventListener('scroll', onScroll, { passive: true });
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => {
+      cancelAnimationFrame(raf);
       ro.disconnect();
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('wheel', onWheel);
@@ -241,6 +245,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
   const [dateDraft, setDateDraft] = useState<string>(state.scene.date ?? '');
   const [detailScene, setDetailScene] = useState<LibraryEntry | null>(null);
   const [removeScene, setRemoveScene] = useState<LibraryEntry | null>(null);
+  const [editScene, setEditScene] = useState<LibraryEntry | null>(null);
   const [localHour, setLocalHour] = useState<number | null>(null);
   const hourTimerRef = useRef<number | null>(null);
 
@@ -249,8 +254,8 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
   }, [state.scene.date]);
 
   useEffect(() => {
-    onDialogOpenChange(Boolean(detailScene || removeScene));
-  }, [detailScene, removeScene, onDialogOpenChange]);
+    onDialogOpenChange(Boolean(detailScene || removeScene || editScene));
+  }, [detailScene, removeScene, editScene, onDialogOpenChange]);
 
   const sc = state.scene;
   const activeScreen = state.screens[state.activeMonitorIndex] ?? state.screens[0];
@@ -330,6 +335,53 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
     }
     postAction('selectWallpaper', { id: item.id });
   };
+
+  const atmosphereContent = (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div>
+        <div className="ctrl-label" style={{ marginBottom: 8 }}>
+          天气条件
+        </div>
+        <div className="weather-compact-grid">
+          {WEATHER_NAMES.map((name, idx) => (
+            <button
+              key={name}
+              className={`w-cell${sc.kind === idx ? ' is-active' : ''}`}
+              onClick={() => postAction('setWeather', { kind: idx })}
+            >
+              <WeatherGlyph index={idx} />
+              <span>{name}</span>
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <div className="ctrl-label" style={{ marginBottom: 8 }}>
+          四季精选（20 组）
+        </div>
+        <div className="preset-table">
+          {PRESET_GROUPS.map((group) => (
+            <div key={group.label} className="preset-line">
+              <span className="preset-season-lbl">{group.label}</span>
+              {group.items.map((it) => {
+                const active = sc.pick === it.index + 1 && !sc.modified;
+                return (
+                  <button
+                    key={it.index}
+                    className={`f-choice-btn${active ? ' is-active' : ''}`}
+                    onClick={() => postAction('applyPreset', { index: it.index })}
+                  >
+                    {it.name}
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
 
   return (
     <div className="studio-shell">
@@ -567,32 +619,54 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                     官方库
                   </button>
                 </div>
-                <Button
-                  size="small"
-                  appearance="subtle"
-                  disabled={state.catalogBusy}
-                  icon={state.catalogBusy ? <Spinner size="extra-tiny" /> : <ArrowSync16Regular />}
-                  onClick={() => postAction('refreshCatalog')}
+                <span className="workspace-tools-divider" aria-hidden="true" />
+                <Tooltip
+                  content={state.catalogBusy ? '正在刷新壁纸库…' : '刷新壁纸库'}
+                  relationship="label"
                 >
-                  {state.catalogBusy ? '刷新中' : '刷新'}
-                </Button>
-                <Tooltip content="导入普通图片作为自定义单图场景，叠加实时天气粒子与桌面交互" relationship="label">
                   <Button
+                    className="workspace-tool-icon-btn"
                     size="small"
-                    appearance="primary"
-                    icon={<Sparkle20Regular style={{ width: 15, height: 15 }} />}
-                    onClick={() => postAction('importCustomImage')}
-                  >
-                    自定义
-                  </Button>
+                    appearance="subtle"
+                    disabled={state.catalogBusy}
+                    icon={state.catalogBusy ? <Spinner size="extra-tiny" /> : <ArrowSync16Regular />}
+                    aria-label="刷新壁纸库"
+                    onClick={() => postAction('refreshCatalog')}
+                  />
                 </Tooltip>
-                <Button
-                  size="small"
-                  icon={<ArrowUpload16Regular />}
-                  onClick={() => postAction('importWallpaper')}
-                >
-                  导入 .atmos
-                </Button>
+                <Menu positioning="below-end">
+                  <MenuTrigger disableButtonEnhancement>
+                    <MenuButton
+                      className="workspace-tool-btn"
+                      size="small"
+                      icon={<Add16Regular />}
+                    >
+                      添加壁纸
+                    </MenuButton>
+                  </MenuTrigger>
+                  <MenuPopover>
+                    <MenuList>
+                      <MenuItem
+                        icon={<Image16Regular />}
+                        onClick={() => {
+                          (document.activeElement as HTMLElement | null)?.blur?.();
+                          postAction('importCustomImage');
+                        }}
+                      >
+                        新建自定义壁纸
+                      </MenuItem>
+                      <MenuItem
+                        icon={<ArrowUpload16Regular />}
+                        onClick={() => {
+                          (document.activeElement as HTMLElement | null)?.blur?.();
+                          postAction('importWallpaper');
+                        }}
+                      >
+                        导入 .atmos 壁纸包
+                      </MenuItem>
+                    </MenuList>
+                  </MenuPopover>
+                </Menu>
                 <ShelfNavButtons nav={libraryNav} label="翻页浏览壁纸库" />
               </>
             )}
@@ -619,63 +693,6 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
 
         <FloatingScroll resetKey={workspaceTab}>
           <div className="workspace-body-pad">
-            {state.isCustomImage && (
-              <div
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 12,
-                  padding: '8px 12px',
-                  marginBottom: 12,
-                  borderRadius: 8,
-                  background: 'var(--colorNeutralBackground2)',
-                  border: '1px solid var(--colorNeutralStroke2)',
-                  flexWrap: 'wrap',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <Sparkle20Regular style={{ width: 16, height: 16, color: 'var(--atm-accent-text)' }} />
-                  <span className="ctrl-label" style={{ margin: 0 }}>
-                    自定义单图效果
-                  </span>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 16, flexWrap: 'wrap' }}>
-                  <Tooltip
-                    content="开启后随昼夜和阴雨柔和调整画面明暗色调；关闭则 100% 保持原图色彩"
-                    relationship="label"
-                  >
-                    <Switch
-                      label="原图光影调色"
-                      labelPosition="before"
-                      checked={sc.custom_tint}
-                      onChange={(_, d) =>
-                        postAction('setCustomEffects', {
-                          customTint: d.checked,
-                          customSky: sc.custom_sky,
-                        })
-                      }
-                    />
-                  </Tooltip>
-                  <Tooltip
-                    content="默认关闭以避免云层或天体遮挡前景；大面积天空的风景图可按需开启"
-                    relationship="label"
-                  >
-                    <Switch
-                      label="天空与云层特效"
-                      labelPosition="before"
-                      checked={sc.custom_sky}
-                      onChange={(_, d) =>
-                        postAction('setCustomEffects', {
-                          customTint: sc.custom_tint,
-                          customSky: d.checked,
-                        })
-                      }
-                    />
-                  </Tooltip>
-                </div>
-              </div>
-            )}
             {workspaceTab === 'library' && (
               <div className="library-dual-rows">
                 {/* Row 1: Horizontal Wallpaper Library Shelf */}
@@ -778,6 +795,10 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                                   >
                                     属性与规格
                                   </MenuItem>
+                                  {item.editable && <>
+                                    <MenuItem onClick={() => setEditScene(item)}>编辑作品</MenuItem>
+                                    <MenuItem onClick={() => postAction('exportWorkshop',{id:item.id})}>导出作品</MenuItem>
+                                  </>}
                                   {item.installed && item.removable && (
                                     <>
                                       <MenuDivider />
@@ -921,52 +942,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
               </div>
             )}
 
-            {workspaceTab === 'atmosphere' && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                <div>
-                  <div className="ctrl-label" style={{ marginBottom: 8 }}>
-                    天气条件
-                  </div>
-                  <div className="weather-compact-grid">
-                    {WEATHER_NAMES.map((name, idx) => (
-                      <button
-                        key={name}
-                        className={`w-cell${sc.kind === idx ? ' is-active' : ''}`}
-                        onClick={() => postAction('setWeather', { kind: idx })}
-                      >
-                        <WeatherGlyph index={idx} />
-                        <span>{name}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div>
-                  <div className="ctrl-label" style={{ marginBottom: 8 }}>
-                    四季精选（20 组）
-                  </div>
-                  <div className="preset-table">
-                    {PRESET_GROUPS.map((group) => (
-                      <div key={group.label} className="preset-line">
-                        <span className="preset-season-lbl">{group.label}</span>
-                        {group.items.map((it) => {
-                          const active = sc.pick === it.index + 1 && !sc.modified;
-                          return (
-                            <button
-                              key={it.index}
-                              className={`f-choice-btn${active ? ' is-active' : ''}`}
-                              onClick={() => postAction('applyPreset', { index: it.index })}
-                            >
-                              {it.name}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
+            {workspaceTab === 'atmosphere' && atmosphereContent}
 
             {workspaceTab === 'details' && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
@@ -1129,6 +1105,37 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                 }}
               >
                 确认移除
+              </Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
+
+      {/* Confirm Edit Custom Wallpaper ContentDialog */}
+      <Dialog
+        open={Boolean(editScene)}
+        onOpenChange={(_, data) => {
+          if (!data.open) setEditScene(null);
+        }}
+      >
+        <DialogSurface>
+          <DialogBody>
+            <DialogTitle>编辑自定义壁纸「{editScene?.name}」？</DialogTitle>
+            <DialogContent>
+              将进入「自定义壁纸」页编辑本机创建的作品；保存并应用后，会直接更新引用该作品的屏幕及收藏。
+            </DialogContent>
+            <DialogActions>
+              <Button appearance="secondary" onClick={() => setEditScene(null)}>
+                取消
+              </Button>
+              <Button
+                appearance="primary"
+                onClick={() => {
+                  if (editScene) postAction('editWorkshop', { id: editScene.id });
+                  setEditScene(null);
+                }}
+              >
+                开始编辑
               </Button>
             </DialogActions>
           </DialogBody>

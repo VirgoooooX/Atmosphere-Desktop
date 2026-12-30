@@ -88,6 +88,8 @@ pub enum Request {
         source: Source,
         scene: Box<model::Scene>,
         cfg: Box<model::Config>,
+        // Only live affected screens, not every historical configured monitor.
+        extra: Vec<model::Scene>,
     },
 }
 pub enum Event {
@@ -226,6 +228,7 @@ impl Job {
         mut source: Source,
         scene: &model::Scene,
         cfg: &model::Config,
+        extra: &[model::Scene],
     ) -> Result<(), String> {
         if self.cancelled() {
             return Err("cancelled".into());
@@ -256,7 +259,7 @@ impl Job {
             &layers,
             source.backing_data(),
         ));
-        let (layer_mask, depth_mask) = gpu::initial_masks_for_scene(
+        let (mut layer_mask, mut depth_mask) = gpu::initial_masks_for_scene(
             scene,
             cfg,
             &meta,
@@ -264,6 +267,54 @@ impl Job {
             backing.available_layers(),
             backing.available_depths(),
         );
+        if meta.rules.modern {
+            for peer in extra {
+                let (l, d) = gpu::initial_masks_for_scene(
+                    peer,
+                    cfg,
+                    &meta,
+                    m.format,
+                    backing.available_layers(),
+                    backing.available_depths(),
+                );
+                layer_mask |= l;
+                depth_mask |= d;
+            }
+        }
+        if original.watch.is_none() && meta.rules.modern {
+            let validate =
+                |format: u32, parts: &[&[u8]; pack::PARTS], skip: u32| -> Result<(), String> {
+                    for (i, b) in parts.iter().enumerate() {
+                        if self.cancelled() {
+                            return Err("cancelled".into());
+                        }
+                        if b.is_empty() || i == pack::FIELD || skip & (1 << i) != 0 {
+                            continue;
+                        }
+                        pack::decode_for_format(
+                            format,
+                            b,
+                            i == pack::FIELD
+                                || (format == 7 && matches!(i, pack::SKY | pack::SNOW_SKY)),
+                        )
+                        .map_err(|e| format!("{}: {e}", pack::SLOT_NAMES[i]))?;
+                    }
+                    Ok(())
+                };
+            validate(m.format, &layers, layer_mask)?;
+            // A frozen variant is a genuine alternate package rather than a
+            // synthetic overlay. Validate its colour payload too before commit.
+            if source.frozen_water {
+                let (om, op) = pack::parse(data)?;
+                validate(om.format, &op, 0)?;
+            } else {
+                let (om, _) = pack::parse(data)?;
+                if let Some(raw) = pack::frozen_package(data, &om) {
+                    let (fm, fp) = pack::parse(raw)?;
+                    validate(fm.format, &fp, 0)?;
+                }
+            }
+        }
         self.send(Event::Begin {
             format: m.format,
             exposure: m.exposure,
@@ -291,9 +342,13 @@ impl Job {
                 let Some(&(index, bytes)) = tasks.get(next.fetch_add(1, Ordering::Relaxed)) else {
                     break;
                 };
-                let (w, h, mut pixels) =
-                    pack::decode_for_format(format, bytes, index == pack::FIELD)
-                        .inspect_err(|_| failed.store(true, Ordering::Release))?;
+                let (w, h, mut pixels) = pack::decode_for_format(
+                    format,
+                    bytes,
+                    index == pack::FIELD
+                        || (format == 7 && matches!(index, pack::SKY | pack::SNOW_SKY)),
+                )
+                .inspect_err(|_| failed.store(true, Ordering::Release))?;
                 if pack::is_color_layer(index) {
                     let thumb = Thumbnail::sample(w, h, &pixels);
                     thumbs.lock().unwrap()[index] = Some(thumb);
@@ -322,7 +377,12 @@ impl Job {
     }
     fn run(&self) {
         let result = match &self.request {
-            Request::ExactFor { source, scene, cfg } => self.decode(source.clone(), scene, cfg),
+            Request::ExactFor {
+                source,
+                scene,
+                cfg,
+                extra,
+            } => self.decode(source.clone(), scene, cfg, extra),
             Request::PackageFor {
                 id,
                 frozen,
@@ -345,7 +405,7 @@ impl Job {
     ) -> Result<(), String> {
         self.package(id).and_then(|source| {
             let source = source.with_frozen(requested);
-            let loaded = self.decode(source.clone(), scene, cfg);
+            let loaded = self.decode(source.clone(), scene, cfg, &[]);
             if loaded.is_err()
                 && !self.cancelled()
                 && matches!(&source.bytes, Bytes::Owned(_))
@@ -362,6 +422,7 @@ impl Job {
                     },
                     scene,
                     cfg,
+                    &[],
                 )
             } else {
                 loaded
@@ -382,6 +443,9 @@ pub struct StreamEvent {
     pub pool_id: usize,
     pub source_key: (usize, u32),
     pub part: Result<StreamPart, String>,
+    pub retryable: bool,
+    pub index: usize,
+    pub abandoned: u32,
 }
 
 pub enum StreamPart {
@@ -398,16 +462,22 @@ pub enum StreamPart {
 }
 
 impl StreamRequest {
-    pub fn decode(&self, index: usize) -> Result<StreamPart, String> {
+    pub fn decode(&self, index: usize) -> std::io::Result<StreamPart> {
         if index >= pack::PARTS {
             let anchor = index - pack::PARTS;
-            let map = self.backing.decode_depth(anchor)?.ok_or("缺失场景深度")?;
+            let mut map = self
+                .backing
+                .decode_depth(anchor)?
+                .ok_or_else(|| std::io::Error::other("缺失场景深度"))?;
+            map.crop_centered = self.backing.format == 7;
             return Ok(StreamPart::Depth { anchor, map });
         }
         let (w, h, pixels) = if index == pack::ATLAS {
             (1024, 1024, crate::particles::build_atlas())
         } else {
-            self.backing.decode_layer(index)?.ok_or("缺失场景图层")?
+            self.backing
+                .decode_layer(index)?
+                .ok_or_else(|| std::io::Error::other("缺失场景图层"))?
         };
         Ok(StreamPart::Layer {
             index,
@@ -459,15 +529,32 @@ impl LayerStreamer {
                 while parts != 0 {
                     let index = parts.trailing_zeros() as usize;
                     parts &= parts - 1;
-                    let part = req
-                        .decode(index)
-                        .map_err(|e| format!("资源 {index} 加载失败：{e}"));
+                    let part = req.decode(index);
+                    let retryable = part.as_ref().is_err_and(|e| {
+                        use std::io::ErrorKind;
+                        use windows_sys::Win32::Foundation::{
+                            ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION,
+                        };
+                        matches!(
+                            e.raw_os_error().map(|v| v as u32),
+                            Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+                        ) || matches!(
+                            e.kind(),
+                            ErrorKind::Interrupted
+                                | ErrorKind::WouldBlock
+                                | ErrorKind::TimedOut
+                                | ErrorKind::NotFound
+                        )
+                    });
                     let failed = part.is_err();
                     if tx
                         .send(StreamEvent {
                             pool_id: req.pool_id,
                             source_key: req.source_key,
-                            part,
+                            part: part.map_err(|e| format!("资源 {index} 加载失败：{e}")),
+                            retryable,
+                            index,
+                            abandoned: if failed { parts } else { 0 },
                         })
                         .is_err()
                     {
@@ -526,6 +613,8 @@ fn stale_file_stream_signals_failure() {
             modified: None,
         },
         format: 5,
+        width: 3840,
+        height: 2160,
         parts: [None; pack::PARTS],
         depths: [None; 4],
     };
@@ -543,5 +632,72 @@ fn stale_file_stream_signals_failure() {
         .recv_timeout(std::time::Duration::from_secs(3))
         .unwrap();
     assert_eq!(event.pool_id, 7);
+    assert!(!event.retryable);
     assert!(matches!(event.part, Err(e) if e.contains("场景文件已变化")));
+}
+
+#[test]
+fn v7_apply_worker_prefetches_actual_peer_seasons() {
+    use crate::model::{Config, Scene};
+    let mut webp = vec![];
+    image_webp::WebPEncoder::new(&mut webp)
+        .encode(
+            &[80u8, 120, 170].repeat(64 * 64),
+            64,
+            64,
+            image_webp::ColorType::Rgb8,
+        )
+        .unwrap();
+    let bytes = pack::build_custom_scene(
+        "qa-peer",
+        "Peer QA",
+        1,
+        &[(0, webp.clone()), (1, webp.clone()), (2, webp)],
+        Some(pack::Seasons {
+            mode: pack::SeasonMode::Discrete,
+            schedule: [301, 601, 901, 1201],
+        }),
+    )
+    .unwrap();
+    // Select two actual authored seasons on different screens, not every
+    // possible scene or a stale display's saved config.
+    let one = Scene {
+        package: "qa-peer".into(),
+        mode: 2,
+        season: 2,
+        kind: 1,
+        hour: Some(12.),
+        ..Default::default()
+    };
+    let two = Scene {
+        package: "qa-peer".into(),
+        mode: 2,
+        season: 3,
+        kind: 1,
+        hour: Some(12.),
+        ..Default::default()
+    };
+    let worker = Worker::new();
+    let session = worker.start(Request::ExactFor {
+        source: Source::imported(bytes.into()),
+        scene: Box::new(one),
+        cfg: Box::new(Config::default()),
+        extra: vec![two],
+    });
+    let start = std::time::Instant::now();
+    let mut mask = 0u32;
+    loop {
+        match session.poll() {
+            Ok(Event::Layer { index, .. }) => mask |= 1 << index,
+            Ok(Event::Done { .. }) => break,
+            Ok(Event::Failed(e)) => panic!("{e}"),
+            _ => std::thread::sleep(std::time::Duration::from_millis(1)),
+        }
+        assert!(start.elapsed().as_secs() < 5);
+    }
+    assert_eq!(
+        mask,
+        (1 << 1) | (1 << 2),
+        "only two actual active peers should be decoded"
+    );
 }

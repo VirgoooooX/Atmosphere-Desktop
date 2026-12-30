@@ -5,7 +5,7 @@
 use crate::{catalog, model, pack};
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     rc::Rc,
     sync::{Mutex, OnceLock},
 };
@@ -35,6 +35,38 @@ use windows_sys::Win32::{
 const EMBEDDED_UI_HTML: &[u8] = include_bytes!("../ui/dist/index.html");
 const VIRTUAL_HOST: &str = "atmosphere.app";
 
+// The lock protects only publication/invalidation of finished small covers;
+// source decoding never holds it. Identity includes local revision plus path.
+static COVER_PUBLICATION: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn cover_identity(key: &str) -> String {
+    if let Some(path) = model::find_scene_file(key) {
+        if let Ok(meta) = path.metadata() {
+            use std::io::Read;
+            let mut crc = [0u8; 4];
+            if std::fs::File::open(&path)
+                .and_then(|mut f| f.read_exact(&mut crc))
+                .is_ok()
+            {
+                return format!(
+                    "local:{:?}:{}:{:?}:{:08x}",
+                    path,
+                    meta.len(),
+                    meta.modified().ok(),
+                    u32::from_le_bytes(crc)
+                );
+            }
+        }
+    }
+    if pack::builtin(key).is_some() || key == "mountain" {
+        return format!("builtin:{key}");
+    }
+    if catalog::cached_preview_bytes(key).is_some() {
+        return format!("official:{key}");
+    }
+    String::new()
+}
+
 pub fn sync_cover_files<'a>(ids: impl IntoIterator<Item = &'a str>) {
     let cover_dir = model::path("ui-cache").join("cover");
     if std::fs::create_dir_all(&cover_dir).is_err() {
@@ -42,18 +74,28 @@ pub fn sync_cover_files<'a>(ids: impl IntoIterator<Item = &'a str>) {
     }
     for raw in ids {
         let key = if raw.is_empty() { "mountain" } else { raw };
-        if !key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        {
+        if !model::valid_id(key) {
             continue;
         }
         let target = cover_dir.join(format!("{key}.webp"));
-        if target.metadata().is_ok_and(|m| m.len() > 0) {
+        let revision = cover_dir.join(format!("{key}.rev"));
+        let identity = cover_identity(key);
+        if identity.is_empty() {
+            invalidate_cover(key);
+            continue;
+        }
+        if target.metadata().is_ok_and(|m| m.len() > 0)
+            && std::fs::read_to_string(&revision).is_ok_and(|v| v == identity)
+        {
             continue;
         }
         if let Some(bytes) = resolve_cover_webp(key) {
-            let _ = std::fs::write(&target, &bytes);
+            let lock = COVER_PUBLICATION.get_or_init(|| Mutex::new(())).lock();
+            if lock.is_ok() && cover_identity(key) == identity {
+                if std::fs::write(&target, &bytes).is_ok() {
+                    let _ = std::fs::write(&revision, &identity);
+                }
+            }
         }
     }
 }
@@ -205,8 +247,8 @@ impl WebViewHost {
             .collect();
 
         let inner_env = Rc::clone(&self.inner);
-        let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
-            move |hr, env_opt| {
+        let env_handler =
+            CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env_opt| {
                 if hr.is_err() {
                     let mut st = inner_env.borrow_mut();
                     if st.generation == generation {
@@ -319,9 +361,14 @@ impl WebViewHost {
                             }
                         }
 
-                        if !mapped_folder {
+                        {
+                            let filter = if mapped_folder {
+                                w!("https://atmosphere.app/cover/*")
+                            } else {
+                                w!("https://atmosphere.app/*")
+                            };
                             let _ = webview.AddWebResourceRequestedFilter(
-                                w!("https://atmosphere.app/*"),
+                                filter,
                                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                             );
                             let mut res_token = 0i64;
@@ -408,8 +455,7 @@ impl WebViewHost {
                     eprintln!("WebView2 控制器调用失败: {err}");
                 }
                 Ok(())
-            },
-        ));
+            }));
 
         if let Err(err) = CreateCoreWebView2EnvironmentWithOptions(
             PCWSTR::null(),
@@ -443,6 +489,29 @@ impl WebViewHost {
             let wide: Vec<u16> = json.encode_utf16().chain([0]).collect();
             let _ = wv.PostWebMessageAsJson(PCWSTR(wide.as_ptr()));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) unsafe fn qa_eval(
+        &self,
+        js: &str,
+    ) -> Result<std::sync::mpsc::Receiver<Result<String, String>>, String> {
+        let wv = self
+            .inner
+            .borrow()
+            .webview
+            .clone()
+            .ok_or("WebView 尚未创建")?;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handler =
+            webview2_com::ExecuteScriptCompletedHandler::create(Box::new(move |hr, result| {
+                let _ = tx.send(hr.map(|()| result).map_err(|e| e.to_string()));
+                Ok(())
+            }));
+        let js: Vec<u16> = js.encode_utf16().chain([0]).collect();
+        wv.ExecuteScript(PCWSTR(js.as_ptr()), &handler)
+            .map_err(|e| e.to_string())?;
+        Ok(rx)
     }
 
     pub fn take_messages(&self) -> Vec<String> {
@@ -487,15 +556,60 @@ fn serve_virtual_uri(uri: &str) -> (i32, &'static str, &'static str, Vec<u8>) {
             EMBEDDED_UI_HTML.to_vec(),
         );
     }
+    if let Some(rest) = path.strip_prefix("/cover/draft/") {
+        let mut parts = rest.split('/');
+        if let (Some(rev), Some(slot), None) = (parts.next(), parts.next(), parts.next())
+            && let (Ok(rev), Ok(slot)) = (
+                rev.parse::<u64>(),
+                slot.trim_end_matches(".webp").parse::<usize>(),
+            )
+            && let Some(bytes) = draft_cover_bytes(rev, slot)
+        {
+            return (
+                200,
+                "OK",
+                "Content-Type: image/webp\r\nCache-Control: no-store",
+                bytes,
+            );
+        }
+        return (404, "Not Found", "Content-Type: text/plain", Vec::new());
+    }
     if let Some(raw_id) = path.strip_prefix("/cover/") {
         let decoded = percent_decode(raw_id);
         let id = decoded.strip_suffix(".webp").unwrap_or(&decoded);
-        if let Some(bytes) = resolve_cover_webp(id) {
+        if !model::valid_id(id) {
+            return (404, "Not Found", "Content-Type: text/plain", Vec::new());
+        }
+        let key = if id.eq_ignore_ascii_case("mountain") {
+            ""
+        } else {
+            id
+        };
+        let local_custom = !key.is_empty()
+            && model::find_scene_file(key).is_some_and(|p| {
+                model::read_manifest_header(&p)
+                    .is_some_and(|m| m.format == pack::CUSTOM_SINGLE_FORMAT)
+            });
+        let resolved = if local_custom {
+            // Never decode a full photo on WebView's UI/resource callback.
+            // The library's background prefetch bumps coverRev when ready.
+            let dir = model::path("ui-cache").join("cover");
+            let rev = dir.join(format!("{key}.rev"));
+            let identity = cover_identity(key);
+            if !identity.is_empty() && std::fs::read_to_string(rev).is_ok_and(|s| s == identity) {
+                std::fs::read(dir.join(format!("{key}.webp"))).ok()
+            } else {
+                None
+            }
+        } else {
+            resolve_cover_webp(id)
+        };
+        if let Some(bytes) = resolved {
             let ct = match sniff_image_mime(&bytes) {
-                "image/png" => "Content-Type: image/png\r\nCache-Control: public, max-age=3600",
-                "image/jpeg" => "Content-Type: image/jpeg\r\nCache-Control: public, max-age=3600",
-                "image/bmp" => "Content-Type: image/bmp\r\nCache-Control: public, max-age=3600",
-                _ => "Content-Type: image/webp\r\nCache-Control: public, max-age=3600",
+                "image/png" => "Content-Type: image/png\r\nCache-Control: no-store",
+                "image/jpeg" => "Content-Type: image/jpeg\r\nCache-Control: no-store",
+                "image/bmp" => "Content-Type: image/bmp\r\nCache-Control: no-store",
+                _ => "Content-Type: image/webp\r\nCache-Control: no-store",
             };
             return (200, "OK", ct, bytes);
         }
@@ -563,7 +677,7 @@ fn fast_slice_layer_from_file(path: &std::path::Path, target_idx: usize) -> Opti
     let m: pack::Manifest = serde_json::from_slice(&header[4..end]).ok()?;
     let (rel, len) = m.layer_span(target_idx)?;
     let offset = (end + 1 + rel) as u64;
-    if len == 0 || len > 16 * 1024 * 1024 {
+    if len == 0 || len > 32 * 1024 * 1024 {
         return None;
     }
     file.seek(SeekFrom::Start(offset)).ok()?;
@@ -584,18 +698,18 @@ fn sniff_image_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
-static COVER_CACHE: OnceLock<Mutex<HashMap<String, Vec<u8>>>> = OnceLock::new();
-
 pub fn invalidate_cover(id: &str) {
-    let lookup_id = if id.eq_ignore_ascii_case("mountain") {
-        ""
+    let key = if id.is_empty() || id.eq_ignore_ascii_case("mountain") {
+        "mountain"
     } else {
         id
     };
-    if let Some(cache) = COVER_CACHE.get()
-        && let Ok(mut guard) = cache.lock()
+    if model::valid_id(key)
+        && let Ok(_guard) = COVER_PUBLICATION.get_or_init(|| Mutex::new(())).lock()
     {
-        guard.remove(lookup_id);
+        let dir = model::path("ui-cache").join("cover");
+        let _ = std::fs::remove_file(dir.join(format!("{key}.webp")));
+        let _ = std::fs::remove_file(dir.join(format!("{key}.rev")));
     }
 }
 
@@ -605,37 +719,177 @@ fn resolve_cover_webp(id: &str) -> Option<Vec<u8>> {
     } else {
         id
     };
-    let cache = COVER_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(lookup_id)
+    // Never serve a deleted local file from memory. Local photos use only a
+    // bounded thumbnail, not a second copy of the original encoded photo.
+    let local = (!lookup_id.is_empty())
+        .then(|| model::find_scene_file(lookup_id))
+        .flatten();
+    if let Some(path) = local.as_ref()
+        && model::read_manifest_header(path).is_some_and(|m| m.format == pack::CUSTOM_SINGLE_FORMAT)
     {
-        return Some(hit.clone());
-    }
-
-    let resolved = if !lookup_id.is_empty()
-        && let Some(bytes) = catalog::cached_preview_bytes(lookup_id)
-    {
-        Some(bytes)
-    } else if lookup_id.is_empty() {
-        pack::builtin("").and_then(|b| fast_slice_layer_from_bytes(b.bytes, 2))
-    } else if let Some(file_path) = model::find_scene_file(lookup_id) {
-        fast_slice_layer_from_file(&file_path, 0)
-    } else {
-        pack::builtin(lookup_id).and_then(|b| fast_slice_layer_from_bytes(b.bytes, 0))
-    };
-
-    if let Some(bytes) = resolved {
-        if let Ok(mut guard) = cache.lock() {
-            guard.insert(lookup_id.to_owned(), bytes.clone());
+        let dir = model::path("ui-cache").join("cover");
+        let target = dir.join(format!("{lookup_id}.webp"));
+        let revision = dir.join(format!("{lookup_id}.rev"));
+        let before = cover_identity(lookup_id);
+        if !before.is_empty() && std::fs::read_to_string(&revision).is_ok_and(|v| v == before) {
+            if let Ok(bytes) = std::fs::read(&target) {
+                return Some(bytes);
+            }
         }
+        let bytes = fast_slice_layer_from_file(path, 0)?;
+        let result = pack::thumbnail(&bytes).ok()?;
+        // A late worker must not resurrect a removed package.
+        if model::find_scene_file(lookup_id).as_ref() != Some(path)
+            || cover_identity(lookup_id) != before
+        {
+            return None;
+        }
+        return Some(result);
+    }
+    if let Some(bytes) = (!lookup_id.is_empty())
+        .then(|| catalog::cached_preview_bytes(lookup_id))
+        .flatten()
+    {
         return Some(bytes);
     }
+    if lookup_id.is_empty() {
+        return pack::builtin("").and_then(|b| fast_slice_layer_from_bytes(b.bytes, 2));
+    }
+    if let Some(path) = local {
+        return fast_slice_layer_from_file(&path, 0);
+    }
+    if let Some(b) = pack::builtin(lookup_id) {
+        return fast_slice_layer_from_bytes(b.bytes, 0);
+    }
     None
+}
+
+// Draft thumbnails are scoped to a unique native revision and never carry
+// source paths or full images into WebView. Cache only small WebPs and reuse
+// unchanged slices while editing the same draft.
+pub(crate) type DraftCoverMap = std::collections::BTreeMap<usize, ((usize, u32), Vec<u8>)>;
+#[derive(Default)]
+struct DraftCoverState {
+    rev: u64,
+    active: bool,
+    change: u64,
+    slots: DraftCoverMap,
+}
+static DRAFT_COVERS: OnceLock<Mutex<DraftCoverState>> = OnceLock::new();
+static DRAFT_COVER_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+fn draft_state() -> &'static Mutex<DraftCoverState> {
+    DRAFT_COVERS.get_or_init(|| Mutex::new(DraftCoverState::default()))
+}
+pub fn take_draft_cover_cache() -> DraftCoverMap {
+    if let Ok(mut s) = draft_state().lock() {
+        s.active = false;
+        s.change = s.change.wrapping_add(1);
+        std::mem::take(&mut s.slots)
+    } else {
+        Default::default()
+    }
+}
+pub fn clear_draft_covers() {
+    drop(take_draft_cover_cache());
+}
+pub fn draft_cover_change() -> u64 {
+    draft_state().lock().map_or(0, |s| s.change)
+}
+fn draft_cover_bytes(rev: u64, slot: usize) -> Option<Vec<u8>> {
+    let s = draft_state().lock().ok()?;
+    if !s.active || s.rev != rev {
+        return None;
+    }
+    s.slots.get(&slot).map(|p| p.1.clone())
+}
+pub fn prepare_draft_covers(raw: std::sync::Arc<[u8]>, mut previous: DraftCoverMap) -> u64 {
+    use std::sync::atomic::Ordering;
+    let rev = DRAFT_COVER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut s) = draft_state().lock() {
+        s.rev = rev;
+        s.active = true;
+        s.slots.clear();
+        s.change = s.change.wrapping_add(1);
+    }
+    std::thread::spawn(move || {
+        let Ok((_, parts)) = pack::parse(&raw) else {
+            return;
+        };
+        for (i, bytes) in parts.iter().enumerate() {
+            if bytes.is_empty() {
+                continue;
+            }
+            if !draft_state().lock().is_ok_and(|s| s.active && s.rev == rev) {
+                return;
+            }
+            let identity = (bytes.len(), crc32fast::hash(bytes));
+            let cover = if let Some((key, data)) = previous.remove(&i)
+                && key == identity
+            {
+                Some(data)
+            } else {
+                pack::thumbnail_at(bytes, 192).ok()
+            };
+            if let Some(cover) = cover
+                && let Ok(mut s) = draft_state().lock()
+            {
+                if !s.active || s.rev != rev {
+                    return;
+                }
+                let used = s.slots.values().map(|p| p.1.len()).sum::<usize>();
+                if used + cover.len() <= 8 * 1024 * 1024 {
+                    s.slots.insert(i, (identity, cover));
+                    s.change = s.change.wrapping_add(1);
+                }
+            }
+        }
+    });
+    rev
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires isolated LOCALAPPDATA; actual large BMP photo and cover URI"]
+    fn actual_large_custom_cover_and_delete_uri() {
+        let root = std::env::var_os("LOCALAPPDATA").expect("isolated root");
+        assert!(std::path::PathBuf::from(root).ends_with("workshop-cover-sandbox"));
+        let (width, height) = (3000u32, 2000u32);
+        let mut bmp = vec![0u8; (54 + width * height * 3) as usize];
+        let len = bmp.len() as u32;
+        assert_eq!(len, 18_000_054);
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&len.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&width.to_le_bytes());
+        bmp[22..26].copy_from_slice(&height.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        let id = "custom-cover-qa";
+        let data = pack::build_custom_single_image(id, "大图", &bmp).unwrap();
+        model::save_scene(id, &data).unwrap();
+        sync_cover_files([id]);
+        let uri = format!("https://atmosphere.app/cover/{id}.webp?r=1");
+        let (status, _, headers, cover) = serve_virtual_uri(&uri);
+        assert_eq!(status, 200);
+        assert!(headers.contains("no-store"));
+        assert!(cover.len() < 2 * 1024 * 1024 && cover.starts_with(b"RIFF"));
+        let (w, h, _) = pack::decode_for_format(7, &cover, false).unwrap();
+        assert_eq!(w.max(h), 512);
+        // A deleted package cannot be resurrected by disk or request cache.
+        model::remove_scene(id).unwrap();
+        invalidate_cover(id);
+        assert_eq!(serve_virtual_uri(&uri).0, 404);
+        eprintln!(
+            "V7_LARGE_COVER_PASS source_bytes={len} thumb_bytes={} dimensions={}x{}",
+            cover.len(),
+            w,
+            h
+        );
+    }
 
     #[test]
     fn default_covers_resolve_to_valid_webp() {

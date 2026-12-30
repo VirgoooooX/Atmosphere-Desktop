@@ -46,6 +46,7 @@ struct LibraryItemJson {
     latest_version: u32,
     update_available: bool,
     custom_image: bool,
+    editable: bool,
     size: u64,
     removable: bool,
     installed: bool,
@@ -114,6 +115,53 @@ impl From<&Scene> for SceneJson {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkshopFallbackJson {
+    requested: usize,
+    base: usize,
+    overcast: Option<usize>,
+    mist: Option<usize>,
+    night: Option<usize>,
+}
+
+fn workshop_fallback_rows(mask: u32) -> Vec<WorkshopFallbackJson> {
+    // Use the exact renderer's source resolver, not another interpretation
+    // of absent images. Snow only lists the real available anchor cells.
+    let season_rows = (0..4).map(|season| (season, gpu::v7_base_source(mask, season)));
+    let snow_rows = [10, 11, 4]
+        .into_iter()
+        .filter(|&slot| mask & (1 << slot) != 0)
+        .map(|slot| (slot, slot));
+    season_rows
+        .chain(snow_rows)
+        .map(|(requested, base)| {
+            let [overcast, mist, night] = gpu::v7_cell_sources(mask, base);
+            WorkshopFallbackJson {
+                requested,
+                base,
+                overcast,
+                mist,
+                night,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Default, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkshopJson {
+    name: String,
+    size: usize,
+    slots: Vec<usize>,
+    discrete: bool,
+    schedule: [u32; 4],
+    replacing: bool,
+    revision: u64,
+    fallbacks: Vec<WorkshopFallbackJson>,
+    fallback_description: String,
+    apply_trial: bool,
+}
 #[derive(Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UiStateJson {
@@ -141,6 +189,8 @@ struct UiStateJson {
     supports_frozen: bool,
     frozen_water: bool,
     is_custom_image: bool,
+    custom_sky_available: bool,
+    workshop: Option<WorkshopJson>,
     weather_tag: String,
     net_status: String,
     net_busy: bool,
@@ -193,11 +243,34 @@ enum WebAction {
     CancelDraft,
     ImportWallpaper,
     ImportCustomImage,
+    EditWorkshop {
+        id: String,
+    },
+    SaveWorkshopAs,
+    SetWorkshopTrial {
+        apply: bool,
+    },
+    ExportWorkshop {
+        id: String,
+    },
+    WorkshopSlot {
+        slot: usize,
+    },
+    RemoveWorkshopSlot {
+        slot: usize,
+        #[serde(default)]
+        cascade: bool,
+    },
+    WorkshopMeta {
+        name: String,
+        discrete: bool,
+        schedule: [u32; 4],
+    },
     SetCustomEffects {
-        #[serde(rename = "customTint")]
-        custom_tint: bool,
-        #[serde(rename = "customSky")]
-        custom_sky: bool,
+        #[serde(default, rename = "customTint")]
+        custom_tint: Option<bool>,
+        #[serde(default, rename = "customSky")]
+        custom_sky: Option<bool>,
     },
     RemoveWallpaper {
         id: String,
@@ -604,8 +677,37 @@ fn sparse_thumbnails_keep_their_layer_roles() {
     }
 }
 
+#[derive(Clone)]
+struct WorkshopOrigin {
+    // None means a new local work, not an overwrite.
+    previous: Option<(String, usize, u32)>,
+    apply_trial: bool,
+}
+
+fn workshop_apply_scene(live: &Scene, trial: &Scene, apply_trial: bool) -> Scene {
+    let mut next = if apply_trial {
+        trial.clone()
+    } else {
+        live.clone()
+    };
+    // Preview environment changes are not silently persisted. Artwork and
+    // its two actual effects do commit; workshops have no frozen variation.
+    next.package = trial.package.clone();
+    next.custom_no_tint = trial.custom_no_tint;
+    next.custom_sky = trial.custom_sky;
+    next.frozen_water = false;
+    next
+}
+struct PhotoRequest {
+    screen_id: String,
+    scene: Scene,
+    origin: WorkshopOrigin,
+    work: Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send>,
+}
+
 pub struct Draft {
     pub scene: Scene,
+    effects_edited: bool,
     screen: String,
     name: String,
     device: usize,
@@ -804,6 +906,17 @@ pub struct Panel {
     pub candidate: Option<Draft>,
     worker: loader::Worker,
     pending_load: Option<ActiveLoad>,
+    photo_load: Option<(
+        String,
+        Scene,
+        WorkshopOrigin,
+        std::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    )>,
+    photo_cancelled: bool,
+    photo_next: Option<PhotoRequest>,
+    workshop: Option<WorkshopOrigin>,
+    workshop_json: Option<WorkshopJson>,
+    draft_cover_change: u64,
     prepared_preview: Option<PreparedScene>,
     preview_source: Option<loader::Source>,
     preview_variant_target: Option<bool>,
@@ -870,9 +983,7 @@ impl Panel {
             let x = suggested.map_or(area.left + dx / 2, |r| {
                 r.left.clamp(area.left, area.left + dx)
             });
-            let y = suggested.map_or(area.top + dy / 2, |r| {
-                r.top.clamp(area.top, area.top + dy)
-            });
+            let y = suggested.map_or(area.top + dy / 2, |r| r.top.clamp(area.top, area.top + dy));
             SetWindowPos(h, null_mut(), x, y, w_px, h_px, flags);
         } else {
             flags |= SWP_NOMOVE;
@@ -909,6 +1020,12 @@ impl Panel {
             candidate: None,
             worker: loader::Worker::new(),
             pending_load: None,
+            photo_load: None,
+            photo_cancelled: false,
+            photo_next: None,
+            workshop: None,
+            workshop_json: None,
+            draft_cover_change: 0,
             prepared_preview: None,
             preview_source: None,
             preview_variant_target: None,
@@ -1181,7 +1298,10 @@ impl Panel {
             // Clear any legacy Win32 region: hardware HLSL previewPS handles antialiased corners.
             SetWindowRgn(preview_h, null_mut(), 0);
             if let Some(preview) = self.preview.as_mut() {
-                if preview.resize_preview(slot.w as u32, slot.h as u32).is_err() {
+                if preview
+                    .resize_preview(slot.w as u32, slot.h as u32)
+                    .is_err()
+                {
                     self.preview = None;
                     self.preview_pending = true;
                 } else {
@@ -1237,6 +1357,12 @@ impl Panel {
             return false;
         }
         let mut covers_changed = false;
+        let current_draft_cover_change = crate::webview::draft_cover_change();
+        if current_draft_cover_change != self.draft_cover_change {
+            self.draft_cover_change = current_draft_cover_change;
+            self.cover_rev = self.cover_rev.wrapping_add(1);
+            covers_changed = true;
+        }
         if let Some(rx) = &self.cover_prefetch {
             while rx.try_recv().is_ok() {
                 covers_changed = true;
@@ -1244,7 +1370,7 @@ impl Panel {
             }
         }
         if covers_changed {
-            crate::webview::sync_cover_files(self.library.iter().map(|w| w.id.as_str()));
+            self.state_dirty = true;
         }
         let idx = self.index.min(list.len().saturating_sub(1));
         self.index = idx;
@@ -1264,7 +1390,9 @@ impl Panel {
         let forecast = city.and_then(|c| cfg.forecast_for(c));
         let supports_frozen = layers.is_some_and(|l| l.supports_frozen);
         let frozen_water = layers.is_some_and(|l| l.frozen_water);
-        let is_custom_image = layers.is_some_and(|l| l.single_image);
+        let is_custom_image = layers.is_some_and(|l| l.rules.modern);
+        let custom_sky_available =
+            layers.is_some_and(|l| l.rules.modern && l.available_layers() & (1 << pack::SKY) == 0);
         let declared_location = location.is_some();
 
         let weather_tag = if sc.mode == 2 || sc.kind != 0 && sc.mode != 3 {
@@ -1304,6 +1432,11 @@ impl Panel {
                     latest_version: entry.latest_version,
                     update_available: entry.update_available,
                     custom_image: entry.custom_image,
+                    editable: entry.installed
+                        && !entry.builtin
+                        && entry.official.is_none()
+                        && entry.custom_image
+                        && (cfg.owns_workshop(&entry.id) || entry.id.starts_with("custom-")),
                     size: entry.size,
                     removable: entry.removable,
                     installed: entry.installed,
@@ -1354,6 +1487,15 @@ impl Panel {
             supports_frozen,
             frozen_water,
             is_custom_image,
+            custom_sky_available,
+            workshop: self.workshop_json.clone().map(|mut workshop| {
+                workshop.fallback_description = if sc.custom_no_tint {
+                    "保持当前底图".into()
+                } else {
+                    "当前晴图程序化调色".into()
+                };
+                workshop
+            }),
             weather_tag,
             net_status: if self.net.status.is_empty() {
                 self.weather_status.clone()
@@ -1472,9 +1614,7 @@ impl Panel {
                 .find(|s| pack::same_scene(&s.id, &id))
                 .cloned();
             let local_file = find_scene_file(&id);
-            let local_manifest = local_file
-                .as_deref()
-                .and_then(read_manifest_header);
+            let local_manifest = local_file.as_deref().and_then(read_manifest_header);
             let custom_image = local_manifest
                 .as_ref()
                 .is_some_and(|m| m.format == pack::CUSTOM_SINGLE_FORMAT);
@@ -1551,21 +1691,24 @@ impl Panel {
             });
         }
 
-        if !prefetch_official.is_empty() {
-            let (send, recv) = std::sync::mpsc::channel();
-            self.cover_prefetch = Some(recv);
-            std::thread::spawn(move || {
-                for scene in prefetch_official {
-                    if crate::catalog::fetch_preview(&scene).is_some() && send.send(()).is_err() {
+        let (send, recv) = std::sync::mpsc::channel();
+        self.cover_prefetch = Some(recv);
+        let ids = library.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+        std::thread::spawn(move || {
+            crate::webview::sync_cover_files(ids.iter().map(String::as_str));
+            if send.send(()).is_err() {
+                return;
+            }
+            for scene in prefetch_official {
+                if crate::catalog::fetch_preview(&scene).is_some() {
+                    crate::webview::sync_cover_files([scene.id.as_str()]);
+                    if send.send(()).is_err() {
                         break;
                     }
                 }
-            });
-        } else {
-            self.cover_prefetch = None;
-        }
+            }
+        });
         self.library = library;
-        crate::webview::sync_cover_files(self.library.iter().map(|w| w.id.as_str()));
         self.cover_rev = self.cover_rev.wrapping_add(1);
         self.state_dirty = true;
         Ok(())
@@ -1646,6 +1789,7 @@ impl Panel {
                 source: source.with_frozen(desired),
                 scene: Box::new(draft.scene.clone()),
                 cfg: Box::new(Config::default()),
+                extra: Vec::new(),
             },
             vec![LoadTarget::new(self.index, screen)],
         ));
@@ -1653,7 +1797,7 @@ impl Panel {
     }
 
     pub fn load_pending(&self) -> bool {
-        self.pending_load.is_some()
+        self.pending_load.is_some() || self.photo_load.is_some()
     }
 
     fn is_applying(&self) -> bool {
@@ -1673,12 +1817,17 @@ impl Panel {
     }
 
     fn cancel_draft(&mut self) {
+        self.photo_cancelled = true;
+        self.photo_next = None;
         self.pending_load = None;
         self.prepared_preview = None;
         self.preview_source = None;
         self.preview_variant_target = None;
         self.preview_variant_failed = None;
         self.candidate = None;
+        self.workshop = None;
+        self.workshop_json = None;
+        crate::webview::clear_draft_covers();
         self.state_dirty = true;
     }
 
@@ -1706,6 +1855,7 @@ impl Panel {
                 source: loader::Source::imported(data.clone()).with_frozen(fixed_ice),
                 scene: Box::new(scene.clone()),
                 cfg: Box::new(Config::default()),
+                extra: Vec::new(),
             }
         } else {
             loader::Request::PackageFor {
@@ -1726,6 +1876,7 @@ impl Panel {
         self.thumbs = screen.thumbs.clone();
         self.candidate = Some(Draft {
             scene,
+            effects_edited: false,
             screen: screen.mon.id.clone(),
             device: screen.gpu.device_key(),
             name,
@@ -1818,6 +1969,44 @@ impl Panel {
     }
 
     pub unsafe fn poll_scene_load(&mut self, cfg: &mut Config, list: &mut [Screen]) -> bool {
+        if let Some((screen_id, mut scene, origin, rx)) = self.photo_load.take() {
+            match rx.try_recv() {
+                Ok(result) => {
+                    if let Some(next) = self.photo_next.take() {
+                        self.launch_photo(next);
+                        return true;
+                    }
+                    if !self.photo_cancelled
+                        && list.get(self.index).is_some_and(|s| s.mon.id == screen_id)
+                    {
+                        let result = result.and_then(|data| {
+                            scene.package = pack::parse(&data)?.0.id;
+                            scene.frozen_water = false;
+                            self.stage_workshop(&list[self.index], scene, data, origin)
+                        });
+                        if let Err(e) = result {
+                            self.notify(&format!("图片加载失败：{e}"));
+                        }
+                    }
+                    self.state_dirty = true;
+                    return true;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.photo_load = Some((screen_id, scene, origin, rx));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if let Some(next) = self.photo_next.take() {
+                        self.launch_photo(next);
+                        return true;
+                    }
+                    if !self.photo_cancelled {
+                        self.notify("图片加载任务已终止");
+                    }
+                    self.state_dirty = true;
+                    return true;
+                }
+            }
+        }
         let Some(mut load) = self.pending_load.take() else {
             return false;
         };
@@ -1872,7 +2061,12 @@ impl Panel {
         }
     }
 
-    unsafe fn import(&mut self, screen: &Screen, mut sc: Scene) -> Result<(), String> {
+    unsafe fn import(
+        &mut self,
+        screen: &Screen,
+        mut sc: Scene,
+        cfg: &Config,
+    ) -> Result<(), String> {
         let mut file = [0; 32768];
         let filter = w("Atmosphere\0*.atmos\0");
         let mut of = OPENFILENAMEW {
@@ -1890,14 +2084,21 @@ impl Panel {
         let data = read_package(String::from_utf16_lossy(&file).trim_end_matches('\0'))?;
         let manifest = pack::parse(&data)?.0;
         validate_import(&manifest)?;
+        if cfg.owns_workshop(&manifest.id) {
+            return Err("本机工坊作品只能从编辑入口覆盖".into());
+        }
         sc.package = pack::selection_id(&manifest.id).to_owned();
         self.stage(screen, sc, Some(data))?;
         Ok(())
     }
 
-    unsafe fn import_custom_image(&mut self, screen: &Screen, mut sc: Scene) -> Result<(), String> {
+    unsafe fn import_custom_image(&mut self, screen: &Screen, sc: Scene) -> Result<(), String> {
+        if self.is_applying() {
+            return Err("正在应用作品，请稍候".into());
+        }
         let mut file = [0; 32768];
-        let filter = w("图片文件 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0");
+        let filter =
+            w("图片文件 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0");
         let mut of = OPENFILENAMEW {
             lStructSize: size_of::<OPENFILENAMEW>() as _,
             hwndOwner: self.h,
@@ -1912,35 +2113,377 @@ impl Panel {
         }
         let path_str = String::from_utf16_lossy(&file);
         let path_str = path_str.trim_end_matches('\0');
-        let raw = std::fs::read(path_str).map_err(|e| format!("无法读取图片：{e}"))?;
-        let stem = std::path::Path::new(path_str)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("自定义壁纸");
-        let name: String = stem
-            .chars()
-            .filter(|c| !c.is_control())
-            .take(40)
-            .collect();
-        let name = if name.trim().is_empty() {
-            "自定义壁纸".to_owned()
-        } else {
-            name.trim().to_owned()
-        };
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&raw);
-        hasher.update(name.as_bytes());
-        let id = format!("custom-{:08x}", hasher.finalize());
-        let data = pack::build_custom_single_image(&id, &name, &raw)?;
-        crate::webview::invalidate_cover(&id);
-        sc.package = id;
-        sc.frozen_water = false;
+        let path = std::path::PathBuf::from(path_str);
+        let name = custom_auto_name(path.file_stem().and_then(|s| s.to_str()).unwrap_or(""));
+        let mut sc = sc;
         sc.custom_no_tint = false;
         sc.custom_sky = false;
-        self.stage(screen, sc, Some(data))?;
+        let id = self.new_workshop_id();
+        self.queue_photo(PhotoRequest {
+            screen_id: screen.mon.id.clone(),
+            scene: sc,
+            origin: WorkshopOrigin {
+                previous: None,
+                apply_trial: false,
+            },
+            work: Box::new(move || {
+                let raw = read_custom_image(&path)?;
+                let (_, _, image) = pack::normalize_custom_image(&raw, false, None)?;
+                pack::build_custom_scene(&id, &name, 1, &[(0, image)], None)
+            }),
+        });
         Ok(())
+    }
+
+    fn launch_photo(&mut self, request: PhotoRequest) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.photo_cancelled = false;
+        self.photo_load = Some((request.screen_id, request.scene, request.origin, rx));
+        self.state_dirty = true;
+        std::thread::spawn(move || {
+            let _ = tx.send((request.work)());
+        });
+    }
+    fn queue_photo(&mut self, request: PhotoRequest) {
+        if self.photo_load.is_some() {
+            // At most one image is decoded at a time. Drop any obsolete
+            // queued selection and suppress the old worker's result.
+            self.photo_next = Some(request);
+            self.photo_cancelled = true;
+            self.state_dirty = true;
+        } else {
+            self.launch_photo(request);
+        }
+    }
+
+    fn new_workshop_id(&self) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        for serial in 0u32.. {
+            let id = format!("custom-{now:x}-{serial:x}");
+            if pack::builtin(&id).is_none()
+                && find_scene_file(&id).is_none()
+                && !self.library.iter().any(|x| pack::same_scene(&x.id, &id))
+            {
+                return id;
+            }
+        }
+        unreachable!()
+    }
+
+    unsafe fn stage_workshop(
+        &mut self,
+        screen: &Screen,
+        scene: Scene,
+        data: Vec<u8>,
+        origin: WorkshopOrigin,
+    ) -> Result<(), String> {
+        let m = pack::parse(&data)?.0;
+        let slots = (0..pack::PARTS)
+            .filter(|&i| m.slot_mask() & (1u32 << i) != 0)
+            .collect();
+        let mut info = WorkshopJson {
+            name: m.name.clone(),
+            size: data.len(),
+            slots,
+            discrete: m
+                .seasons
+                .as_ref()
+                .is_some_and(|s| s.mode == pack::SeasonMode::Discrete),
+            schedule: m.seasons.map_or([301, 601, 901, 1201], |s| s.schedule),
+            replacing: origin.previous.is_some(),
+            revision: 0,
+            fallbacks: workshop_fallback_rows(m.slot_mask()),
+            fallback_description: String::new(),
+            apply_trial: origin.apply_trial,
+        };
+        let previous = crate::webview::take_draft_cover_cache();
+        self.stage(screen, scene, Some(data))?;
+        let raw = self
+            .candidate
+            .as_ref()
+            .and_then(|d| d.import.clone())
+            .ok_or("草稿资源不存在")?;
+        info.revision = crate::webview::prepare_draft_covers(raw, previous);
+        self.workshop = Some(origin);
+        self.workshop_json = Some(info);
+        self.state_dirty = true;
+        Ok(())
+    }
+
+    fn editable_workshop(&self, cfg: &Config, id: &str) -> Result<Vec<u8>, String> {
+        if !valid_id(id)
+            || pack::builtin(id).is_some()
+            || self
+                .official_catalog
+                .iter()
+                .any(|x| pack::same_scene(&x.id, id))
+        {
+            return Err("官方场景不可编辑或复制".into());
+        }
+        let path = find_scene_file(id).ok_or("未找到本机作品")?;
+        let data = read_package(&path.to_string_lossy())?;
+        let (m, slots) = pack::parse(&data)?;
+        if !m.id.eq_ignore_ascii_case(id) || !m.editable_custom() {
+            return Err("此场景包含不支持的附件，无法无损编辑".into());
+        }
+        let legacy = if m.slot_mask() == 1 {
+            let mut h = crc32fast::Hasher::new();
+            h.update(slots[0]);
+            h.update(m.name.as_bytes());
+            id.eq_ignore_ascii_case(&format!("custom-{:08x}", h.finalize()))
+        } else {
+            false
+        };
+        if !cfg.owns_workshop(id) && !legacy {
+            return Err("普通导入场景为只读，无法确认本机创建来源".into());
+        }
+        Ok(data)
+    }
+
+    fn workshop_bytes(&self) -> Result<(&[u8], WorkshopOrigin), String> {
+        if self.load_pending() {
+            return Err("图片仍在处理，请稍候".into());
+        }
+        let origin = self.workshop.clone().ok_or("请先打开工坊")?;
+        let raw = self
+            .candidate
+            .as_ref()
+            .and_then(|d| d.import.as_deref())
+            .ok_or("工坊草稿已取消")?;
+        Ok((raw, origin))
+    }
+
+    unsafe fn edit_workshop(
+        &mut self,
+        screen: &Screen,
+        cfg: &Config,
+        mut scene: Scene,
+        id: &str,
+    ) -> Result<(), String> {
+        if self.load_pending() {
+            return Err("资源仍在处理".into());
+        }
+        let raw = self.editable_workshop(cfg, id)?;
+        let (m, parts) = pack::parse(&raw)?;
+        let pieces = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.is_empty())
+            .map(|(i, b)| (i, b.to_vec()))
+            .collect::<Vec<_>>();
+        let next = pack::build_custom_scene(
+            id,
+            &m.name,
+            m.version.checked_add(1).ok_or("作品版本已达上限")?,
+            &pieces,
+            m.seasons.clone(),
+        )?;
+        if !pack::same_scene(&scene.package, id)
+            && let Some(pref) = cfg.workshop_effects(id)
+        {
+            scene.custom_no_tint = pref.no_tint;
+            scene.custom_sky = pref.sky;
+        }
+        scene.package = id.to_owned();
+        let origin = WorkshopOrigin {
+            previous: Some((id.to_owned(), raw.len(), crc32fast::hash(&raw))),
+            apply_trial: false,
+        };
+        self.stage_workshop(screen, scene, next, origin)
+    }
+
+    unsafe fn edit_workshop_slot(
+        &mut self,
+        screen: &Screen,
+        scene: Scene,
+        slot: usize,
+    ) -> Result<(), String> {
+        if slot >= pack::PARTS || matches!(slot, 7 | 9) {
+            return Err("无效图片槽位".into());
+        }
+        let (raw, origin) = self.workshop_bytes()?;
+        let raw = raw.to_vec();
+        let mut file = [0u16; 32768];
+        let filter =
+            w("图片文件 (*.png;*.jpg;*.jpeg;*.webp;*.bmp)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp\0");
+        let mut of = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as _,
+            hwndOwner: self.h,
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: file.as_mut_ptr(),
+            nMaxFile: file.len() as _,
+            Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if GetOpenFileNameW(&mut of) == 0 {
+            return Ok(());
+        }
+        let path = std::path::PathBuf::from(String::from_utf16_lossy(&file).trim_end_matches('\0'));
+        self.queue_photo(PhotoRequest {
+            screen_id: screen.mon.id.clone(),
+            scene,
+            origin,
+            work: Box::new(move || {
+                let (m, parts) = pack::parse(&raw)?;
+                let input = read_custom_image(&path)?;
+                let target = if slot == 0 && m.slot_mask() == 1 {
+                    None
+                } else {
+                    Some(pack::custom_image_dimensions(parts[0])?)
+                };
+                let (_, _, img) =
+                    pack::normalize_custom_image(&input, matches!(slot, 8 | 21), target)?;
+                let mut pieces = parts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, b)| *i != slot && !b.is_empty())
+                    .map(|(i, b)| (i, b.to_vec()))
+                    .collect::<Vec<_>>();
+                pieces.push((slot, img));
+                // New multi-image packages must use normalized static WebP.
+                // The existing legacy image is normalized only when upgrading.
+                if pieces.len() > 1 && m.slot_mask() == 1 && slot != 0 {
+                    if let Some(clear) = pieces.iter_mut().find(|x| x.0 == 0) {
+                        let (_, _, img) = pack::normalize_custom_image(&clear.1, false, target)?;
+                        clear.1 = img;
+                    }
+                }
+                pack::build_custom_scene(&m.id, &m.name, m.version, &pieces, m.seasons)
+            }),
+        });
+        Ok(())
+    }
+
+    unsafe fn rebuild_workshop(
+        &mut self,
+        screen: &Screen,
+        mut scene: Scene,
+        name: Option<String>,
+        schedule: Option<(bool, [u32; 4])>,
+        remove: Option<(usize, bool)>,
+        copy: bool,
+    ) -> Result<(), String> {
+        let (raw, mut origin) = self.workshop_bytes()?;
+        let (m, parts) = pack::parse(raw)?;
+        let name = name.unwrap_or_else(|| m.name.clone());
+        let seasons = schedule
+            .map(|(discrete, schedule)| {
+                if !discrete && m.slot_mask() == 1 {
+                    return None;
+                }
+                Some(pack::Seasons {
+                    mode: if discrete {
+                        pack::SeasonMode::Discrete
+                    } else {
+                        pack::SeasonMode::Blend
+                    },
+                    schedule,
+                })
+            })
+            .unwrap_or(m.seasons);
+        let mut omitted = vec![];
+        if let Some((slot, cascade)) = remove {
+            if slot == 0 {
+                return Err("主图不能移除".into());
+            }
+            if slot >= pack::PARTS {
+                return Err("无效图片槽位".into());
+            }
+            omitted.push(slot);
+            let children: &[usize] = match slot {
+                1 => &[22, 23],
+                2 => &[24, 25],
+                3 => &[19, 20],
+                10 => &[14, 16],
+                11 => &[15, 17],
+                4 => &[12, 13],
+                8 => &[21],
+                _ => &[],
+            };
+            let affected = children.iter().any(|i| !parts[*i].is_empty());
+            let orphan_snow = matches!(slot, 4 | 10 | 11)
+                && [4, 10, 11]
+                    .iter()
+                    .all(|i| *i == slot || parts[*i].is_empty())
+                && !parts[21].is_empty();
+            if (affected || orphan_snow) && !cascade {
+                return Err("移除该晴图会同时移除附属阴夜图或雪态遮罩，请确认".into());
+            }
+            omitted.extend_from_slice(children);
+            if orphan_snow {
+                omitted.push(21);
+            }
+        }
+        let pieces = parts
+            .iter()
+            .enumerate()
+            .filter(|(i, b)| !b.is_empty() && !omitted.contains(i))
+            .map(|(i, b)| (i, b.to_vec()))
+            .collect::<Vec<_>>();
+        let (id, version) = if copy {
+            origin.previous = None;
+            (self.new_workshop_id(), 1)
+        } else {
+            (m.id, m.version)
+        };
+        let data = pack::build_custom_scene(&id, &name, version, &pieces, seasons)?;
+        scene.package = id;
+        self.stage_workshop(screen, scene, data, origin)
+    }
+
+    unsafe fn export_workshop(&self, cfg: &Config, id: &str) -> Result<(), String> {
+        let raw = self.editable_workshop(cfg, id)?;
+        let (manifest, parts) = pack::parse(&raw)?;
+        if manifest.is_legacy_single()
+            && pack::may_contain_photo_metadata(parts[0])
+            && MessageBoxW(
+                self.h,
+                w("此作品保留了原始照片。导出的场景包可能包含拍摄地点、设备等 EXIF 信息。是否继续导出？").as_ptr(),
+                w("导出作品").as_ptr(),
+                MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+            ) != IDYES
+        {
+            return Ok(());
+        }
+        let mut file = [0u16; 32768];
+        let suggest = w(&format!("{id}.atmos"));
+        file[..suggest.len()].copy_from_slice(&suggest);
+        let filter = w("Atmosphere\0*.atmos\0");
+        let ext = w("atmos");
+        let mut of = OPENFILENAMEW {
+            lStructSize: size_of::<OPENFILENAMEW>() as _,
+            hwndOwner: self.h,
+            lpstrFilter: filter.as_ptr(),
+            lpstrFile: file.as_mut_ptr(),
+            nMaxFile: file.len() as _,
+            lpstrDefExt: ext.as_ptr(),
+            Flags: OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
+            ..Default::default()
+        };
+        if GetSaveFileNameW(&mut of) == 0 {
+            return Ok(());
+        }
+        let target =
+            std::path::PathBuf::from(String::from_utf16_lossy(&file).trim_end_matches('\0'));
+        if let Ok(parent) = target
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .canonicalize()
+        {
+            if scenes_dir()
+                .canonicalize()
+                .is_ok_and(|dir| parent.starts_with(dir))
+                || crate::model::path("")
+                    .canonicalize()
+                    .is_ok_and(|dir| parent == dir)
+            {
+                return Err("请导出到场景库之外，避免绕过作品版本管理".into());
+            }
+        }
+        std::fs::write(&target, raw).map_err(|e| format!("导出失败：{e}"))
     }
 
     unsafe fn start_apply(&mut self, cfg: &mut Config, list: &mut [Screen]) -> Result<(), String> {
@@ -1970,15 +2513,62 @@ impl Panel {
         {
             return Err("目标显示器已更改，请重新预览".into());
         }
+        let desired = self.workshop.as_ref().map_or_else(
+            || draft.scene.clone(),
+            |origin| {
+                workshop_apply_scene(
+                    cfg.scene(&list[selected].mon.id),
+                    &draft.scene,
+                    origin.apply_trial,
+                )
+            },
+        );
+        let mut must_prepare = desired != draft.scene;
         let mut next = cfg.clone();
-        *next.edit(&list[selected].mon.id) = draft.scene.clone();
+        *next.edit(&list[selected].mon.id) = desired.clone();
+        let extra: Vec<Scene> = if actual.rules.modern {
+            list.iter()
+                .enumerate()
+                .filter(|(i, screen)| {
+                    *i != selected
+                        && pack::same_scene(&next.scene(&screen.mon.id).package, &desired.package)
+                        && (draft.import.is_some()
+                            || next.scene(&screen.mon.id).package
+                                != cfg.scene(&screen.mon.id).package)
+                })
+                .map(|(_, screen)| next.scene(&screen.mon.id).clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        // A preset can change after the preview loaded, before its new frame
+        // has streamed. Check the selected screen as well as its peers.
+        if actual.rules.modern
+            && let Some(backing) = actual.backing()
+        {
+            let meta = actual.meta();
+            for peer in std::iter::once(&desired).chain(&extra) {
+                let (l, d) = gpu::initial_masks_for_scene(
+                    peer,
+                    &next,
+                    &meta,
+                    backing.format,
+                    backing.available_layers(),
+                    backing.available_depths(),
+                );
+                must_prepare |= l & !actual.resident_layers_mask() != 0
+                    || d & !actual.resident_depths_mask() != 0;
+            }
+        }
         let targets = list
             .iter()
             .enumerate()
             .filter(|(i, screen)| {
-                *i != selected
-                    && screen.gpu.device_key() != draft.device
-                    && pack::same_scene(&next.scene(&screen.mon.id).package, &draft.scene.package)
+                if *i == selected {
+                    return must_prepare;
+                }
+                screen.gpu.device_key() != draft.device
+                    && pack::same_scene(&next.scene(&screen.mon.id).package, &desired.package)
                     && (draft.import.is_some()
                         || next.scene(&screen.mon.id).package != cfg.scene(&screen.mon.id).package)
             })
@@ -1992,8 +2582,9 @@ impl Panel {
                 LoadKind::Apply,
                 loader::Request::ExactFor {
                     source,
-                    scene: Box::new(draft.scene.clone()),
+                    scene: Box::new(desired),
                     cfg: Box::new(next),
+                    extra,
                 },
                 targets,
             ));
@@ -2021,7 +2612,12 @@ impl Panel {
         {
             return Err("场景文件已更新，请重新选择".into());
         }
-        let current = self.prepared_preview.clone().ok_or("场景资源尚未准备")?;
+        let current = prepared
+            .iter()
+            .find(|(i, _)| *i == selected)
+            .map(|(_, p)| p.clone())
+            .or_else(|| self.prepared_preview.clone())
+            .ok_or("场景资源尚未准备")?;
         if self
             .preview_variant_target
             .is_some_and(|target| current.0.frozen_water != target)
@@ -2031,9 +2627,21 @@ impl Panel {
         {
             return Err("河面状态已变化，请等待场景准备完毕后再应用".into());
         }
+        let desired = self.workshop.as_ref().map_or_else(
+            || draft.scene.clone(),
+            |origin| {
+                workshop_apply_scene(
+                    cfg.scene(&list[selected].mon.id),
+                    &draft.scene,
+                    origin.apply_trial,
+                )
+            },
+        );
         let mut next = cfg.clone();
-        *next.edit(&list[selected].mon.id) = draft.scene.clone();
-        prepared.push((selected, current.clone()));
+        *next.edit(&list[selected].mon.id) = desired;
+        if !prepared.iter().any(|(i, _)| *i == selected) {
+            prepared.push((selected, current.clone()));
+        }
         for (i, screen) in list.iter().enumerate() {
             let key = &next.scene(&screen.mon.id).package;
             if (key != &cfg.scene(&screen.mon.id).package
@@ -2059,16 +2667,55 @@ impl Panel {
         } else {
             None
         };
-        next.store()?;
+        if let Some((key, bytes)) = install.as_ref() {
+            if let Some(origin) = self.workshop.as_ref() {
+                let m = pack::parse(bytes)?.0;
+                if let Some((old_id, len, crc)) = origin.previous.as_ref() {
+                    let old = self.editable_workshop(cfg, old_id)?;
+                    if key != old_id || old.len() != *len || crc32fast::hash(&old) != *crc {
+                        return Err("作品已发生变化，请重新编辑".into());
+                    }
+                    let old_m = pack::parse(&old)?.0;
+                    if old_m.version.checked_add(1) != Some(m.version) {
+                        return Err("作品版本不匹配".into());
+                    }
+                } else if find_scene_file(key).is_some()
+                    || pack::builtin(key).is_some()
+                    || self
+                        .official_catalog
+                        .iter()
+                        .any(|x| pack::same_scene(&x.id, key))
+                {
+                    return Err("新作品 ID 已被占用，请另存".into());
+                }
+                if !next.owns_workshop(key) {
+                    next.workshop_owned.insert(key.clone());
+                }
+            } else if cfg.owns_workshop(key) {
+                return Err("本机工坊作品只能从编辑入口覆盖".into());
+            }
+        }
+        if self.workshop.is_some() || draft.effects_edited {
+            next.remember_workshop_effects(&draft.scene);
+        }
         let imported = install.is_some();
         let saved_key = if let Some((key, bytes)) = install {
-            if let Err(e) = save_scene(&key, bytes) {
-                cfg.store()
-                    .map_err(|restore| format!("场景保存失败：{e}。配置恢复失败：{restore}"))?;
-                return Err(format!("场景文件保存失败：{e}"));
+            if let Some(origin) = &self.workshop {
+                // Prepare all affected displays before persisting either file.
+                let expected = origin.previous.as_ref().map(|&(_, len, crc)| (len, crc));
+                crate::model::commit_workshop_package(&key, bytes, &next, expected)?;
+            } else {
+                // Keep existing ordinary scene import/official upgrade contract.
+                next.store()?;
+                if let Err(e) = save_scene(&key, bytes) {
+                    cfg.store()
+                        .map_err(|restore| format!("场景保存失败：{e}。配置恢复失败：{restore}"))?;
+                    return Err(format!("场景文件保存失败：{e}"));
+                }
             }
             Some(key)
         } else {
+            next.store()?;
             None
         };
         for (i, scene) in prepared {
@@ -2134,7 +2781,11 @@ impl Panel {
         next.store()?;
         let removed_any = remove.is_some();
         let result = if let Some(key) = remove {
-            remove_scene(&key)
+            let r = remove_scene(&key);
+            if r.is_ok() {
+                crate::webview::invalidate_cover(&key);
+            }
+            r
         } else {
             Ok(())
         };
@@ -2406,8 +3057,7 @@ impl Panel {
                     .iter()
                     .position(|w| pack::same_scene(&w.id, &pkg_id))
                 {
-                    persist_needed |=
-                        self.command(LIBRARY_BASE + idx, cfg, list, paused)?;
+                    persist_needed |= self.command(LIBRARY_BASE + idx, cfg, list, paused)?;
                 }
             }
             WebAction::DownloadWallpaper { id: pkg_id } => {
@@ -2420,6 +3070,9 @@ impl Panel {
                     if let Some(scene) = entry.official
                         && (!entry.installed || entry.update_available)
                     {
+                        if cfg.owns_workshop(&scene.id) {
+                            return Err("官方场景与本机工坊作品 ID 冲突，已取消下载".into());
+                        }
                         if self.downloader.active_id().is_some() {
                             self.notify("已有场景正在下载，请稍候");
                         } else {
@@ -2454,6 +3107,53 @@ impl Panel {
                 wake_device(list, self.index)?;
                 self.import_custom_image(&list[self.index], sc)?;
             }
+            WebAction::EditWorkshop { id } => {
+                wake_device(list, self.index)?;
+                self.edit_workshop(&list[self.index], cfg, sc, &id)?;
+            }
+            WebAction::WorkshopSlot { slot } => {
+                self.edit_workshop_slot(&list[self.index], sc, slot)?
+            }
+            WebAction::RemoveWorkshopSlot { slot, cascade } => self.rebuild_workshop(
+                &list[self.index],
+                sc,
+                None,
+                None,
+                Some((slot, cascade)),
+                false,
+            )?,
+            WebAction::WorkshopMeta {
+                name,
+                discrete,
+                schedule,
+            } => self.rebuild_workshop(
+                &list[self.index],
+                sc,
+                Some(name),
+                Some((discrete, schedule)),
+                None,
+                false,
+            )?,
+            WebAction::SetWorkshopTrial { apply } => {
+                if self.load_pending() {
+                    return Err("作品仍在处理，请稍候".into());
+                }
+                if let Some(origin) = self.workshop.as_mut() {
+                    origin.apply_trial = apply;
+                    if let Some(json) = self.workshop_json.as_mut() {
+                        json.apply_trial = apply;
+                    }
+                    self.state_dirty = true;
+                } else {
+                    return Err("请先打开工坊".into());
+                }
+            }
+            WebAction::SaveWorkshopAs => {
+                self.rebuild_workshop(&list[self.index], sc, None, None, None, true)?
+            }
+            WebAction::ExportWorkshop { id } => {
+                self.export_workshop(cfg, &id)?;
+            }
             WebAction::SetCustomEffects {
                 custom_tint,
                 custom_sky,
@@ -2462,12 +3162,18 @@ impl Panel {
                     self.notify("正在应用，稍候调整效果或取消");
                 } else {
                     let mut next = sc.clone();
-                    next.custom_no_tint = !custom_tint;
-                    next.custom_sky = custom_sky;
+                    if let Some(tint) = custom_tint {
+                        next.custom_no_tint = !tint;
+                    }
+                    if let Some(sky) = custom_sky {
+                        next.custom_sky = sky;
+                    }
                     if next != sc {
                         if let Some(draft) = &mut self.candidate {
                             draft.scene = next;
+                            draft.effects_edited = true;
                         } else {
+                            cfg.remember_workshop_effects(&next);
                             *cfg.edit(&id) = next;
                             persist_needed = true;
                         }
@@ -2848,7 +3554,11 @@ impl Panel {
                         }
                     ))
                 }
-                options(self.h, 400, &v.iter().map(String::as_str).collect::<Vec<_>>())
+                options(
+                    self.h,
+                    400,
+                    &v.iter().map(String::as_str).collect::<Vec<_>>(),
+                )
             }
             36 => {
                 let n = chrono::Utc::now().timestamp_subsec_nanos() as usize;
@@ -2906,6 +3616,9 @@ impl Panel {
                 } else if self.downloader.active_id().is_some() {
                     self.notify("正在下载其他官方壁纸，请稍候或先点击取消");
                 } else if let Some(scene) = official {
+                    if cfg.owns_workshop(&scene.id) {
+                        return Err("官方场景与本机工坊作品 ID 冲突，已取消下载".into());
+                    }
                     self.notify(&format!("开始下载「{}」", scene.name));
                     self.downloader.start(scene);
                     self.state_dirty = true;
@@ -2920,6 +3633,9 @@ impl Panel {
             } else {
                 let mut scene = sc;
                 scene.package.clone_from(&item.id);
+                let prefs = cfg.workshop_effects(&item.id);
+                scene.custom_no_tint = prefs.is_some_and(|p| p.no_tint);
+                scene.custom_sky = prefs.is_some_and(|p| p.sky);
                 wake_device(list, self.index)?;
                 self.stage(&list[self.index], scene, None)?;
                 return Ok(false);
@@ -3099,7 +3815,7 @@ impl Panel {
             }
             22 => {
                 wake_device(list, self.index)?;
-                self.import(&list[self.index], sc)?;
+                self.import(&list[self.index], sc, cfg)?;
                 return Ok(false);
             }
             33 => {
@@ -3182,6 +3898,7 @@ impl Panel {
 }
 
 fn edit_environment(s: &mut Scene, a: usize, date: &str) -> Result<(), String> {
+    let (no_tint, sky) = (s.custom_no_tint, s.custom_sky);
     if matches!(a, 240..=308) && s.mode == 3 {
         s.mode = 0;
     }
@@ -3268,12 +3985,299 @@ fn edit_environment(s: &mut Scene, a: usize, date: &str) -> Result<(), String> {
     if s.mode != 2 || s.season != 4 {
         s.frozen_water = false;
     }
+    s.custom_no_tint = no_tint;
+    s.custom_sky = sky;
     Ok(())
+}
+
+fn custom_auto_name(stem: &str) -> String {
+    let mut name = String::new();
+    for ch in stem.trim().chars().filter(|c| !c.is_control()).take(40) {
+        if name.len() + ch.len_utf8() > 100 {
+            break;
+        }
+        name.push(ch);
+    }
+    let name = name.trim();
+    if name.is_empty() {
+        "自定义壁纸".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+fn read_custom_image(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const LIMIT: u64 = 32 * 1024 * 1024;
+    let f = std::fs::File::open(path).map_err(|e| format!("无法读取图片：{e}"))?;
+    let size = f.metadata().map_err(|e| e.to_string())?.len();
+    if size > LIMIT {
+        return Err("图片不得超过 32 MiB".into());
+    }
+    let mut data = Vec::with_capacity(size as usize);
+    f.take(LIMIT + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| format!("无法读取图片：{e}"))?;
+    if data.len() as u64 > LIMIT {
+        return Err("图片不得超过 32 MiB".into());
+    }
+    Ok(data)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Requires isolated LOCALAPPDATA, installed WebView2 Runtime and hidden native window; no GPU/desktop wallpaper"]
+    fn actual_workshop_webview_dom() {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        let home = std::env::var_os("LOCALAPPDATA").expect("isolated LOCALAPPDATA");
+        assert!(std::path::PathBuf::from(home).ends_with("workshop-webview-sandbox"));
+        unsafe fn pump() {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        unsafe fn eval(host: &WebViewHost, js: &str) -> serde_json::Value {
+            let rx = host.qa_eval(js).unwrap();
+            let started = Instant::now();
+            loop {
+                pump();
+                match rx.try_recv() {
+                    Ok(result) => {
+                        return serde_json::from_str(&result.unwrap())
+                            .unwrap_or(serde_json::Value::Null);
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(e) => panic!("WebView script completion: {e}"),
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(15),
+                    "WebView script timeout"
+                );
+            }
+        }
+        unsafe fn wait_js(host: &WebViewHost, js: &str) {
+            let started = Instant::now();
+            loop {
+                if eval(host, js) == serde_json::Value::Bool(true) {
+                    return;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(30),
+                    "DOM condition timeout: {js}"
+                );
+            }
+        }
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let hwnd = CreateWindowExW(
+                0,
+                w("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1180,
+                820,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let host = WebViewHost::new(hwnd, WEB_MSG);
+            host.ensure_created();
+            let started = Instant::now();
+            let mut ready = false;
+            while !ready {
+                pump();
+                assert!(!host.take_failed(), "WebView initialization failed");
+                ready = host.take_messages().iter().any(|raw| {
+                    matches!(serde_json::from_str::<WebAction>(raw), Ok(WebAction::Ready))
+                });
+                assert!(
+                    started.elapsed() < Duration::from_secs(40),
+                    "WebView ready timeout"
+                );
+            }
+            let mut scene = Scene {
+                package: "custom-webview-qa".into(),
+                ..Default::default()
+            };
+            let mut state = UiStateJson {
+                version: "qa".into(),
+                scenes_dir: "QA isolated".into(),
+                screens: vec![ScreenStateJson {
+                    id: "qa".into(),
+                    name: "QA".into(),
+                    package_id: scene.package.clone(),
+                    reason: "hidden".into(),
+                    w: 1920,
+                    h: 1080,
+                }],
+                scene: Some(SceneJson::from(&scene)),
+                live_package: "".into(),
+                package_name: "单图试验".into(),
+                has_candidate: true,
+                is_custom_image: true,
+                custom_sky_available: true,
+                workshop: Some(WorkshopJson {
+                    name: "单图试验".into(),
+                    size: 1234,
+                    slots: vec![0],
+                    schedule: [301, 601, 901, 1201],
+                    revision: 1,
+                    fallbacks: workshop_fallback_rows(1),
+                    fallback_description: "当前晴图程序化调色".into(),
+                    ..Default::default()
+                }),
+                fps: 60,
+                scale: 100,
+                updater: Some(UpdaterJson {
+                    status: "qa".into(),
+                    detail: "".into(),
+                    button: "检查".into(),
+                    busy: false,
+                    has_update: false,
+                }),
+                ..Default::default()
+            };
+            host.post_state(serde_json::to_string(&state).unwrap());
+            wait_js(
+                &host,
+                r#"document.getElementById('workshop-name')?.value === '单图试验' && document.body.innerText.includes('原图光影调色') && document.body.innerText.includes('天空与云层特效')"#,
+            );
+            assert_eq!(
+                eval(
+                    &host,
+                    r#"(()=>{let s=[...document.querySelectorAll('summary')].find(x=>x.textContent.includes('高级场景设置')); if(!s)return false;s.click();let r=[...document.querySelectorAll('summary')].find(x=>x.textContent.includes('查看实际图层来源'));if(!r)return false;r.click();return true})()"#
+                ),
+                serde_json::Value::Bool(true)
+            );
+            wait_js(
+                &host,
+                r#"document.body.innerText.includes('没有地面雪图') && document.body.innerText.includes('当前晴图程序化调色')"#,
+            );
+            let _ = host.take_messages();
+            assert_eq!(
+                eval(
+                    &host,
+                    r#"(()=>{let l=[...document.querySelectorAll('label')].find(x=>x.textContent.includes('原图光影调色'));if(!l)return false;l.click();return true})()"#
+                ),
+                serde_json::Value::Bool(true)
+            );
+            let started = Instant::now();
+            loop {
+                pump();
+                if host.take_messages().iter().any(|raw| {
+                    matches!(
+                        serde_json::from_str::<WebAction>(raw),
+                        Ok(WebAction::SetCustomEffects {
+                            custom_tint: Some(false),
+                            custom_sky: None
+                        })
+                    )
+                }) {
+                    break;
+                }
+                assert!(
+                    started.elapsed() < Duration::from_secs(15),
+                    "React switch action did not reach native bridge"
+                );
+            }
+            scene.custom_no_tint = true;
+            state.scene = Some(SceneJson::from(&scene));
+            state.custom_sky_available = false;
+            let w = state.workshop.as_mut().unwrap();
+            w.slots = vec![0, 1, 6, 8, 11];
+            w.fallbacks =
+                workshop_fallback_rows((1 << 0) | (1 << 1) | (1 << 6) | (1 << 8) | (1 << 11));
+            w.fallback_description = "保持当前底图".into();
+            host.post_state(serde_json::to_string(&state).unwrap());
+            wait_js(
+                &host,
+                r#"document.body.innerText.includes('保持当前底图') && document.body.innerText.includes('地面积雪最多到中雪') && !document.body.innerText.includes('天空与云层特效') && document.querySelectorAll('tbody tr').length===5"#,
+            );
+            host.close();
+            DestroyWindow(hwnd);
+            CoUninitialize();
+            eprintln!(
+                "V7_WEBVIEW_DOM_PASS collapsed_single_to_advanced=true real_bridge_toggle=true native_source_matrix=true actual_mask_hides_sky_switch=true"
+            );
+        }
+    }
+
+    #[test]
+    fn workshop_trial_is_opt_in_and_preserves_effects() {
+        let live = Scene {
+            package: "mountain".into(),
+            mode: 0,
+            kind: 4,
+            hour: Some(10.),
+            season: 2,
+            ..Default::default()
+        };
+        let trial = Scene {
+            package: "custom-test".into(),
+            mode: 2,
+            kind: 11,
+            hour: Some(18.),
+            season: 4,
+            custom_no_tint: true,
+            custom_sky: true,
+            ..Default::default()
+        };
+        let resolved = workshop_apply_scene(&live, &trial, false);
+        assert_eq!(
+            (resolved.mode, resolved.kind, resolved.hour, resolved.season),
+            (live.mode, live.kind, live.hour, live.season)
+        );
+        assert_eq!(resolved.package, trial.package);
+        assert!(resolved.custom_no_tint && resolved.custom_sky);
+        assert!(workshop_apply_scene(&live, &trial, true) == trial);
+    }
+
+    #[test]
+    fn workshop_fallbacks_use_actual_renderer_cells() {
+        let rows = workshop_fallback_rows((1 << 0) | (1 << 1) | (1 << 6) | (1 << 11));
+        let spring = &rows[1];
+        assert_eq!((spring.base, spring.night), (1, None));
+        assert_eq!((rows[2].base, rows[2].night), (0, Some(6)));
+        assert_eq!(rows[4].requested, 11);
+        assert_eq!(rows[4].night, None);
+        assert_eq!(rows.len(), 5);
+    }
+
+    #[test]
+    fn custom_options_survive_modes_and_presets() {
+        let mut scene = Scene::default();
+        scene.custom_no_tint = true;
+        scene.custom_sky = true;
+        for action in (210..230).chain(200..204) {
+            edit_environment(&mut scene, action, "").unwrap();
+            assert!(scene.custom_no_tint && scene.custom_sky, "{action}");
+        }
+    }
+
+    #[test]
+    fn automatic_photo_name_respects_utf8_byte_budget() {
+        for source in [
+            "汉".repeat(34),
+            "😀".repeat(40),
+            "a".repeat(41),
+            "\x00".into(),
+        ] {
+            let name = custom_auto_name(&source);
+            assert!(!name.is_empty() && name.len() <= 100 && name.chars().count() <= 40);
+        }
+    }
 
     #[test]
     #[ignore = "Requires isolated LOCALAPPDATA and hidden native D3D11 windows"]
@@ -3368,6 +4372,402 @@ mod tests {
             let mut paused = false;
             panel.command(32, &mut cfg, &mut list, &mut paused).unwrap();
             assert!(panel.candidate.is_none());
+            drop(panel);
+            DestroyWindow(background);
+            DestroyWindow(hwnd);
+        }
+    }
+
+    #[test]
+    fn read_photo_rejects_oversize_before_read() {
+        let file = std::env::temp_dir().join(format!(
+            "atmos-photo-limit-{}-{}.bmp",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&file)
+            .unwrap();
+        f.set_len(32 * 1024 * 1024 + 1).unwrap();
+        drop(f);
+        let result = read_custom_image(&file);
+        std::fs::remove_file(file).unwrap();
+        assert!(result.unwrap_err().contains("32 MiB"));
+    }
+
+    #[test]
+    #[ignore = "Requires isolated LOCALAPPDATA and hidden native D3D11 windows"]
+    fn actual_workshop_native_edit_apply_cancel() {
+        let root = std::env::var_os("ATMOSPHERE_QA_BUILTINS_ROOT").expect("isolated root");
+        assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
+        assert!(std::path::PathBuf::from(root).ends_with("workshop-ui-sandbox"));
+        assert!(installed().unwrap().is_empty());
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            let layer = w("AtmosphereLayer");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(DefWindowProcW),
+                hInstance: instance,
+                lpszClassName: layer.as_ptr(),
+                ..Default::default()
+            });
+            let hwnd = CreateWindowExW(
+                0,
+                w("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1096,
+                728,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let background = CreateWindowExW(
+                0,
+                w("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                960,
+                540,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            assert!(!background.is_null());
+            let g = gpu::Renderer::new(background, 960, 540).unwrap();
+            let mut list = [Screen {
+                h: background,
+                mon: Monitor {
+                    rect: RECT {
+                        left: 0,
+                        top: 0,
+                        right: 960,
+                        bottom: 540,
+                    },
+                    id: "qa".into(),
+                },
+                gpu: g,
+                thumbs: Rc::default(),
+                layers_changed: false,
+                frames: 0,
+                t: 0.,
+                last: None,
+                quiet_since: None,
+                restore_retry: None,
+                reason: "QA hidden".into(),
+                sim: Simulation::default(),
+            }];
+            let initial = list[0].prepare("").unwrap();
+            list[0].apply(initial);
+            let mut cfg = Config {
+                fps: 60,
+                scale: 100,
+                disable_accent_sync: true,
+                disable_update_check: true,
+                ..Default::default()
+            };
+            cfg.common = Scene::preset(1);
+            cfg.store().unwrap();
+            let mut panel = Panel::new(hwnd);
+            panel.refresh(&list[0]);
+            panel.reload_library().unwrap();
+            let mut paused = false;
+            let mut bmp = vec![0u8; 54 + 64 * 64 * 3];
+            let len = bmp.len() as u32;
+            bmp[..2].copy_from_slice(b"BM");
+            bmp[2..6].copy_from_slice(&len.to_le_bytes());
+            bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+            bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+            bmp[18..22].copy_from_slice(&64u32.to_le_bytes());
+            bmp[22..26].copy_from_slice(&64u32.to_le_bytes());
+            bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+            bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+            for px in bmp[54..].chunks_exact_mut(3) {
+                px.copy_from_slice(&[52, 101, 150]);
+            }
+            let (_, _, photo) = pack::normalize_custom_image(&bmp, false, None).unwrap();
+            let id = "custom-workshop-qa";
+            let data = pack::build_custom_scene(
+                id,
+                "工作台原图",
+                1,
+                &[(0, photo.clone()), (1, photo.clone()), (23, photo)],
+                None,
+            )
+            .unwrap();
+            let scene = Scene {
+                package: id.into(),
+                ..Scene::default()
+            };
+            let stale = pack::build_custom_scene(
+                "custom-stale-qa",
+                "stale",
+                1,
+                &[(0, pack::parse(&data).unwrap().1[0].to_vec())],
+                None,
+            )
+            .unwrap();
+            panel.queue_photo(PhotoRequest {
+                screen_id: "qa".into(),
+                scene: scene.clone(),
+                origin: WorkshopOrigin {
+                    previous: None,
+                    apply_trial: false,
+                },
+                work: Box::new(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    Ok(stale)
+                }),
+            });
+            let last = data.clone();
+            panel.queue_photo(PhotoRequest {
+                screen_id: "qa".into(),
+                scene,
+                origin: WorkshopOrigin {
+                    previous: None,
+                    apply_trial: false,
+                },
+                work: Box::new(move || Ok(last)),
+            });
+            let poll = |panel: &mut Panel, cfg: &mut Config, list: &mut [Screen]| {
+                let start = Instant::now();
+                while panel.load_pending() {
+                    panel.poll_scene_load(cfg, list);
+                    assert!(start.elapsed() < Duration::from_secs(30));
+                    std::thread::sleep(Duration::from_millis(8));
+                }
+            };
+            poll(&mut panel, &mut cfg, &mut list);
+            assert!(panel.candidate.is_some() && panel.prepared_preview.is_some());
+            assert_eq!(panel.candidate.as_ref().unwrap().scene.package, id);
+            assert!(find_scene_file("custom-stale-qa").is_none());
+            assert!(find_scene_file(id).is_none());
+            panel
+                .handle_web_message(
+                    r#"{"type":"setCustomEffects","customTint":false}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            panel
+                .handle_web_message(
+                    r#"{"type":"setCustomEffects","customSky":true}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            panel
+                .handle_web_message(
+                    r#"{"type":"setMode","mode":1}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            assert!(
+                panel.candidate.as_ref().unwrap().scene.custom_no_tint
+                    && panel.candidate.as_ref().unwrap().scene.custom_sky
+            );
+            panel
+                .handle_web_message(r#"{"type":"applyDraft"}"#, &mut cfg, &mut list, &mut paused)
+                .unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            assert_eq!(
+                cfg.common.mode,
+                Scene::preset(1).mode,
+                "trial mode must not silently replace live mode"
+            );
+            assert!(cfg.workshop_owned.contains(id));
+            assert_eq!(cfg.common.package, id);
+            assert_eq!(std::fs::read(find_scene_file(id).unwrap()).unwrap(), data);
+            let restored = Config::load();
+            assert!(
+                restored.workshop_preferences[id].no_tint && restored.workshop_preferences[id].sky
+            );
+            // An ordinary package may spell an owned ID differently on Windows.
+            let alias = id.to_ascii_uppercase();
+            let primary = pack::parse(&data).unwrap().1[0].to_vec();
+            let other =
+                pack::build_custom_scene(&alias, "外部同名包", 1, &[(0, primary.clone())], None)
+                    .unwrap();
+            let mut imported = cfg.common.clone();
+            imported.package = alias;
+            panel.stage(&list[0], imported, Some(other)).unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            assert!(
+                panel
+                    .start_apply(&mut cfg, &mut list)
+                    .unwrap_err()
+                    .contains("工坊")
+            );
+            assert_eq!(std::fs::read(find_scene_file(id).unwrap()).unwrap(), data);
+            assert_eq!(Config::load().common.package, id);
+            panel.cancel_draft();
+
+            // Re-select an existing work, change only its preview options and
+            // switch to a cold summer preset before the next preview draw.
+            let second = "custom-test-second";
+            let b = pack::build_custom_scene(second, "另一张", 1, &[(0, primary)], None).unwrap();
+            save_scene(second, &b).unwrap();
+            panel.reload_library().unwrap();
+            let select = |p: &mut Panel, c: &mut Config, screens: &mut [Screen], key: &str| {
+                let i = p.library.iter().position(|item| item.id == key).unwrap();
+                p.command(LIBRARY_BASE + i, c, screens, &mut false).unwrap();
+                poll(p, c, screens);
+            };
+            select(&mut panel, &mut cfg, &mut list, second);
+            panel.start_apply(&mut cfg, &mut list).unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            select(&mut panel, &mut cfg, &mut list, id);
+            panel
+                .handle_web_message(
+                    r#"{"type":"setCustomEffects","customTint":true,"customSky":false}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            assert_eq!(panel.draft_layers().unwrap().resident_layers_mask(), 1 << 1);
+            panel
+                .command(215, &mut cfg, &mut list, &mut paused)
+                .unwrap();
+            panel.start_apply(&mut cfg, &mut list).unwrap();
+            assert!(panel.is_applying());
+            assert_eq!(Config::load().common.package, second);
+            poll(&mut panel, &mut cfg, &mut list);
+            assert_eq!(list[0].gpu.layers.resident_layers_mask(), 1);
+            assert_eq!(
+                Config::load().workshop_effects(id),
+                Some(Default::default())
+            );
+            assert_eq!(std::fs::read(find_scene_file(id).unwrap()).unwrap(), data);
+            select(&mut panel, &mut cfg, &mut list, second);
+            panel.start_apply(&mut cfg, &mut list).unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            select(&mut panel, &mut cfg, &mut list, id);
+            let selected = &panel.candidate.as_ref().unwrap().scene;
+            assert!(!selected.custom_no_tint && !selected.custom_sky);
+            panel.start_apply(&mut cfg, &mut list).unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            remove_scene(second).unwrap();
+            panel
+                .handle_web_message(
+                    r#"{"type":"editWorkshop","id":"custom-workshop-qa"}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            assert!(
+                panel
+                    .handle_web_message(
+                        r#"{"type":"removeWorkshopSlot","slot":1}"#,
+                        &mut cfg,
+                        &mut list,
+                        &mut paused
+                    )
+                    .is_err()
+            );
+            panel
+                .handle_web_message(
+                    r#"{"type":"removeWorkshopSlot","slot":1,"cascade":true}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            assert_eq!(panel.workshop_json.as_ref().unwrap().slots, vec![0]);
+            panel.handle_web_message(r#"{"type":"workshopMeta","name":"改名试验","discrete":false,"schedule":[301,601,901,1201]}"#,&mut cfg,&mut list,&mut paused).unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            panel
+                .handle_web_message(
+                    r#"{"type":"saveWorkshopAs"}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            assert_ne!(panel.candidate.as_ref().unwrap().scene.package, id);
+            panel
+                .handle_web_message(
+                    r#"{"type":"cancelDraft"}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            assert_eq!(std::fs::read(find_scene_file(id).unwrap()).unwrap(), data);
+            panel
+                .handle_web_message(
+                    r#"{"type":"editWorkshop","id":"custom-workshop-qa"}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            panel.handle_web_message(r#"{"type":"workshopMeta","name":"正式改名","discrete":true,"schedule":[301,601,901,1201]}"#,&mut cfg,&mut list,&mut paused).unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            panel
+                .handle_web_message(
+                    r#"{"type":"setMode","mode":1}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            panel
+                .handle_web_message(
+                    r#"{"type":"setWorkshopTrial","apply":true}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+
+            panel
+                .handle_web_message(r#"{"type":"applyDraft"}"#, &mut cfg, &mut list, &mut paused)
+                .unwrap();
+            poll(&mut panel, &mut cfg, &mut list);
+            assert_eq!(cfg.common.mode, 1, "explicit trial environment opt-in");
+            let final_data = std::fs::read(find_scene_file(id).unwrap()).unwrap();
+            let (m, slots) = pack::parse(&final_data).unwrap();
+            assert_eq!(
+                (m.id.as_str(), m.name.as_str(), m.version),
+                (id, "正式改名", 2)
+            );
+            assert_eq!(m.seasons.unwrap().mode, pack::SeasonMode::Discrete);
+            assert_eq!(slots[0], pack::parse(&data).unwrap().1[0]);
+            panel
+                .handle_web_message(
+                    r#"{"type":"removeWallpaper","id":"custom-workshop-qa"}"#,
+                    &mut cfg,
+                    &mut list,
+                    &mut paused,
+                )
+                .unwrap();
+            assert!(find_scene_file(id).is_none());
+            assert!(!Config::load().workshop_owned.contains(id));
+            eprintln!(
+                "V7_WORKSHOP_NATIVE_PASS id_preserved=true cancel_unchanged=true ownership_removed=true"
+            );
             drop(panel);
             DestroyWindow(background);
             DestroyWindow(hwnd);
@@ -3563,18 +4963,34 @@ mod tests {
         let parsed: WebAction = serde_json::from_str(msg).unwrap();
         assert!(matches!(parsed, WebAction::SetHour { hour: Some(h) } if (h - 15.5).abs() < 1e-4));
 
-        let slot = r#"{"type":"previewSlot","visible":true,"x":24,"y":72,"w":480,"h":270,"radius":4}"#;
+        let slot =
+            r#"{"type":"previewSlot","visible":true,"x":24,"y":72,"w":480,"h":270,"radius":4}"#;
         let parsed_slot: WebAction = serde_json::from_str(slot).unwrap();
-        assert!(matches!(parsed_slot, WebAction::PreviewSlot { visible: true, w: 480, h: 270, .. }));
+        assert!(matches!(
+            parsed_slot,
+            WebAction::PreviewSlot {
+                visible: true,
+                w: 480,
+                h: 270,
+                ..
+            }
+        ));
 
         let paint: WebAction = serde_json::from_str(r#"{"type":"firstPaint"}"#).unwrap();
         assert!(matches!(paint, WebAction::FirstPaint));
 
-        let resize: WebAction = serde_json::from_str(r#"{"type":"windowResize","edge":"se"}"#).unwrap();
+        let resize: WebAction =
+            serde_json::from_str(r#"{"type":"windowResize","edge":"se"}"#).unwrap();
         assert!(matches!(resize, WebAction::WindowResize { ref edge } if edge == "se"));
 
         let cfg = Config {
-            window: Some(WindowState { x: 120, y: 80, w: 1280, h: 860, maximized: true }),
+            window: Some(WindowState {
+                x: 120,
+                y: 80,
+                w: 1280,
+                h: 860,
+                maximized: true,
+            }),
             ..Config::default()
         };
         let encoded = serde_json::to_string(&cfg).unwrap();

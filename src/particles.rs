@@ -725,7 +725,7 @@ impl SurfaceParticles {
         scene_scale: f32,
         far_start: f32,
     ) {
-        use crate::depth::{ContactKind, DepthMap};
+        use crate::depth::ContactKind;
         self.flight_time += dt;
         depths.resize(batch.len(), -1.);
         let mut counts = [0usize; 3];
@@ -794,7 +794,7 @@ impl SurfaceParticles {
             // integrate physical world positions and a small independent optical-axis
             // component, then project, rather than assigning a fixed screen-plane depth.
             let tip = [s[0], s[1]];
-            let uv = DepthMap::screen_to_uv(tip, viewport);
+            let uv = map.screen_uv(tip, viewport);
             let phase =
                 i as f32 * 1.618_034 + self.flight_time * (0.23 + 0.17 * depth_jitter(i, group));
             let fraction = match group {
@@ -845,7 +845,7 @@ impl SurfaceParticles {
                 && track.released.is_none()
                 && let Some([u, v, _]) = map.project(world)
             {
-                let sc = DepthMap::uv_to_screen([u, v], viewport);
+                let sc = map.uv_screen([u, v], viewport);
                 let margin = 45.;
                 let rnd = (depth_jitter(i, group) + 0.618_034 * self.flight_time).fract();
                 let spawn = if sc[1] > viewport[1] + margin {
@@ -856,13 +856,13 @@ impl SurfaceParticles {
                     None
                 };
                 if let Some(pos) = spawn {
-                    world = map.unproject(DepthMap::screen_to_uv(pos, viewport), z);
+                    world = map.unproject(map.screen_uv(pos, viewport), z);
                     wrapped = true;
                 }
             }
             track.flight = Some(world);
             if let Some([u, v, cz]) = map.project(world) {
-                let screen = DepthMap::uv_to_screen([u, v], viewport);
+                let screen = map.uv_screen([u, v], viewport);
                 s[0] = screen[0];
                 s[1] = screen[1];
                 let ratio = (nominal / cz).powf(0.45).clamp(0.86, 1.16);
@@ -909,7 +909,7 @@ impl SurfaceParticles {
                 if e < 0.45
                     && let Some([u, v, cz]) = map.project(pos)
                 {
-                    let screen = DepthMap::uv_to_screen([u, v], viewport);
+                    let screen = map.uv_screen([u, v], viewport);
                     s[0] = screen[0];
                     s[1] = screen[1];
                     s[6] *= (1. - e / 0.45).clamp(0., 1.);
@@ -935,7 +935,7 @@ impl SurfaceParticles {
                     && map.advance_contact(&mut contact, &mut track.velocity, kind, dt)
                     && secondary.is_none_or(|m| m.confirm_support(&contact, 0.16));
                 if good && let Some([u, v, cz]) = map.project(contact.position) {
-                    let screen = DepthMap::uv_to_screen([u, v], viewport);
+                    let screen = map.uv_screen([u, v], viewport);
                     s[0] = screen[0];
                     s[1] = screen[1];
                     s[6] *= ((life - track.age) / 0.35).clamp(0., 1.);
@@ -955,7 +955,7 @@ impl SurfaceParticles {
                 if track.age < life
                     && let Some([u, v, cz]) = map.project(contact.position)
                 {
-                    let screen = DepthMap::uv_to_screen([u, v], viewport);
+                    let screen = map.uv_screen([u, v], viewport);
                     s[0] = screen[0];
                     s[1] = screen[1];
                     depths[index] = map.encode_z(cz * 0.985);
@@ -975,12 +975,9 @@ impl SurfaceParticles {
                     let offset = [-s[4].sin() * s[3] * 0.5, s[4].cos() * s[3] * 0.5];
                     let tip = |point| {
                         if let Some([u, v, z]) = map.project(point) {
-                            let sc = DepthMap::uv_to_screen([u, v], viewport);
+                            let sc = map.uv_screen([u, v], viewport);
                             map.unproject(
-                                DepthMap::screen_to_uv(
-                                    [sc[0] + offset[0], sc[1] + offset[1]],
-                                    viewport,
-                                ),
+                                map.screen_uv([sc[0] + offset[0], sc[1] + offset[1]], viewport),
                                 z,
                             )
                         } else {
@@ -1016,7 +1013,7 @@ impl SurfaceParticles {
                         continue;
                     }
                     if let Some([u, v, cz]) = map.project(contact.position) {
-                        let screen = DepthMap::uv_to_screen([u, v], viewport);
+                        let screen = map.uv_screen([u, v], viewport);
                         s[0] = screen[0];
                         s[1] = screen[1];
                         if group == 0 {
@@ -1058,14 +1055,14 @@ impl SurfaceParticles {
             let Some([u, v, z]) = map.project(center) else {
                 return false;
             };
-            let pos = crate::depth::DepthMap::uv_to_screen([u, v], viewport);
+            let pos = map.uv_screen([u, v], viewport);
             // A small true horizontal ring, projected rather than painted at screen bottom.
             let radius = 0.025 + 0.19 * r.age / 0.55;
             let offset = |axis: usize| {
                 let mut p = center;
                 p[axis] += radius;
                 let [u, v, _] = map.project(p)?;
-                let q = crate::depth::DepthMap::uv_to_screen([u, v], viewport);
+                let q = map.uv_screen([u, v], viewport);
                 Some([q[0] - pos[0], q[1] - pos[1]])
             };
             let (Some(a), Some(b)) = (offset(0), offset(1)) else {
@@ -1132,7 +1129,6 @@ impl AmbientParticles {
         viewport: [f32; 2],
         frame: (f32, f32),
     ) {
-        use crate::depth::DepthMap;
         let (animation_time, scene_scale) = frame;
         for &(index, id) in slots {
             let s = &mut batch[index];
@@ -1187,7 +1183,7 @@ impl AmbientParticles {
             } else {
                 // Airborne pollen/motes: maintain a free world trajectory from the legacy
                 // gentle wind, including a slowly changing optical-axis component.
-                let uv = DepthMap::screen_to_uv([s[0], s[1]], viewport);
+                let uv = map.screen_uv([s[0], s[1]], viewport);
                 let nominal = ((2.8 + 17. * j) * scene_scale).clamp(map.near, map.far);
                 let z = (nominal * (1. + 0.12 * (animation_time * 0.31 + phase).sin()))
                     .clamp(map.near, map.far);
@@ -1209,7 +1205,7 @@ impl AmbientParticles {
             };
             track.position = Some(world);
             if let Some([u, v, z]) = map.project(world) {
-                let pos = DepthMap::uv_to_screen([u, v], viewport);
+                let pos = map.uv_screen([u, v], viewport);
                 s[0] = pos[0];
                 s[1] = pos[1];
                 // Small freely floating highlights soften with distance; keep the
@@ -1490,9 +1486,9 @@ impl Weather {
                     continue; // Petals and leaves currently rest only on the taskbar.
                 }
                 let visible = |hit| {
-                    let uv = crate::depth::DepthMap::screen_to_uv(hit, viewport);
-                    let hidden =
-                        |m: &crate::depth::DepthMap| taskbar::hidden_at(m, uv, self.depths[idx]);
+                    let hidden = |m: &crate::depth::DepthMap| {
+                        taskbar::hidden_at(m, m.screen_uv(hit, viewport), self.depths[idx])
+                    };
                     !map.is_some_and(hidden) || secondary.is_some_and(|m| !hidden(m))
                 };
                 // Track every emitter even when it leaves the foreground.

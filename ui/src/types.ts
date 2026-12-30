@@ -33,6 +33,7 @@ export interface LibraryEntry {
   latestVersion: number;
   updateAvailable: boolean;
   customImage: boolean;
+  editable?: boolean;
   size: number;
   removable: boolean;
   installed: boolean;
@@ -88,6 +89,25 @@ export interface UiState {
   supportsFrozen: boolean;
   frozenWater: boolean;
   isCustomImage: boolean;
+  customSkyAvailable?: boolean;
+  workshop?: {
+    name: string;
+    size: number;
+    slots: number[];
+    discrete: boolean;
+    schedule: number[];
+    replacing: boolean;
+    revision: number;
+    fallbacks: {
+      requested: number;
+      base: number;
+      overcast: number | null;
+      mist: number | null;
+      night: number | null;
+    }[];
+    fallbackDescription: string;
+    applyTrial: boolean;
+  } | null;
   weatherTag: string;
   netStatus: string;
   netBusy: boolean;
@@ -109,7 +129,7 @@ export interface UiState {
   resumeSeq?: number;
 }
 
-export type MainTab = 'wallpaper' | 'weather' | 'settings';
+export type MainTab = 'wallpaper' | 'workshop' | 'weather' | 'settings';
 export type WorkspaceTab = 'library' | 'atmosphere' | 'details';
 
 export const MODES = ['实时同步', '四季流转', '固定场景', '完全随机'] as const;
@@ -149,7 +169,7 @@ export const PRESET_GROUPS = [
       { index: 1, name: '春日暖阳' },
       { index: 2, name: '春雨绵绵' },
       { index: 3, name: '春风花落' },
-      { index: 4, name: '春山月夜' },
+      { index: 4, name: '春夜月色' },
     ],
   },
   {
@@ -168,7 +188,7 @@ export const PRESET_GROUPS = [
     label: '秋季',
     items: [
       { index: 10, name: '深秋薄霜' },
-      { index: 11, name: '漫山金秋' },
+      { index: 11, name: '金秋夕照' },
       { index: 12, name: '秋雨萧瑟' },
       { index: 13, name: '秋风落叶' },
       { index: 14, name: '中秋满月' },
@@ -178,11 +198,11 @@ export const PRESET_GROUPS = [
     season: 4,
     label: '冬季',
     items: [
-      { index: 15, name: '雪山日出' },
+      { index: 15, name: '冬晨日出' },
       { index: 16, name: '冬日飘雪' },
-      { index: 17, name: '冬日雾凇' },
+      { index: 17, name: '冬日寒雾' },
       { index: 18, name: '晨光融霜' },
-      { index: 19, name: '雪夜静谧' },
+      { index: 19, name: '冬夜静谧' },
     ],
   },
 ] as const;

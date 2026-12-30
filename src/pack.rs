@@ -139,7 +139,7 @@ fn builtin_catalog_integrity() {
         }
         if m.format >= 3 {
             for (i, b) in layers.into_iter().enumerate() {
-                if i == ATLAS {
+                if i == ATLAS || i >= 22 {
                     assert!(b.is_empty());
                     continue;
                 }
@@ -173,6 +173,57 @@ pub struct Manifest {
     pub location: Option<crate::weather::City>,
     #[serde(default, deserialize_with = "optional_frozen")]
     frozen: Option<FrozenDescriptor>,
+    #[serde(default)]
+    pub seasons: Option<Seasons>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SeasonMode {
+    #[default]
+    Blend,
+    Discrete,
+}
+fn default_schedule() -> [u32; 4] {
+    [301, 601, 901, 1201]
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct Seasons {
+    pub mode: SeasonMode,
+    pub schedule: [u32; 4],
+}
+impl<'de> serde::Deserialize<'de> for Seasons {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(default)]
+            mode: SeasonMode,
+            #[serde(default)]
+            schedule: Option<[u32; 4]>,
+        }
+        let wire = Wire::deserialize(d)?;
+        if wire.mode == SeasonMode::Blend && wire.schedule.is_some() {
+            return Err(serde::de::Error::custom("schedule requires discrete mode"));
+        }
+        let result = Self {
+            mode: wire.mode,
+            schedule: wire.schedule.unwrap_or_else(default_schedule),
+        };
+        if !result.valid() {
+            return Err(serde::de::Error::custom("invalid season schedule"));
+        }
+        Ok(result)
+    }
+}
+impl Seasons {
+    fn valid(&self) -> bool {
+        self.schedule.windows(2).all(|p| p[0] < p[1])
+            && self
+                .schedule
+                .iter()
+                .all(|&d| chrono::NaiveDate::from_ymd_opt(2025, d / 100, d % 100).is_some())
+            && (self.mode == SeasonMode::Discrete || self.schedule == default_schedule())
+    }
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -206,6 +257,29 @@ fn optional_frozen<'de, D: serde::Deserializer<'de>>(
     FrozenDescriptor::deserialize(d).map(Some)
 }
 impl Manifest {
+    pub fn slot_mask(&self) -> u32 {
+        self.layers
+            .iter()
+            .chain(self.masks.iter())
+            .filter_map(|n| slot_name(n))
+            .fold(0, |a, i| a | (1 << i))
+    }
+    pub fn is_legacy_single(&self) -> bool {
+        self.format == 7
+            && self.layers == ["clear"]
+            && self.masks.is_empty()
+            && self.depth.is_none()
+            && self.frozen.is_none()
+            && self.location.is_none()
+            && self.seasons.is_none()
+    }
+    pub fn editable_custom(&self) -> bool {
+        self.format == 7
+            && self.depth.is_none()
+            && self.frozen.is_none()
+            && self.location.is_none()
+            && self.exposure == 1.0
+    }
     #[cfg(test)]
     pub fn has_frozen(&self) -> bool {
         self.frozen.is_some()
@@ -217,12 +291,21 @@ impl Manifest {
         if self.lengths.is_empty() {
             return None;
         }
-        let idx = if target_idx < self.lengths.len() {
+        let idx = if self.format == 7 {
+            self.layers
+                .iter()
+                .chain(self.masks.iter())
+                .position(|n| slot_name(n) == Some(target_idx))?
+        } else if target_idx < self.lengths.len() {
             target_idx
         } else {
             0
         };
-        let offset = self.lengths.iter().take(idx).sum();
+        let offset = self
+            .lengths
+            .iter()
+            .take(idx)
+            .try_fold(0usize, |a, &b| a.checked_add(b))?;
         let len = *self.lengths.get(idx)?;
         Some((offset, len))
     }
@@ -266,7 +349,66 @@ pub const SNOW_SKY: usize = 21;
 pub fn is_color_layer(i: usize) -> bool {
     !matches!(i, FIELD | SKY | SNOW_SKY | ATLAS)
 }
-pub const PARTS: usize = 22;
+pub const PARTS: usize = 26;
+pub const SLOT_NAMES: [&str; PARTS] = [
+    "clear",
+    "spring",
+    "autumn",
+    "winter",
+    "snow",
+    "mist",
+    "night",
+    "snowfield",
+    "sky",
+    "atlas",
+    "snow-thin",
+    "snow-medium",
+    "snow-overcast",
+    "snow-night",
+    "snow-thin-overcast",
+    "snow-medium-overcast",
+    "snow-thin-night",
+    "snow-medium-night",
+    "overcast",
+    "winter-overcast",
+    "winter-night",
+    "snow-sky",
+    "spring-overcast",
+    "spring-night",
+    "autumn-overcast",
+    "autumn-night",
+];
+pub fn slot_name(name: &str) -> Option<usize> {
+    SLOT_NAMES.iter().position(|n| *n == name)
+}
+fn valid_v7_slots(m: &Manifest) -> bool {
+    let has = |i| m.slot_mask() & (1u32 << i) != 0;
+    if !has(0)
+        || !m
+            .layers
+            .iter()
+            .all(|n| slot_name(n).is_some_and(is_color_layer))
+        || !m
+            .masks
+            .iter()
+            .all(|n| matches!(slot_name(n), Some(SKY | SNOW_SKY)))
+    {
+        return false;
+    }
+    for (base, extra) in [
+        (1, &[22, 23][..]),
+        (2, &[24, 25]),
+        (3, &[19, 20]),
+        (4, &[12, 13]),
+        (10, &[14, 16]),
+        (11, &[15, 17]),
+    ] {
+        if !has(base) && extra.iter().any(|&i| has(i)) {
+            return false;
+        }
+    }
+    !has(SNOW_SKY) || (has(SKY) && [4, 10, 11].iter().any(|&i| has(i)))
+}
 pub const CUSTOM_SINGLE_FORMAT: u32 = 7;
 const MAX_DEPTH_BLOB: usize = 96 + 3 * 3840 * 2160;
 pub const RICH_LAYERS: [&str; 11] = [
@@ -304,13 +446,15 @@ fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; 
     let is_custom = m.format == CUSTOM_SINGLE_FORMAT;
     if !matches!(m.format, 1..=7)
         || (!allow_extended && m.format != 5)
-        || (m.format != 6 && (m.location.is_some() || m.frozen.is_some()))
+        || (!matches!(m.format, 6 | 7) && (m.location.is_some() || m.frozen.is_some()))
         || (m.format == 6 && m.location.is_none() && m.frozen.is_none())
         || m.location.as_ref().is_some_and(|c| !valid_location(c))
         || m.frozen.as_ref().is_some_and(|f| {
             !f.policy.valid() || f.policy.freeze_hours < 24 || f.policy.thaw_hours < 24
         })
-        || ((m.format < 4 || is_custom) && m.depth.is_some())
+        || (m.format < 4 && m.depth.is_some())
+        || (!is_custom && m.seasons.is_some())
+        || m.seasons.is_some_and(|s| !s.valid())
         || m.version == 0
         || m.id.is_empty()
         || m.id.len() > 48
@@ -337,14 +481,20 @@ fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; 
                 && ["snowfield", "sky", "snow-sky"]
                     .iter()
                     .all(|x| m.masks.iter().any(|y| y == *x)) => {}
-        CUSTOM_SINGLE_FORMAT
-            if m.layers.len() == 1 && m.layers[0] == "clear" && m.masks.is_empty() => {}
+        CUSTOM_SINGLE_FORMAT if valid_v7_slots(&m) => {}
         _ => return Err(bad.into()),
     }
     let mut rest = &bytes[end + 1..];
     let mut parts = [&[][..]; PARTS];
     for (i, &len) in m.lengths.iter().enumerate() {
-        let slot = if i < m.layers.len() {
+        let slot = if is_custom {
+            slot_name(if i < m.layers.len() {
+                &m.layers[i]
+            } else {
+                &m.masks[i - m.layers.len()]
+            })
+            .ok_or(bad)?
+        } else if i < m.layers.len() {
             if m.format >= 3 && i >= 7 {
                 RICH_START + i - 7
             } else {
@@ -364,10 +514,68 @@ fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; 
         (parts[slot], rest) = rest.split_at_checked(len).ok_or(bad)?;
     }
     // Per-anchor bounds are checked below; format5 still has the strict overall 64MiB cap.
-    if ((m.format < 4 || m.format == CUSTOM_SINGLE_FORMAT) && !rest.is_empty())
-        || (m.format == 4 && rest.len() > MAX_DEPTH_BLOB)
-    {
+    if (m.format < 4 && !rest.is_empty()) || (m.format == 4 && rest.len() > MAX_DEPTH_BLOB) {
         return Err(bad.into());
+    }
+    if is_custom {
+        let primary_dims = custom_header_dimensions(parts[0]).ok_or(bad)?;
+        if !m.is_legacy_single() {
+            if primary_dims.0 > 3840 || primary_dims.1 > 2160 {
+                return Err(bad.into());
+            }
+            for data in parts.iter().filter(|data| !data.is_empty()) {
+                let d = image_webp::WebPDecoder::new(Cursor::new(*data)).map_err(|_| bad)?;
+                if d.is_animated() || d.dimensions() != primary_dims || orientation(data) != 1 {
+                    return Err(bad.into());
+                }
+            }
+        }
+        if m.depth.is_none() && m.frozen.is_none() && !rest.is_empty() {
+            return Err(bad.into());
+        }
+        if m.depth.is_some() {
+            let maps = depth_attachments(bytes, &m);
+            let descriptors = m
+                .depth
+                .as_ref()
+                .and_then(|d| d.get("anchors"))
+                .and_then(|a| a.as_array())
+                .ok_or(bad)?;
+            if maps[0].is_none() || maps.iter().flatten().count() != descriptors.len() {
+                return Err(bad.into());
+            }
+            let mut reference = None;
+            for (i, item) in maps.iter().enumerate() {
+                if let Some((blob, crc)) = item {
+                    if parts[[0, 10, 11, 4][i]].is_empty() {
+                        return Err(bad.into());
+                    }
+                    let map = crate::depth::DepthMap::parse(blob, *crc).map_err(|_| bad)?;
+                    // v7 depth calibration must describe the same aspect. Do
+                    // not map a 16:9 survey onto an arbitrary crop/photo.
+                    if u64::from(map.width) * u64::from(primary_dims.1)
+                        != u64::from(map.height) * u64::from(primary_dims.0)
+                    {
+                        return Err(bad.into());
+                    }
+                    if reference.as_ref().is_some_and(|r| !map.same_calibration(r)) {
+                        return Err(bad.into());
+                    }
+                    if reference.is_none() {
+                        reference = Some(map)
+                    }
+                }
+            }
+        }
+        if m.frozen.is_some() {
+            if m.slot_mask() & ((1 << 22) | (1 << 23) | (1 << 24) | (1 << 25)) != 0
+                || parts[3].is_empty()
+                || m.depth.is_none()
+            {
+                return Err(bad.into());
+            }
+            validate_extended(bytes, &m, &parts, rest).ok_or(bad)?;
+        }
     }
     if m.format == 6 {
         // Unlike optional legacy depth, an advertised state may not be partly
@@ -379,7 +587,7 @@ fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; 
 }
 
 fn primary_end(bytes: &[u8], m: &Manifest) -> Option<usize> {
-    if m.format == 6 {
+    if matches!(m.format, 6 | 7) {
         bytes
             .len()
             .checked_sub(m.frozen.as_ref().map_or(0, |f| f.length))
@@ -390,7 +598,7 @@ fn primary_end(bytes: &[u8], m: &Manifest) -> Option<usize> {
 /// Access the already validated distinct format5 frozen payload. Caller passes
 /// the Manifest from successful parse(bytes), never untrusted header metadata.
 pub fn frozen_package<'a>(bytes: &'a [u8], m: &Manifest) -> Option<&'a [u8]> {
-    if m.format != 6 {
+    if !matches!(m.format, 6 | 7) {
         return None;
     }
     let f = m.frozen.as_ref()?;
@@ -412,6 +620,8 @@ fn validate_extended(
     let image_headers_ok = |layers: &[&[u8]; PARTS]| {
         layers.iter().enumerate().all(|(i, b)| {
             i == ATLAS
+                || i >= 22
+                || (m.format == 7 && i == FIELD && b.is_empty())
                 || image_webp::WebPDecoder::new(Cursor::new(*b))
                     .ok()
                     .is_some_and(|d| {
@@ -519,7 +729,7 @@ pub fn depth_attachments<'a>(bytes: &'a [u8], m: &Manifest) -> [Option<(&'a [u8]
         return [depth_attachment(bytes, m), None, None, None];
     }
     fn parse_many<'a>(bytes: &'a [u8], m: &Manifest) -> Option<[Option<(&'a [u8], u32)>; 4]> {
-        if !matches!(m.format, 5 | 6) {
+        if !matches!(m.format, 5 | 6 | 7) {
             return None;
         }
         let obj = m.depth.as_ref()?.as_object()?;
@@ -664,6 +874,8 @@ pub enum BackingData {
 pub struct SceneBacking {
     pub data: BackingData,
     pub format: u32,
+    pub width: u32,
+    pub height: u32,
     pub parts: [Option<ByteSlice>; PARTS],
     pub depths: [Option<(ByteSlice, u32)>; 4],
 }
@@ -703,6 +915,16 @@ impl SceneBacking {
         Self {
             data,
             format: m.format,
+            width: if m.format == 7 {
+                fit_custom_dimensions_from_bytes(layers[0]).0
+            } else {
+                3840
+            },
+            height: if m.format == 7 {
+                fit_custom_dimensions_from_bytes(layers[0]).1
+            } else {
+                2160
+            },
             parts,
             depths,
         }
@@ -728,66 +950,128 @@ impl SceneBacking {
         mask
     }
 
-    pub fn read_slice(&self, slice: ByteSlice) -> Result<Vec<u8>, String> {
+    fn read_slice(&self, slice: ByteSlice) -> std::io::Result<Vec<u8>> {
+        use std::io::Error;
+        let from_memory = |bytes: &[u8]| {
+            let start = slice.offset as usize;
+            let end = start
+                .checked_add(slice.len)
+                .ok_or_else(|| Error::other("场景索引偏移溢出"))?;
+            bytes
+                .get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| Error::other("场景索引越界"))
+        };
         match &self.data {
-            BackingData::Static(bytes) => {
-                let start = slice.offset as usize;
-                let end = start.checked_add(slice.len).ok_or("场景索引偏移溢出")?;
-                bytes
-                    .get(start..end)
-                    .map(|s| s.to_vec())
-                    .ok_or_else(|| "场景索引越界".into())
-            }
-            BackingData::Owned(bytes) => {
-                let start = slice.offset as usize;
-                let end = start.checked_add(slice.len).ok_or("场景索引偏移溢出")?;
-                bytes
-                    .get(start..end)
-                    .map(|s| s.to_vec())
-                    .ok_or_else(|| "场景索引越界".into())
-            }
+            BackingData::Static(bytes) => from_memory(bytes),
+            BackingData::Owned(bytes) => from_memory(bytes),
             BackingData::File {
                 path,
                 len,
                 modified,
             } => {
                 use std::io::{Read, Seek, SeekFrom};
-                let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-                let meta = file.metadata().map_err(|e| e.to_string())?;
+                let mut file = std::fs::File::open(path)?;
+                let meta = file.metadata()?;
                 if meta.len() != *len || meta.modified().ok() != *modified {
-                    return Err("场景文件已变化，需要重新加载".into());
+                    return Err(Error::other("场景文件已变化，需要重新加载"));
                 }
-                file.seek(SeekFrom::Start(slice.offset))
-                    .map_err(|e| e.to_string())?;
+                file.seek(SeekFrom::Start(slice.offset))?;
                 let mut buf = vec![0u8; slice.len];
-                file.read_exact(&mut buf).map_err(|e| e.to_string())?;
+                file.read_exact(&mut buf)?;
                 Ok(buf)
             }
         }
     }
 
-    pub fn decode_layer(&self, index: usize) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    pub fn decode_layer(&self, index: usize) -> std::io::Result<Option<(u32, u32, Vec<u8>)>> {
         let Some(slice) = self.parts.get(index).copied().flatten() else {
             return Ok(None);
         };
         let raw = self.read_slice(slice)?;
-        let (w, h, mut pixels) = decode_for_format(self.format, &raw, index == FIELD)?;
+        let (w, h, mut pixels) = decode_for_format(
+            self.format,
+            &raw,
+            index == FIELD || (self.format == 7 && matches!(index, SKY | SNOW_SKY)),
+        )
+        .map_err(std::io::Error::other)?;
         crate::gpu::prepare_pixels(index, self.format, w, h, &mut pixels);
         Ok(Some((w, h, pixels)))
     }
 
-    pub fn decode_depth(&self, anchor: usize) -> Result<Option<crate::depth::DepthMap>, String> {
+    pub fn decode_depth(&self, anchor: usize) -> std::io::Result<Option<crate::depth::DepthMap>> {
         let Some((slice, crc)) = self.depths.get(anchor).copied().flatten() else {
             return Ok(None);
         };
         let raw = self.read_slice(slice)?;
-        crate::depth::DepthMap::parse(&raw, crc).map(Some)
+        crate::depth::DepthMap::parse(&raw, crc)
+            .map_err(std::io::Error::other)
+            .map(|mut map| {
+                map.crop_centered = self.format == 7;
+                Some(map)
+            })
     }
 }
 
-pub fn decode_for_format(format: u32, data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
+// Old raw single-image packages remain byte-for-byte unchanged on disk.
+// Composite any transparent source against the same fixed black preview
+// backdrop, before resizing to avoid coloured transparency fringes.
+fn composite_custom(mut p: Vec<u8>, mask: bool) -> Vec<u8> {
+    for px in p.chunks_exact_mut(4) {
+        let a = px[3] as u32;
+        if mask {
+            let l = (77 * px[0] as u32 + 150 * px[1] as u32 + 29 * px[2] as u32 + 128) / 256;
+            let c = ((l * a + 127) / 255) as u8;
+            px.copy_from_slice(&[c, c, c, 255]);
+        } else if a != 255 {
+            for c in &mut px[..3] {
+                *c = ((*c as u32 * a + 127) / 255) as u8;
+            }
+            px[3] = 255;
+        }
+    }
+    p
+}
+pub fn decode_for_format(
+    format: u32,
+    data: &[u8],
+    mask: bool,
+) -> Result<(u32, u32, Vec<u8>), String> {
     if format == CUSTOM_SINGLE_FORMAT {
-        return decode_custom_image(data);
+        if let Ok(mut d) = image_webp::WebPDecoder::new(Cursor::new(data)) {
+            let (w, h) = d.dimensions();
+            if !d.is_animated()
+                && w > 0
+                && h > 0
+                && w <= 3840
+                && h <= 2160
+                && orientation(data) == 1
+            {
+                let transform = mask || d.has_alpha();
+                let (w, h, p) = decode_webp_rgba(&mut d, w, h)?;
+                return Ok((
+                    w,
+                    h,
+                    if transform {
+                        composite_custom(p, mask)
+                    } else {
+                        p
+                    },
+                ));
+            }
+        }
+        let (w, h, p) = decode_custom_image(data, mask)?;
+        let (w, h, p) = orient_rgba(w, h, p, orientation(data));
+        let (tw, th) = fit_custom_dimensions(w, h);
+        return Ok((
+            tw,
+            th,
+            if (tw, th) == (w, h) {
+                p
+            } else {
+                downscale_rgba_bilinear(&p, w, h, tw, th)
+            },
+        ));
     }
     decode(data, mask)
 }
@@ -804,6 +1088,86 @@ pub fn decode(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
     decode_webp_rgba(&mut dec, w, h)
 }
 
+pub fn custom_image_dimensions(data: &[u8]) -> Result<(u32, u32), String> {
+    let (w, h) = custom_header_dimensions(data).ok_or("不支持的图片或尺寸")?;
+    Ok(if orientation(data) >= 5 {
+        fit_custom_dimensions(h, w)
+    } else {
+        fit_custom_dimensions(w, h)
+    })
+}
+fn fit_custom_dimensions_from_bytes(bytes: &[u8]) -> (u32, u32) {
+    custom_header_dimensions(bytes)
+        .map(|(w, h)| {
+            if orientation(bytes) >= 5 {
+                fit_custom_dimensions(h, w)
+            } else {
+                fit_custom_dimensions(w, h)
+            }
+        })
+        .unwrap_or((3840, 2160))
+}
+fn custom_header_dimensions(data: &[u8]) -> Option<(u32, u32)> {
+    if let Ok(d) = image_webp::WebPDecoder::new(Cursor::new(data)) {
+        let (w, h) = d.dimensions();
+        return (!d.is_animated() && w > 0 && h > 0 && w <= 12000 && h <= 12000).then_some((w, h));
+    }
+    if data.len() > 32 * 1024 * 1024
+        || !(data.starts_with(b"BM")
+            || data.starts_with(b"\xff\xd8")
+            || data.starts_with(b"\x89PNG\r\n\x1a\n"))
+    {
+        return None;
+    }
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let mut pos = 8usize;
+        while pos.checked_add(12).is_some_and(|p| p <= data.len()) {
+            let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+            if &data[pos + 4..pos + 8] == b"acTL" {
+                return None;
+            }
+            pos = pos.checked_add(12)?.checked_add(len)?;
+        }
+    }
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, IWICImagingFactory, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let result = (|| {
+            let f: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let stream = f.CreateStream().ok()?;
+            stream.InitializeFromMemory(data).ok()?;
+            let d = f
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .ok()?;
+            if d.GetFrameCount().ok()? != 1 {
+                return None;
+            }
+            let frame = d.GetFrame(0).ok()?;
+            let (mut w, mut h) = (0, 0);
+            frame.GetSize(&mut w, &mut h).ok()?;
+            (w >= 64 && h >= 64 && w <= 12000 && h <= 12000).then_some((w, h))
+        })();
+        if hr.is_ok() {
+            CoUninitialize()
+        };
+        result
+    }
+}
+fn fit_before_orientation(w: u32, h: u32, o: u16) -> (u32, u32) {
+    if o >= 5 {
+        let (h, w) = fit_custom_dimensions(h, w);
+        (w, h)
+    } else {
+        fit_custom_dimensions(w, h)
+    }
+}
 fn fit_custom_dimensions(w: u32, h: u32) -> (u32, u32) {
     const MAX_W: f64 = 3840.0;
     const MAX_H: f64 = 2160.0;
@@ -844,7 +1208,7 @@ fn downscale_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Ve
     dst
 }
 
-pub fn decode_custom_image(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+fn decode_custom_image(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), String> {
     if data.len() > 32 * 1024 * 1024 {
         return Err("图片文件不能超过 32 MB".into());
     }
@@ -855,14 +1219,20 @@ pub fn decode_custom_image(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         if dec.is_animated() || w < 64 || h < 64 || w > 12000 || h > 12000 {
             return Err(format!("不支持的图片尺寸或动图 {w}×{h}"));
         }
-        let rgba = decode_webp_rgba(&mut dec, w, h)?.2;
-        let (tw, th) = fit_custom_dimensions(w, h);
+        if u64::from(w) * u64::from(h) * 4 > 128 * 1024 * 1024 {
+            return Err("图片像素预算过大，请先缩小".into());
+        }
+        // Straight-alpha interpolation would bleed hidden RGB into both
+        // photo edges and mask coverage. Composite before the first resize.
+        let rgba = composite_custom(decode_webp_rgba(&mut dec, w, h)?.2, mask);
+        let (tw, th) = fit_before_orientation(w, h, orientation(data));
         if (tw, th) != (w, h) {
             return Ok((tw, th, downscale_rgba_bilinear(&rgba, w, h, tw, th)));
         }
         return Ok((w, h, rgba));
     }
-    decode_with_wic(data)
+    let (w, h, pixels) = decode_with_wic(data)?;
+    Ok((w, h, composite_custom(pixels, mask)))
 }
 
 fn decode_with_wic(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
@@ -901,6 +1271,9 @@ fn decode_with_wic(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         let decoder = factory
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(|_| "不支持或已损坏的图片格式（支持 JPG / PNG / WebP / BMP）".to_string())?;
+        if decoder.GetFrameCount().map_err(|e| e.to_string())? != 1 {
+            return Err("不支持多帧或动画图片".into());
+        }
         let frame = decoder
             .GetFrame(0)
             .map_err(|e| format!("读取图像帧失败：{e}"))?;
@@ -910,9 +1283,11 @@ fn decode_with_wic(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             .GetSize(&mut w, &mut h)
             .map_err(|e| format!("读取图像尺寸失败：{e}"))?;
         if w < 64 || h < 64 || w > 12000 || h > 12000 {
-            return Err(format!("图片尺寸需在 64×64 至 12000×12000 之间（当前 {w}×{h}）"));
+            return Err(format!(
+                "图片尺寸需在 64×64 至 12000×12000 之间（当前 {w}×{h}）"
+            ));
         }
-        let (tw, th) = fit_custom_dimensions(w, h);
+        let (tw, th) = fit_before_orientation(w, h, orientation(data));
         let source: IWICBitmapSource = if (tw, th) != (w, h) {
             let scaler = factory
                 .CreateBitmapScaler()
@@ -949,10 +1324,392 @@ fn decode_with_wic(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     }
 }
 
-pub fn build_custom_single_image(id: &str, name: &str, image_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    if id.is_empty()
-        || id.len() > 48
-        || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+pub fn depth_anchor_mix_sparse(amount: f32, mask: u8) -> Option<(usize, usize, f32)> {
+    if !amount.is_finite() {
+        return None;
+    }
+    let values = [0., 0.25, 0.5, 1.];
+    let a = amount.clamp(0., 1.);
+    let mut prev = 0;
+    for j in 1..4 {
+        if mask & (1 << j) == 0 {
+            continue;
+        }
+        if a <= values[j] {
+            if a == values[j] {
+                return Some((j, j, 0.));
+            }
+            if a == values[prev] {
+                return Some((prev, prev, 0.));
+            }
+            return Some((prev, j, (a - values[prev]) / (values[j] - values[prev])));
+        }
+        prev = j;
+    }
+    Some((prev, prev, 0.))
+}
+
+/// TIFF orientation from an EXIF payload. Every read is bounded and malformed
+/// metadata never authorizes an allocation or invalid transform.
+fn tiff_orientation(t: &[u8]) -> Option<u16> {
+    let le = match t.get(..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16at = |o: usize| {
+        let b: [u8; 2] = t.get(o..o.checked_add(2)?)?.try_into().ok()?;
+        Some(if le {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    };
+    let u32at = |o: usize| {
+        let b: [u8; 4] = t.get(o..o.checked_add(4)?)?.try_into().ok()?;
+        Some(if le {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    if u16at(2)? != 42 {
+        return None;
+    }
+    let offset = u32at(4)? as usize;
+    let count = u16at(offset)? as usize;
+    for i in 0..count {
+        let o = offset.checked_add(2 + i * 12)?;
+        if u16at(o)? == 0x112 && u16at(o + 2)? == 3 && u32at(o + 4)? == 1 {
+            let v = u16at(o + 8)?;
+            return (1..=8).contains(&v).then_some(v);
+        }
+    }
+    None
+}
+fn orientation(data: &[u8]) -> u16 {
+    let from_exif = |b: &[u8]| tiff_orientation(b.strip_prefix(b"Exif\0\0").unwrap_or(b));
+    if data.starts_with(b"\xff\xd8") {
+        let mut p = 2usize;
+        while p + 4 <= data.len() && data[p] == 255 {
+            let marker = data[p + 1];
+            if marker == 0xda || marker == 0xd9 {
+                break;
+            }
+            let len = u16::from_be_bytes([data[p + 2], data[p + 3]]) as usize;
+            if len < 2 || p + 2 + len > data.len() {
+                break;
+            }
+            if marker == 0xe1 && data[p + 4..p + 2 + len].starts_with(b"Exif\0\0") {
+                return from_exif(&data[p + 4..p + 2 + len]).unwrap_or(1);
+            }
+            p += 2 + len;
+        }
+    } else if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WEBP") {
+        let mut p = 12usize;
+        while p + 8 <= data.len() {
+            let len = u32::from_le_bytes(data[p + 4..p + 8].try_into().unwrap()) as usize;
+            let Some(end) = p.checked_add(8 + len) else {
+                break;
+            };
+            if end > data.len() {
+                break;
+            }
+            if &data[p..p + 4] == b"EXIF" {
+                return from_exif(&data[p + 8..end]).unwrap_or(1);
+            }
+            p = end + (len & 1);
+        }
+    } else if data.starts_with(b"\x89PNG") {
+        let mut p = 8usize;
+        while p + 12 <= data.len() {
+            let len = u32::from_be_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+            let Some(end) = p.checked_add(12 + len) else {
+                break;
+            };
+            if end > data.len() {
+                break;
+            }
+            if &data[p + 4..p + 8] == b"eXIf" {
+                return from_exif(&data[p + 8..end - 4]).unwrap_or(1);
+            }
+            p = end;
+        }
+    }
+    1
+}
+fn orient_rgba(w: u32, h: u32, pixels: Vec<u8>, o: u16) -> (u32, u32, Vec<u8>) {
+    if o == 1 {
+        return (w, h, pixels);
+    }
+    let (dw, dh) = if o >= 5 { (h, w) } else { (w, h) };
+    let mut dst = vec![0; pixels.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = match o {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (h - 1 - y, x),
+                7 => (h - 1 - y, w - 1 - x),
+                8 => (y, w - 1 - x),
+                _ => (x, y),
+            };
+            let src = ((y * w + x) * 4) as usize;
+            let out = ((v * dw + u) * 4) as usize;
+            dst[out..out + 4].copy_from_slice(&pixels[src..src + 4]);
+        }
+    }
+    (dw, dh, dst)
+}
+fn encode_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    image_webp::WebPEncoder::new(&mut out)
+        .encode(rgba, w, h, image_webp::ColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+pub fn may_contain_photo_metadata(data: &[u8]) -> bool {
+    !data.starts_with(b"RIFF")
+        || data.get(8..12) != Some(b"WEBP")
+        || data
+            .windows(4)
+            .any(|b| matches!(b, b"EXIF" | b"XMP " | b"ICCP"))
+}
+
+pub fn normalize_custom_image(
+    data: &[u8],
+    mask: bool,
+    target: Option<(u32, u32)>,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    if data.len() > 32 * 1024 * 1024 || custom_header_dimensions(data).is_none() {
+        return Err("不支持的图片或尺寸".into());
+    }
+    if !mask {
+        if let Ok(mut d) = image_webp::WebPDecoder::new(Cursor::new(data)) {
+            let (w, h) = d.dimensions();
+            // No metadata-bearing extended chunks, no alpha, dimensions already exact.
+            if !d.is_animated()
+                && w >= 64
+                && h >= 64
+                && !d.has_alpha()
+                && fit_custom_dimensions(w, h) == (w, h)
+                && target.is_none_or(|t| t == (w, h))
+                && !may_contain_photo_metadata(data)
+            {
+                decode_webp_rgba(&mut d, w, h)?;
+                return Ok((w, h, data.to_vec()));
+            }
+        }
+    }
+    let (w, h, p) = decode_custom_image(data, mask)?;
+    let (w, h, mut p) = orient_rgba(w, h, p, orientation(data));
+    let (dw, dh) = target.unwrap_or_else(|| fit_custom_dimensions(w, h));
+    if dw == 0 || dh == 0 || dw > 3840 || dh > 2160 {
+        return Err("目标尺寸无效".into());
+    }
+    let (mut cw, mut ch) = (w, h);
+    if w as u64 * dh as u64 != h as u64 * dw as u64 {
+        if mask && target.is_some() {
+            return Err("遮罩必须与主图画幅一致".into());
+        }
+        if w as u64 * dh as u64 > h as u64 * dw as u64 {
+            cw = ((h as u64 * dw as u64) / dh as u64).max(1) as u32;
+        } else {
+            ch = ((w as u64 * dh as u64) / dw as u64).max(1) as u32;
+        }
+    }
+    if (cw, ch) != (w, h) {
+        let x = (w - cw) / 2;
+        let y = (h - ch) / 2;
+        let mut cut = Vec::with_capacity((cw * ch * 4) as usize);
+        for j in y..y + ch {
+            let a = ((j * w + x) * 4) as usize;
+            cut.extend_from_slice(&p[a..a + (cw * 4) as usize]);
+        }
+        p = cut;
+    }
+    if (cw, ch) != (dw, dh) {
+        p = downscale_rgba_bilinear(&p, cw, ch, dw, dh)
+    }
+    let encoded = encode_rgba(dw, dh, &p)?;
+    Ok((dw, dh, encoded))
+}
+pub fn thumbnail(data: &[u8]) -> Result<Vec<u8>, String> {
+    thumbnail_at(data, 512)
+}
+pub fn thumbnail_at(data: &[u8], limit: u32) -> Result<Vec<u8>, String> {
+    let (w, h, p) = decode_for_format(7, data, false)?;
+    let s = (limit.clamp(1, 512) as f64 / (w.max(h) as f64)).min(1.);
+    let dw = (w as f64 * s).round().max(1.) as u32;
+    let dh = (h as f64 * s).round().max(1.) as u32;
+    let p = if (dw, dh) == (w, h) {
+        p
+    } else {
+        downscale_rgba_bilinear(&p, w, h, dw, dh)
+    };
+    encode_rgba(dw, dh, &p)
+}
+pub fn build_custom_scene(
+    id: &str,
+    name: &str,
+    version: u32,
+    layers: &[(usize, Vec<u8>)],
+    seasons: Option<Seasons>,
+) -> Result<Vec<u8>, String> {
+    let raw_single = layers.len() == 1 && layers[0].0 == 0 && seasons.is_none();
+    let mut ordered: Vec<_> = layers.iter().collect();
+    ordered.sort_by_key(|(i, _)| (!is_color_layer(*i), *i));
+    let mut names = Vec::new();
+    let mut masks = Vec::new();
+    let mut lengths = Vec::new();
+    let mut total = 0usize;
+    for (i, b) in &ordered {
+        let n = SLOT_NAMES.get(*i).ok_or("无效图层")?;
+        if *i == FIELD || *i == ATLAS {
+            return Err("保留图层不可写入".into());
+        }
+        if raw_single {
+            if custom_header_dimensions(b).is_none() {
+                return Err("无效单图".into());
+            }
+        } else {
+            let decoder = image_webp::WebPDecoder::new(Cursor::new(b.as_slice()))
+                .map_err(|e| e.to_string())?;
+            if decoder.is_animated() {
+                return Err("不支持动画".into());
+            }
+        }
+        if is_color_layer(*i) {
+            names.push(*n)
+        } else {
+            masks.push(*n)
+        }
+        total = total.checked_add(b.len()).ok_or("文件大小溢出")?;
+        if total > 64 * 1024 * 1024 {
+            return Err("场景包超过64MiB".into());
+        }
+        lengths.push(b.len());
+    }
+    let mut m = serde_json::json!({"format":7,"id":id,"name":name.trim(),"version":version,"exposure":1.0,"layers":names,"masks":masks,"lengths":lengths});
+    if let Some(seasons) = seasons {
+        m["seasons"] = if seasons.mode == SeasonMode::Blend {
+            serde_json::json!({"mode":"blend"})
+        } else {
+            serde_json::to_value(seasons).map_err(|e| e.to_string())?
+        };
+    }
+    let header = m.to_string();
+    let mut out = Vec::with_capacity(total + header.len() + 5);
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(header.as_bytes());
+    out.push(10);
+    for (_, b) in ordered {
+        out.extend_from_slice(b)
+    }
+    let crc = crc32fast::hash(&out[4..]);
+    out[..4].copy_from_slice(&crc.to_le_bytes());
+    parse(&out)?;
+    Ok(out)
+}
+#[test]
+fn all_exif_orientations_and_date_contract() {
+    let src: Vec<_> = (1u8..=6).flat_map(|x| [x, 0, 0, 255]).collect();
+    let expected = [
+        [1, 2, 3, 4, 5, 6],
+        [2, 1, 4, 3, 6, 5],
+        [6, 5, 4, 3, 2, 1],
+        [5, 6, 3, 4, 1, 2],
+        [1, 3, 5, 2, 4, 6],
+        [5, 3, 1, 6, 4, 2],
+        [6, 4, 2, 5, 3, 1],
+        [2, 4, 6, 1, 3, 5],
+    ];
+    for o in 1..=8 {
+        let (w, h, p) = orient_rgba(2, 3, src.clone(), o);
+        assert_eq!((w, h), if o >= 5 { (3, 2) } else { (2, 3) });
+        assert_eq!(
+            p.chunks_exact(4).map(|x| x[0]).collect::<Vec<_>>(),
+            expected[(o - 1) as usize]
+        );
+    }
+    assert!(
+        serde_json::from_str::<Seasons>(r#"{"mode":"blend","schedule":[301,601,901,1201]}"#)
+            .is_err()
+    );
+    assert!(
+        serde_json::from_str::<Seasons>(r#"{"mode":"discrete","schedule":[229,601,901,1201]}"#)
+            .is_err()
+    );
+    assert!(serde_json::from_str::<Seasons>(r#"{"mode":"discrete"}"#).is_ok());
+    assert_eq!(fit_before_orientation(2160, 3840, 6), (2160, 3840));
+}
+#[test]
+fn v7_transparent_webp_composites_before_first_resize() {
+    let pixels = [0, 0, 255, 255, 255, 0, 0, 0].repeat(3840 * 128);
+    let raw = encode_rgba(7680, 128, &pixels).unwrap();
+    let (w, h, rgba) = decode_for_format(7, &raw, false).unwrap();
+    assert_eq!((w, h), (3840, 64));
+    assert_eq!(&rgba[..4], &[0, 0, 128, 255]);
+    for mask in [false, true] {
+        let (_, _, encoded) = normalize_custom_image(&raw, mask, None).unwrap();
+        let (_, _, decoded) = decode_for_format(7, &encoded, mask).unwrap();
+        let expected = if mask {
+            [15, 15, 15, 255]
+        } else {
+            [0, 0, 128, 255]
+        };
+        assert!(decoded.chunks_exact(4).all(|pixel| pixel == expected));
+        assert!(!may_contain_photo_metadata(&encoded));
+    }
+    assert!(may_contain_photo_metadata(include_bytes!(
+        "../tests/fixtures/format7/orientation-6.jpg"
+    )));
+    assert!(may_contain_photo_metadata(b"RIFF0000WEBPEXIF"));
+}
+
+#[test]
+fn v7_sparse_roundtrip_and_dependencies() {
+    let p = encode_rgba(64, 64, &vec![255; 64 * 64 * 4]).unwrap();
+    let bytes = build_custom_scene(
+        "test-scene",
+        "test",
+        1,
+        &[
+            (23, p.clone()),
+            (0, p.clone()),
+            (1, p.clone()),
+            (10, p.clone()),
+            (8, p.clone()),
+        ],
+        Some(Seasons {
+            mode: SeasonMode::Discrete,
+            schedule: default_schedule(),
+        }),
+    )
+    .unwrap();
+    let (m, slots) = parse(&bytes).unwrap();
+    assert_eq!(
+        m.slot_mask(),
+        (1 << 0) | (1 << 1) | (1 << 8) | (1 << 10) | (1 << 23)
+    );
+    assert_eq!(slots[23], p);
+    assert!(slots[22].is_empty());
+    assert!(
+        build_custom_scene("test", "test", 1, &[(23, p.clone()), (0, p.clone())], None).is_err()
+    );
+    assert!(
+        build_custom_scene("test", "test", 1, &[(0, p.clone()), (0, p.clone())], None).is_err()
+    );
+    assert_eq!(depth_anchor_mix_sparse(0.625, 0b1011), Some((1, 3, 0.5)));
+}
+pub fn build_custom_single_image(
+    id: &str,
+    name: &str,
+    image_bytes: &[u8],
+) -> Result<Vec<u8>, String> {
+    if id.is_empty() || id.len() > 48 || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
     {
         return Err("无效的自定义壁纸 ID".into());
     }
@@ -960,8 +1717,12 @@ pub fn build_custom_single_image(id: &str, name: &str, image_bytes: &[u8]) -> Re
     if clean_name.is_empty() || clean_name.len() > 100 || clean_name.contains(char::is_control) {
         return Err("无效的自定义壁纸名称".into());
     }
-    // Validate that the image decodes cleanly before packaging.
-    decode_custom_image(image_bytes)?;
+    // Only validate bounded static headers here. The existing background scene
+    // loader validates pixels before staging, so avoid decoding the same source
+    // in the picker callback and then again in the worker.
+    if image_bytes.len() > 32 * 1024 * 1024 || custom_header_dimensions(image_bytes).is_none() {
+        return Err("不支持的图片或尺寸".into());
+    }
     let manifest = serde_json::json!({
         "format": CUSTOM_SINGLE_FORMAT,
         "id": id,
@@ -1561,4 +2322,75 @@ mod format6_tests {
         ni["format"] = 6.into(); // cannot recursively nest a package
         assert!(parse(&outer(&make(&ni, content))).is_err());
     }
+}
+
+#[test]
+fn v7_actual_jpeg_exif_and_transparent_png() {
+    // Small deterministic synthetic images, not personal photographs. Exercise
+    // actual JPEG EXIF/WIC decoding and real normalized WebP read-back.
+    let pictures: [&[u8]; 8] = [
+        include_bytes!("../tests/fixtures/format7/orientation-1.jpg"),
+        include_bytes!("../tests/fixtures/format7/orientation-2.jpg"),
+        include_bytes!("../tests/fixtures/format7/orientation-3.jpg"),
+        include_bytes!("../tests/fixtures/format7/orientation-4.jpg"),
+        include_bytes!("../tests/fixtures/format7/orientation-5.jpg"),
+        include_bytes!("../tests/fixtures/format7/orientation-6.jpg"),
+        include_bytes!("../tests/fixtures/format7/orientation-7.jpg"),
+        include_bytes!("../tests/fixtures/format7/orientation-8.jpg"),
+    ];
+    let palette = [
+        [245u8, 20, 20],
+        [20, 245, 20],
+        [20, 20, 245],
+        [245, 245, 20],
+    ];
+    let quadrants = [
+        [0, 1, 2, 3],
+        [1, 0, 3, 2],
+        [3, 2, 1, 0],
+        [2, 3, 0, 1],
+        [0, 2, 1, 3],
+        [2, 0, 3, 1],
+        [3, 1, 2, 0],
+        [1, 3, 0, 2],
+    ];
+    for (i, raw) in pictures.into_iter().enumerate() {
+        let (w, h, p) = decode_for_format(7, raw, false).unwrap();
+        assert_eq!((w, h), if i >= 4 { (64, 80) } else { (80, 64) });
+        for (j, (x, y)) in [
+            (w / 4, h / 4),
+            (3 * w / 4, h / 4),
+            (w / 4, 3 * h / 4),
+            (3 * w / 4, 3 * h / 4),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = (4 * (y * w + x)) as usize;
+            for (v, t) in p[at..at + 3].iter().zip(palette[quadrants[i][j]]) {
+                assert!(v.abs_diff(t) <= 8, "EXIF {} quadrant {} {v} {t}", i + 1, j);
+            }
+        }
+        let (nw, nh, out) = normalize_custom_image(raw, false, None).unwrap();
+        assert_eq!((nw, nh), (w, h));
+        assert_eq!(decode_for_format(7, &out, false).unwrap().2, p);
+    }
+    let raw = include_bytes!("../tests/fixtures/format7/transparent.png");
+    let (w, h, p) = decode_for_format(7, raw, false).unwrap();
+    assert_eq!((w, h), (67, 83));
+    let pix = |px: &[u8], x: usize, y: usize| -> [u8; 4] {
+        px[4 * (y * 67 + x)..4 * (y * 67 + x) + 4]
+            .try_into()
+            .unwrap()
+    };
+    assert_eq!(pix(&p, 5, 5), [50, 100, 25, 255]);
+    assert_eq!(pix(&p, 65, 5), [0, 0, 0, 255]);
+    assert_eq!(pix(&p, 50, 50), [30, 100, 230, 255]);
+    let (_, _, out) = normalize_custom_image(raw, false, None).unwrap();
+    assert_eq!(decode_for_format(7, &out, false).unwrap().2, p);
+    let (_, _, mask) = normalize_custom_image(raw, true, Some((67, 83))).unwrap();
+    let (_, _, m) = decode_for_format(7, &mask, true).unwrap();
+    assert_eq!(pix(&m, 5, 5), [77, 77, 77, 255]);
+    assert_eq!(pix(&m, 65, 5), [0, 0, 0, 255]);
+    assert!(normalize_custom_image(raw, true, Some((80, 64))).is_err());
 }

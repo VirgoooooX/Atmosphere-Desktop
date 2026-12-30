@@ -18,6 +18,7 @@ import {
   ChevronDown16Regular,
   Desktop20Regular,
   Image20Regular,
+  ImageEdit20Regular,
   Layer20Regular,
   Pause16Regular,
   Play16Regular,
@@ -28,6 +29,7 @@ import brandMark from './assets/brand-mark.svg';
 import { DEV_MOCK_STATE, coverUrl, isWebViewHost, postAction, subscribeState } from './bridge';
 import { MainTab, UiState, WorkspaceTab, seasonTitle, weatherTitle } from './types';
 import { WallpaperStudio } from './components/WallpaperStudio';
+import { WorkshopPage } from './components/WorkshopPage';
 import { WeatherPage } from './components/WeatherPage';
 import { SettingsPage } from './components/SettingsPage';
 
@@ -62,6 +64,15 @@ export const App: React.FC = () => {
   const lastToastSeqRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
   const sentFirstPaintRef = useRef(false);
+  const prevWorkshopRef = useRef(false);
+
+  useEffect(() => {
+    const active = Boolean(state.workshop);
+    if (active && !prevWorkshopRef.current) {
+      setTab('workshop');
+    }
+    prevWorkshopRef.current = active;
+  }, [Boolean(state.workshop)]);
 
   useEffect(
     () =>
@@ -90,7 +101,8 @@ export const App: React.FC = () => {
   // Synchronize the exact physical pixel rectangle of the single D3D11 live preview HWND
   const reportPreviewSlot = useCallback(() => {
     if (!hasRealState) return;
-    const visible = fullscreen || (tab === 'wallpaper' && !dialogOpen);
+    const hasStage = tab === 'wallpaper' || (tab === 'workshop' && Boolean(state.workshop));
+    const visible = fullscreen || (hasStage && !dialogOpen);
     const el = fullscreen ? fsSlotRef.current : previewSlotRef.current;
     if (!visible || !el) {
       postAction('previewSlot', { visible: false, x: 0, y: 0, w: 0, h: 0, radius: 0 });
@@ -112,7 +124,7 @@ export const App: React.FC = () => {
       h,
       radius: fullscreen ? 0 : Math.round(4 * dpr),
     });
-  }, [hasRealState, tab, fullscreen, dialogOpen]);
+  }, [hasRealState, tab, fullscreen, dialogOpen, Boolean(state.workshop)]);
 
   // Atomic cold-start reveal: while parent HWND is DWM-cloaked with WS_VISIBLE=1,
   // wait for 2 real rAF compositor commits after real state renders before uncloaking.
@@ -147,7 +159,7 @@ export const App: React.FC = () => {
       ro.disconnect();
       window.removeEventListener('resize', reportPreviewSlot);
     };
-  }, [reportPreviewSlot, state.hasCandidate, state.windowMaximized, state.resumeSeq]);
+  }, [reportPreviewSlot, state.hasCandidate, state.windowMaximized, state.resumeSeq, Boolean(state.workshop)]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -164,8 +176,9 @@ export const App: React.FC = () => {
       const tag = (document.activeElement as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
       if (e.key === '1') setTab('wallpaper');
-      if (e.key === '2') setTab('weather');
-      if (e.key === '3') setTab('settings');
+      if (e.key === '2') setTab('workshop');
+      if (e.key === '3') setTab('weather');
+      if (e.key === '4') setTab('settings');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -229,6 +242,9 @@ export const App: React.FC = () => {
             >
               <Tab value="wallpaper" icon={<Image20Regular />}>
                 壁纸
+              </Tab>
+              <Tab value="workshop" icon={<ImageEdit20Regular />}>
+                自定义壁纸
               </Tab>
               <Tab value="weather" icon={<WeatherPartlyCloudyDay20Regular />}>
                 天气位置
@@ -357,6 +373,14 @@ export const App: React.FC = () => {
               onDialogOpenChange={setDialogOpen}
             />
           )}
+          {tab === 'workshop' && (
+            <WorkshopPage
+              state={state}
+              previewSlotRef={previewSlotRef}
+              onOpenFullscreen={() => setFullscreen(true)}
+              onDialogOpenChange={setDialogOpen}
+            />
+          )}
           {tab === 'weather' && (
             <WeatherPage
               state={state}
@@ -387,9 +411,9 @@ export const App: React.FC = () => {
                 </span>
               </div>
               <div className="infobar-actions">
-                {tab !== 'wallpaper' && (
-                  <Button size="small" onClick={() => setTab('wallpaper')}>
-                    返回预览工作台
+                {((state.workshop && tab !== 'workshop') || (!state.workshop && tab !== 'wallpaper')) && (
+                  <Button size="small" onClick={() => setTab(state.workshop ? 'workshop' : 'wallpaper')}>
+                    {state.workshop ? '返回自定义壁纸' : '返回预览工作台'}
                   </Button>
                 )}
                 <Button size="small" onClick={() => postAction('cancelDraft')}>

@@ -19,6 +19,7 @@ pub const GLASS: u8 = 6;
 pub struct DepthMap {
     pub width: u32,
     pub height: u32,
+    pub crop_centered: bool,
     pub near: f32,
     pub far: f32,
     pub codes: Vec<u16>,
@@ -294,6 +295,7 @@ impl DepthMap {
         Ok(Self {
             width,
             height,
+            crop_centered: false,
             near,
             far,
             codes,
@@ -451,6 +453,26 @@ impl DepthMap {
             z,
         ];
         uv.iter().all(|v| v.is_finite()).then_some(uv)
+    }
+    pub fn screen_uv(&self, screen: [f32; 2], viewport: [f32; 2]) -> [f32; 2] {
+        if !self.crop_centered {
+            return Self::screen_to_uv(screen, viewport);
+        }
+        let a = viewport[0] / viewport[1] * self.height as f32 / self.width as f32;
+        [
+            0.5 + (screen[0] / viewport[0] - 0.5) * a.min(1.),
+            0.5 + (screen[1] / viewport[1] - 0.5) * (1. / a).min(1.),
+        ]
+    }
+    pub fn uv_screen(&self, uv: [f32; 2], viewport: [f32; 2]) -> [f32; 2] {
+        if !self.crop_centered {
+            return Self::uv_to_screen(uv, viewport);
+        }
+        let a = viewport[0] / viewport[1] * self.height as f32 / self.width as f32;
+        [
+            (0.5 + (uv[0] - 0.5) / a.min(1.)) * viewport[0],
+            (0.5 + (uv[1] - 0.5) / (1. / a).min(1.)) * viewport[1],
+        ]
     }
     pub fn screen_to_uv(screen: [f32; 2], viewport: [f32; 2]) -> [f32; 2] {
         let a = viewport[0] / viewport[1] * 9. / 16.;
@@ -786,7 +808,10 @@ mod tests {
         }
         // Windows Fill: 16:9 has no crop; 21:9 crops 1/3 top and 2/3 bottom; portrait centres horizontally.
         assert_eq!(DepthMap::screen_to_uv([0., 0.], [1920., 1080.]), [0., 0.]);
-        assert_eq!(DepthMap::screen_to_uv([1920., 1080.], [1920., 1080.]), [1., 1.]);
+        assert_eq!(
+            DepthMap::screen_to_uv([1920., 1080.], [1920., 1080.]),
+            [1., 1.]
+        );
         let top21 = DepthMap::screen_to_uv([0., 0.], [3440., 1440.]);
         let bot21 = DepthMap::screen_to_uv([3440., 1440.], [3440., 1440.]);
         let excess = 1. - (1440. / 3440.) * (16. / 9.);
