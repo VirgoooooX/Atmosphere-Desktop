@@ -17,6 +17,9 @@
   <a href="https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest">
     <img src="https://img.shields.io/github/v/release/VirgoooooX/Atmosphere-Desktop?label=Release&amp;color=5669F1&amp;style=flat-square" alt="最新版本">
   </a>
+  <a href="LICENSE">
+    <img src="https://img.shields.io/badge/License-MIT%20(App)-3B82F6?style=flat-square&amp;labelColor=252634" alt="主程序 MIT 开源">
+  </a>
   <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20x64-252634?style=flat-square" alt="Windows 10/11 x64">
   <img src="https://img.shields.io/badge/Engine-Rust%20%C2%B7%20Direct3D%2011-BC96FB?style=flat-square&labelColor=252634" alt="Rust Direct3D 11">
   <img src="https://img.shields.io/badge/Visual-4K%20%C2%B7%20True%20Depth-ADC9FD?style=flat-square&labelColor=252634" alt="4K True Depth">
@@ -32,6 +35,8 @@
   <a href="#-4k-场景画廊">4K 场景</a>
   &nbsp;·&nbsp;
   <a href="#-快速上手">快速上手</a>
+  &nbsp;·&nbsp;
+  <a href="#-开源说明与许可">开源说明</a>
   &nbsp;·&nbsp;
   <a href="CHANGELOG.md">更新日志</a>
   &nbsp;·&nbsp;
@@ -212,9 +217,11 @@
 
 ### 下载与安装
 
-> 开源版从 v0.1.0 重新编号。此前使用测试版（含 v1.0.0）的用户请退出旧版，手动下载安装或解压一次，并保留已有的 `scenes` 目录。新版会从本仓库检查更新。
+> **仓库合并与旧版迁移说明**：本项目已合并为单一公开仓库 **[Atmosphere-Desktop](https://github.com/VirgoooooX/Atmosphere-Desktop)**，所有主程序源码、版本发布与官方场景包均在本仓库统一更新，**原独立 Release 仓库已停止更新并即将删除**。
+>
+> 开源版从 `v0.1.0` 重新编号。此前通过旧仓库安装测试版（含 `v1.0.0`）的用户请先退出旧版，从本仓库手动下载安装或解压一次，并保留已有的 `scenes` 目录；后续版本将直接从本仓库自动检查更新。
 
-前往 **[公开 Releases 页面](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest)** 选择适合你的版本：
+前往 **[Releases 页面](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest)** 选择适合你的版本：
 
 | 分发形式 | 文件名 | 适用场景 |
 |---|---|---|
@@ -291,11 +298,14 @@ Atmosphere 默认开启「联动 Windows 主题色」，根据主屏当前场景
 
 ---
 
-## 🛠️ 技术栈
+## 🛠️ 技术栈与开发
 
 - **核心语言与渲染**：Rust (Edition 2024) · Win32 API · Direct3D 11 · DirectWrite / Direct2D
+- **设置界面**：Microsoft Edge WebView2 · React · TypeScript · Vite
 - **场景与管线**：Blender 离线 4K 渲染 · 16-bit 深度与语义遮罩（`.atmos` 容器）· WebP 无损/高质解码
 - **分发与工程**：Inno Setup 安装包 · Portable ZIP · GitHub Actions 自动构建与 SHA-256 校验
+
+如需从源码自行构建，可查看 [从源码构建、测试与发布](docs/development.md)（首次构建会自动从本仓库 [`scenes` Release](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/scenes) 拉取并校验内置基础场景成品 `mountain.atmos`）。
 
 ---
 
@@ -303,10 +313,18 @@ Atmosphere 默认开启「联动 Windows 主题色」，根据主屏当前场景
 
 - [从源码构建、测试与发布](docs/development.md) · [更新日志](CHANGELOG.md)
 - [场景格式及制作指南](docs/scene-development.md) · [深度与粒子](docs/depth-particles.md) · [天气位置与冻河](docs/scene-weather-location-ice.md)
-- [官方场景下载](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/scenes) · [通用深度导出工具](scripts/scenes/README.depth-authoring.zh-CN.md)
+- [官方场景成品下载](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/scenes) · [通用深度导出工具](scripts/scenes/README.depth-authoring.zh-CN.md)
 
-## 许可与素材
+---
 
-播放器源码、着色器和通用工具按 [MIT 许可证](LICENSE) 开源。官方场景包、预览图、展示媒体、图标及品牌标识不在该许可范围内。官方场景成品可免费下载并在 Atmosphere Desktop 中使用。转载、改编或商业使用前，请核对各项素材的授权。第三方素材仍适用其各自许可。
+## 📜 开源说明与许可
 
-[第三方声明](docs/third-party.txt) · [灯塔海岸署名](docs/scenes/lighthouse-coast-licenses.txt) · [雪山草甸署名](docs/scenes/alpine-meadow-licenses.txt) · [品牌字体许可](docs/brand/Plus-Jakarta-Sans-LICENSE.txt)
+本仓库已统一托管 Atmosphere Desktop 的公开源码与版本发布，但**仅开源主程序包，官方场景包不开源**：
+
+| 范围 | 状态 | 说明 |
+|---|---|---|
+| **主程序包** | **已开源（MIT）** | 桌面播放器与渲染引擎源码、HLSL 着色器、WebView2 设置界面、构建与打包脚本以及通用工具代码，均按 [MIT 许可证](LICENSE) 开源 |
+| **官方场景包** | **不开源（仅发布成品）** | 官方 4K 场景的源文件（Blender 工程、模型、贴图、渲染中间产物等）不开源，仅在本仓库 [`scenes` Release](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/scenes) 发布 `.atmos` 成品场景包与预览图，供在 Atmosphere Desktop 中免费下载使用 |
+| **品牌与媒体素材** | **保留权利 / 各自授权** | 官方场景成品、预览图、展示媒体、应用图标及品牌标识不在 MIT 许可范围内；转载、改编或商业使用前请核对各项素材的授权，第三方素材仍适用其各自许可 |
+
+[MIT 许可证](LICENSE) · [第三方声明](docs/third-party.txt) · [灯塔海岸署名](docs/scenes/lighthouse-coast-licenses.txt) · [雪山草甸署名](docs/scenes/alpine-meadow-licenses.txt) · [品牌字体许可](docs/brand/Plus-Jakarta-Sans-LICENSE.txt)
