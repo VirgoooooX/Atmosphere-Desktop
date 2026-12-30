@@ -217,10 +217,6 @@
 
 ### 下载与安装
 
-> **仓库合并与旧版迁移说明**：本项目已合并为单一公开仓库 **[Atmosphere-Desktop](https://github.com/VirgoooooX/Atmosphere-Desktop)**，所有主程序源码、版本发布与官方场景包均在本仓库统一更新，**原独立 Release 仓库已停止更新并即将删除**。
->
-> 开源版从 `v0.1.0` 重新编号。此前通过旧仓库安装测试版（含 `v1.0.0`）的用户请先退出旧版，从本仓库手动下载安装或解压一次，并保留已有的 `scenes` 目录；后续版本将直接从本仓库自动检查更新。
-
 前往 **[Releases 页面](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/latest)** 选择适合你的版本：
 
 | 分发形式 | 文件名 | 适用场景 |
@@ -280,7 +276,7 @@ Atmosphere 默认开启「联动 Windows 主题色」，根据主屏当前场景
 <details>
 <summary><strong>数据保存位置与网络隐私</strong></summary>
 
-- **场景包存储**：在线下载与手动导入的 `.atmos` 场景包优先存放在**程序/安装目录下的 `scenes\`**（目录不可写时自动回退到 `%LOCALAPPDATA%\Atmosphere\scenes\`，并向下兼容读取旧版 `scene-*.atmos`），覆盖升级时完整保留。
+- **场景包存储**：在线下载与手动导入的 `.atmos` 场景包优先存放在**程序/安装目录下的 `scenes\`**（目录不可写时自动回退到 `%LOCALAPPDATA%\Atmosphere\scenes\`），覆盖升级时完整保留。
 - **配置与缓存**：用户设置、收藏、按地点隔离的天气缓存、冻河状态及在线清单缓存保存在 `%LOCALAPPDATA%\Atmosphere\`。
 - **天气接口**：仅在启用在线天气或搜索城市时向 [Open-Meteo](https://open-meteo.com/) 发送查询地名或场景声明坐标，**绝不读取设备真实 GPS**；断网时自动使用有效缓存或回退离线模拟。
 
@@ -319,7 +315,7 @@ Atmosphere 默认开启「联动 Windows 主题色」，根据主屏当前场景
 
 ## 📜 开源说明与许可
 
-本仓库已统一托管 Atmosphere Desktop 的公开源码与版本发布，但**仅开源主程序包，官方场景包不开源**：
+Atmosphere Desktop 的公开源码与版本发布均托管在本仓库，**仅开源主程序包，官方场景包不开源**：
 
 | 范围 | 状态 | 说明 |
 |---|---|---|
