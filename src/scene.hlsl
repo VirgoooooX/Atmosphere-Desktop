@@ -573,7 +573,8 @@ float3 moonlight(float3 c,float2 screen){
   float reflectance=lerp(.69,1.05,sqrt(saturate(2.*max(0.,mu)/max(.035,mu+z))));
   float3 lit=tintMoon*(.265+.96*albedo)*reflectance;
   float3 earthshine=float3(.064,.092,.139)*(.56+albedo)*(1.-.62*fraction);
-  c=lerp(c,lerp(earthshine,lit,day),a*disk);
+  // Atmospheric light and the halo remain visible over the unlit side.
+  c=lerp(c,lerp(max(c,earthshine),lit,day),a*disk);
  }
  return c;
 }
