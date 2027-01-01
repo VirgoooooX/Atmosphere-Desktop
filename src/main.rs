@@ -446,7 +446,7 @@ struct Screen {
     layers_changed: bool,
     frames: u64,
     t: f64,
-    last: Option<Instant>,
+    last: Option<(Instant, Instant)>, // simulation time and scheduled frame time
     quiet_since: Option<Instant>,
     restore_retry: Option<Instant>,
     reason: String,
@@ -704,14 +704,15 @@ unsafe fn screens(cfg: &mut Config, rebuilding: bool) -> Result<Vec<Screen>, Str
         let h = mount(parent, def, r)?;
         let mut gpu = gpu::Renderer::for_screen(
             h,
-            (r.right - r.left) as u32 * cfg.scale / 100,
-            (r.bottom - r.top) as u32 * cfg.scale / 100,
+            (r.right - r.left) as u32,
+            (r.bottom - r.top) as u32,
             out.first().map(|s| &s.gpu),
         )
         .map_err(|e| {
             DestroyWindow(h);
             e.to_string()
         })?;
+        gpu.weather_scale = cfg.scale;
         // Web particle sizes and velocities are in CSS pixels, independent of render scale.
         let scale = 96. / GetDpiForWindow(h).max(96) as f32;
         gpu.viewport = [
@@ -1310,10 +1311,16 @@ unsafe fn run(
             let scene = cfg.scene(&s.mon.id);
             active = true;
             let mut dt = 0.;
-            if let Some(last) = s.last {
-                if last + interval > now {
-                    next = next.min(last + interval);
+            let mut scheduled = now;
+            if let Some((last, previous)) = s.last {
+                let due = previous + interval;
+                if due > now {
+                    next = next.min(due);
                     continue;
+                }
+                // Do not accumulate timer jitter or try to catch up after a stall.
+                if now.duration_since(due) < Duration::from_millis(1) {
+                    scheduled = due;
                 }
                 dt = frame_step(now, Some(last));
                 s.t += dt as f64;
@@ -1367,9 +1374,9 @@ unsafe fn run(
                 .prepare_frame(params, s.sim.scene_snow(), dt, &streamer)
             else {
                 // Advance simulation only once per interval while keeping the old image.
-                s.last = Some(now);
+                s.last = Some((now, scheduled));
                 static_states[i].since = None;
-                next = next.min(now + interval);
+                next = next.min(scheduled + interval);
                 continue;
             };
             let primary = s.mon.rect.left == 0 && s.mon.rect.top == 0;
@@ -1397,7 +1404,7 @@ unsafe fn run(
             }
             s.gpu.icons().present();
             s.frames += 1;
-            s.last = Some(now);
+            s.last = Some((now, scheduled));
             let state = &mut static_states[i];
             if state.ready(
                 now,
@@ -1414,7 +1421,7 @@ unsafe fn run(
                     s.last = None;
                 }
             }
-            next = next.min(now + interval);
+            next = next.min(scheduled + interval);
         }
         // Only consecutive failed rebuilds exhaust the recovery budget.
         if !draw_failed && list.iter().all(|s| s.frames > 0) {

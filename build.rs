@@ -55,7 +55,17 @@ fn main() {
     let compiler = env::var_os("FXC")
         .map(PathBuf::from)
         .unwrap_or_else(|| sdk_tool("fxc.exe"));
-    for stage in ["vs", "ps", "spriteVS", "spritePS", "previewPS", "bgPS"] {
+    for stage in [
+        "vs",
+        "ps",
+        "spriteVS",
+        "spritePS",
+        "previewPS",
+        "bgPS",
+        "gradientPS",
+        "cloudNoisePS",
+        "weatherPS",
+    ] {
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(stage);
         assert!(
             Command::new(&compiler)
@@ -82,8 +92,13 @@ fn main() {
     }
     // The rare fully blended legacy weather frame has no inactive layer to skip.
     // Use the original unbranched pixel shaders for that case.
-    for stage in ["ps", "spritePS"] {
-        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{stage}-full-mix"));
+    for (stage, variant, define) in [
+        ("ps", "full-mix", "ATMOSPHERE_FULL_MIX=1"),
+        ("spritePS", "full-mix", "ATMOSPHERE_FULL_MIX=1"),
+        ("ps", "snow-day", "ATMOSPHERE_SNOW_DAY=1"),
+        ("ps", "scaled-snow", "ATMOSPHERE_SCALED_SNOW=1"),
+    ] {
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join(format!("{stage}-{variant}"));
         assert!(
             Command::new(&compiler)
                 .args([
@@ -91,7 +106,7 @@ fn main() {
                     "/O3",
                     "/Qstrip_reflect",
                     "/D",
-                    "ATMOSPHERE_FULL_MIX=1",
+                    define,
                     "/E",
                     stage,
                     "/T",

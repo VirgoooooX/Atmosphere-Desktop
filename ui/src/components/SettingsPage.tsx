@@ -222,8 +222,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ state }) => {
                 <ResizeLarge20Regular />
               </span>
               <div>
-                <div className="f-setting-title">渲染比例</div>
-                <div className="f-setting-desc">降低比例可减轻高分屏显卡负载</div>
+                <div className="f-setting-title">天气特效比例</div>
+                <div className="f-setting-desc">只调整云雾细节，壁纸始终以屏幕原生分辨率显示</div>
               </div>
             </div>
             <div className="f-segmented">

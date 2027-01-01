@@ -938,7 +938,198 @@ struct BgCache {
     srv: ID3D11ShaderResourceView,
 }
 
+// Frame b0 ends in one float4 per band. Match the 128-cell bands in gradientPS.
+const GRADIENT_BANDS: usize = 13;
+const BAND_SIZE: u32 = 128;
+const MAP_HEIGHT: u32 = BAND_SIZE * GRADIENT_BANDS as u32;
+const WEATHER_SIZE: usize = 96 + 4 * GRADIENT_BANDS;
+const FRAME_FLOATS: usize = WEATHER_SIZE + 4;
+type GradientOffsets = [f32; 4 * GRADIENT_BANDS];
+
+// Centers only place the lookup windows. All actual noise coordinates and
+// gradients are evaluated by the original shader math, including wind drift.
+fn lattice_offsets(drift: f32, time: f32) -> GradientOffsets {
+    let rot = |[x, y]: [f32; 2], s: f32| [(0.8 * x + 0.6 * y) * s, (-0.6 * x + 0.8 * y) * s];
+    let p = [-drift * 0.0018, -drift * 0.00035];
+    let q1 = rot(p, 1.46);
+    let q2 = rot(q1, 2.08);
+    let q3 = rot(q2, 2.06);
+    // Center the small high-octave windows on the visible cloud dome.
+    // Outliers use the original hash, so this only affects cache hits.
+    let front = rot(rot(rot([0., 3.5], 1.46), 2.08), 2.06);
+    let q4 = rot([q3[0] + front[0], q3[1] + front[1]], 2.05);
+    let q5 = rot(q4, 2.04);
+    let q6 = rot(q5, 2.03);
+    let e = drift * 0.00038;
+    let wind = [-drift * 0.0019, -drift * 0.00024];
+    let cirrus = [p[0] * 0.42, p[1] * 0.42];
+    let cp = [
+        (0.91 * cirrus[0] + 0.41 * cirrus[1]) * 0.28,
+        (-0.41 * cirrus[0] + 0.91 * cirrus[1]) * 0.82,
+    ];
+    let centers: [[f32; 2]; GRADIENT_BANDS] = [
+        [p[0] * 0.68 + 1.7 + e * 0.06, p[1] * 0.68 + 5.2 + e * 0.06],
+        [q1[0] + 8.3 - e * 0.05, q1[1] + 2.9 - e * 0.05],
+        [q2[0] + 3.4 + e * 0.09, q2[1] + 8.9 + e * 0.09],
+        [q3[0] + 9.2 - e * 0.11, q3[1] + 2.1 - e * 0.11],
+        wind,
+        [wind[0] * 1.45, wind[1] * 1.45 + time * 0.027],
+        [cirrus[0] * 0.30 + 14.1, cirrus[1] * 0.30 + 7.3],
+        [cp[0] * 0.85 + 5.1, cp[1] * 0.85 + 2.3],
+        [cp[0] * 2.15, cp[1] * 2.15],
+        rot(cp, 2.15 * 2.2),
+        [q4[0] + 5.6 + e * 0.15, q4[1] + 11.4 + e * 0.15],
+        [q5[0] + 1.9 - e * 0.18, q5[1] + 6.7 - e * 0.18],
+        [q6[0] + 7.3 + e * 0.22, q6[1] + 4.1 + e * 0.22],
+    ];
+    // Moving the window by eight cells at a time avoids rebuilding on tiny
+    // wind changes. The projected low octaves and cirrus fit within 56 cells
+    // of their centers. Higher octaves fall back to grad2 beyond the window.
+    let origin = |v: f32| (v / 8.).round() * 8. - BAND_SIZE as f32 * 0.5;
+    let mut offsets = [0.; 4 * GRADIENT_BANDS];
+    for (i, [x, y]) in centers.into_iter().enumerate() {
+        offsets[i * 4] = origin(x);
+        offsets[i * 4 + 1] = origin(y) - (i as u32 * BAND_SIZE) as f32;
+    }
+    offsets
+}
+
+// x, y, side in texels. Match tileStart and noiseRate in scene.hlsl.
+// Only rebuild a tile when the corresponding low-frequency lattice moves.
+const CLOUD_TILES: [(u32, u32, u32); 4] = [
+    (0, 0, 960),
+    (1024, 0, 1024),
+    (2048, 0, 1536),
+    (0, 1536, 3072),
+];
+
+struct GradientMap {
+    offsets: std::cell::Cell<GradientOffsets>,
+    ps: ID3D11PixelShader,
+    rtv: ID3D11RenderTargetView,
+    srv: ID3D11ShaderResourceView,
+}
+
+impl GradientMap {
+    unsafe fn new(device: &ID3D11Device) -> Result<Self> {
+        Self::create(
+            device,
+            include_bytes!(concat!(env!("OUT_DIR"), "/gradientPS")),
+            BAND_SIZE,
+            MAP_HEIGHT,
+            DXGI_FORMAT_R32G32_FLOAT,
+        )
+    }
+    unsafe fn create(
+        device: &ID3D11Device,
+        code: &[u8],
+        width: u32,
+        height: u32,
+        format: DXGI_FORMAT,
+    ) -> Result<Self> {
+        let mut ps = None;
+        device.CreatePixelShader(code, None, Some(&mut ps))?;
+        let mut tex = None;
+        device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: width,
+                Height: height,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as _,
+                ..Default::default()
+            },
+            None,
+            Some(&mut tex),
+        )?;
+        let tex = tex.unwrap();
+        let mut rtv = None;
+        let mut srv = None;
+        device.CreateRenderTargetView(&tex, None, Some(&mut rtv))?;
+        device.CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+        Ok(Self {
+            offsets: std::cell::Cell::new([0.; 4 * GRADIENT_BANDS]),
+            ps: ps.unwrap(),
+            rtv: rtv.unwrap(),
+            srv: srv.unwrap(),
+        })
+    }
+}
+
+// Scaled textures hold only cloud density, shadow samples, cirrus and fog.
+// Never put a source image or a composited wallpaper into these surfaces.
+struct WeatherPass {
+    size: [u32; 2],
+    ps: ID3D11PixelShader,
+    targets: [Option<ID3D11RenderTargetView>; 2],
+    views: [Option<ID3D11ShaderResourceView>; 2],
+}
+
+impl WeatherPass {
+    unsafe fn new(device: &ID3D11Device, size: [u32; 2]) -> Result<Self> {
+        let mut ps = None;
+        device.CreatePixelShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/weatherPS")),
+            None,
+            Some(&mut ps),
+        )?;
+        let mut targets = [None, None];
+        let mut views = [None, None];
+        for i in 0..2 {
+            let mut tex = None;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: size[0],
+                    Height: size[1],
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as _,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut tex),
+            )?;
+            let tex = tex.unwrap();
+            device.CreateRenderTargetView(&tex, None, Some(&mut targets[i]))?;
+            device.CreateShaderResourceView(&tex, None, Some(&mut views[i]))?;
+        }
+        Ok(Self {
+            size,
+            ps: ps.unwrap(),
+            targets,
+            views,
+        })
+    }
+
+    unsafe fn draw(&self, ctx: &ID3D11DeviceContext) {
+        ctx.PSSetShaderResources(32, Some(&[None, None]));
+        ctx.OMSetRenderTargets(Some(&self.targets), None);
+        ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+            Width: self.size[0] as f32,
+            Height: self.size[1] as f32,
+            MaxDepth: 1.,
+            ..Default::default()
+        }]));
+        ctx.PSSetShader(&self.ps, None);
+        ctx.Draw(3, 0);
+        ctx.OMSetRenderTargets(None, None);
+        ctx.PSSetShaderResources(32, Some(&self.views));
+    }
+}
+
 struct Pipeline {
+    weather_pass: Option<WeatherPass>,
+    cloud_noise: Option<GradientMap>,
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
     chain: IDXGISwapChain,
@@ -949,7 +1140,10 @@ struct Pipeline {
     sprite_ps: ID3D11PixelShader,
     full_mix_ps: ID3D11PixelShader,
     full_mix_sprite_ps: ID3D11PixelShader,
+    gradients: Rc<GradientMap>,
     bg_ps: ID3D11PixelShader,
+    snow_day_ps: ID3D11PixelShader,
+    scaled_snow_ps: ID3D11PixelShader,
     ps_cached: ID3D11PixelShader,
     sprite_ps_cached: ID3D11PixelShader,
     bc7_cs: ID3D11ComputeShader,
@@ -967,6 +1161,7 @@ struct Pipeline {
     bg_stable_frames: u32,
 }
 pub struct Renderer {
+    pub weather_scale: u32,
     pipeline: Option<Pipeline>,
     still: Option<crate::desktop::Still>,
     #[cfg(test)]
@@ -1045,7 +1240,7 @@ impl Renderer {
         )?;
         device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: 384,
+                ByteWidth: (FRAME_FLOATS * size_of::<f32>()) as u32,
                 BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as _,
                 ..Default::default()
             },
@@ -1106,6 +1301,18 @@ impl Renderer {
             Some(&mut full_mix_sprite_ps),
         )?;
         let mut bg_ps = None;
+        let mut scaled_snow_ps = None;
+        device.CreatePixelShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/ps-scaled-snow")),
+            None,
+            Some(&mut scaled_snow_ps),
+        )?;
+        let mut snow_day_ps = None;
+        device.CreatePixelShader(
+            include_bytes!(concat!(env!("OUT_DIR"), "/ps-snow-day")),
+            None,
+            Some(&mut snow_day_ps),
+        )?;
         let mut ps_cached = None;
         let mut sprite_ps_cached = None;
         device.CreatePixelShader(
@@ -1166,7 +1373,10 @@ impl Renderer {
         )?;
         ctx.VSSetConstantBuffers(0, Some(&[cb.clone(), buffer.clone(), depth_buffer.clone()]));
         Ok(Self {
+            weather_scale: 100,
             pipeline: Some(Pipeline {
+                weather_pass: None,
+                cloud_noise: None,
                 target,
                 overlay: None,
                 vs: vs.unwrap(),
@@ -1175,7 +1385,10 @@ impl Renderer {
                 sprite_ps: sprite_ps.unwrap(),
                 full_mix_ps: full_mix_ps.unwrap(),
                 full_mix_sprite_ps: full_mix_sprite_ps.unwrap(),
+                gradients: Rc::new(GradientMap::new(&device)?),
                 bg_ps: bg_ps.unwrap(),
+                snow_day_ps: snow_day_ps.unwrap(),
+                scaled_snow_ps: scaled_snow_ps.unwrap(),
                 ps_cached: ps_cached.unwrap(),
                 sprite_ps_cached: sprite_ps_cached.unwrap(),
                 bc7_cs: bc7_cs.unwrap(),
@@ -1236,9 +1449,10 @@ impl Renderer {
         // presented buffer; every draw binds its own layers again.
         if let Some(gpu) = &mut self.pipeline {
             gpu.bg_cache = None;
+            gpu.weather_pass = None;
             gpu.bg_stable_frames = 0;
             unsafe {
-                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 31]));
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 34]));
             }
         }
     }
@@ -1269,7 +1483,10 @@ impl Renderer {
         gpu.device
             .CreateRenderTargetView(&back, None, Some(&mut target))?;
         Ok(Self {
+            weather_scale: 100,
             pipeline: Some(Pipeline {
+                weather_pass: None,
+                cloud_noise: None,
                 device: gpu.device.clone(),
                 ctx: gpu.ctx.clone(),
                 chain,
@@ -1282,7 +1499,10 @@ impl Renderer {
                 sprite_ps: gpu.sprite_ps.clone(),
                 full_mix_ps: gpu.full_mix_ps.clone(),
                 full_mix_sprite_ps: gpu.full_mix_sprite_ps.clone(),
+                gradients: gpu.gradients.clone(),
                 bg_ps: gpu.bg_ps.clone(),
+                snow_day_ps: gpu.snow_day_ps.clone(),
+                scaled_snow_ps: gpu.scaled_snow_ps.clone(),
                 ps_cached: gpu.ps_cached.clone(),
                 sprite_ps_cached: gpu.sprite_ps_cached.clone(),
                 bc7_cs: gpu.bc7_cs.clone(),
@@ -1718,8 +1938,9 @@ impl Renderer {
         }
         if let Some(gpu) = &mut self.pipeline {
             gpu.bg_cache = None;
+            gpu.weather_pass = None;
             gpu.bg_stable_frames = 0;
-            gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 31]));
+            gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 34]));
         }
         // Detach this renderer's Rc<LayerPool> without clobbering any sibling
         // monitor or preview still sharing the pool. When the last holder
@@ -2210,7 +2431,7 @@ impl Renderer {
         }
         if evicted {
             if let Some(gpu) = &self.pipeline {
-                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 31]));
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 34]));
             }
             self.trim();
         }
@@ -2543,7 +2764,7 @@ impl Renderer {
             };
         }
 
-        let mut frame = [0f32; 96];
+        let mut frame = [0f32; FRAME_FLOATS];
         frame[44] = enable_depth as u8 as f32;
         frame[45] = mix;
         frame[46] = has_a as u8 as f32;
@@ -2751,7 +2972,106 @@ impl Renderer {
             cached_now
         };
 
+        let gpu = self.pipeline.as_mut().ok_or_else(asleep)?;
+        let needs_noise = frame[28] > 0.01 || frame[29] > 0.025;
+        if needs_noise && self.weather_scale < 100 {
+            let size = [w_u32, h_u32].map(|v| (v * self.weather_scale / 100).max(1));
+            if gpu
+                .weather_pass
+                .as_ref()
+                .is_none_or(|pass| pass.size != size)
+            {
+                gpu.weather_pass = Some(WeatherPass::new(&gpu.device, size)?);
+            }
+            frame[WEATHER_SIZE..WEATHER_SIZE + 2].copy_from_slice(&size.map(|v| v as f32));
+        } else if gpu.weather_pass.take().is_some() {
+            gpu.ctx.PSSetShaderResources(32, Some(&[None, None]));
+        }
+        let snow_day = !use_cached
+            && self.layers.rich_snow
+            && frame[11] >= 0.25
+            && frame[8] == 0.
+            && frame[39] == 1.
+            && frame[28] == 1.
+            && frame[32] == 0.;
+        let cache_clouds = snow_day && self.weather_scale == 100;
+        if cache_clouds && gpu.cloud_noise.is_none() {
+            gpu.cloud_noise = GradientMap::create(
+                &gpu.device,
+                include_bytes!(concat!(env!("OUT_DIR"), "/cloudNoisePS")),
+                3584,
+                4608,
+                DXGI_FORMAT_R16_UNORM,
+            )
+            .ok();
+        } else if !cache_clouds && gpu.cloud_noise.take().is_some() {
+            gpu.ctx.PSSetShaderResources(34, Some(&[None]));
+        }
         let gpu = self.pipeline.as_ref().ok_or_else(asleep)?;
+        if let Some((q, start, _)) = timing {
+            gpu.ctx.Begin(q);
+            gpu.ctx.End(start);
+        }
+        let map = &gpu.gradients;
+        let mut update_map = false;
+        if needs_noise {
+            let offsets = lattice_offsets(frame[33], frame[2]);
+            frame[96..WEATHER_SIZE].copy_from_slice(&offsets);
+            update_map = map.offsets.replace(offsets) != offsets;
+        }
+        gpu.ctx
+            .UpdateSubresource(&gpu.constants, 0, None, frame.as_ptr().cast(), 0, 0);
+        gpu.ctx.VSSetShader(&gpu.vs, None);
+        gpu.ctx.OMSetBlendState(None, None, u32::MAX);
+        if update_map {
+            gpu.ctx.PSSetShaderResources(31, Some(&[None]));
+            gpu.ctx
+                .OMSetRenderTargets(Some(&[Some(map.rtv.clone())]), None);
+            gpu.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                Width: BAND_SIZE as f32,
+                Height: MAP_HEIGHT as f32,
+                MaxDepth: 1.,
+                ..Default::default()
+            }]));
+            gpu.ctx.PSSetShader(&map.ps, None);
+            gpu.ctx.Draw(3, 0);
+            gpu.ctx.OMSetRenderTargets(None, None);
+        }
+        gpu.ctx
+            .PSSetShaderResources(31, Some(&[Some(gpu.gradients.srv.clone())]));
+        if let Some(noise) = &gpu.cloud_noise {
+            let offsets = map.offsets.get();
+            let old = noise.offsets.replace(offsets);
+            if old[..16] != offsets[..16] {
+                gpu.ctx.PSSetShaderResources(34, Some(&[None]));
+                gpu.ctx
+                    .OMSetRenderTargets(Some(&[Some(noise.rtv.clone())]), None);
+                gpu.ctx.PSSetShader(&noise.ps, None);
+                for (b, (x, y, side)) in CLOUD_TILES.into_iter().enumerate() {
+                    if old[b * 4..b * 4 + 2] == offsets[b * 4..b * 4 + 2] {
+                        continue;
+                    }
+                    gpu.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                        TopLeftX: x as f32,
+                        TopLeftY: y as f32,
+                        Width: side as f32,
+                        Height: side as f32,
+                        MaxDepth: 1.,
+                        ..Default::default()
+                    }]));
+                    gpu.ctx.Draw(3, 0);
+                }
+                gpu.ctx.OMSetRenderTargets(None, None);
+            }
+            gpu.ctx
+                .PSSetShaderResources(34, Some(&[Some(noise.srv.clone())]));
+        }
+        gpu.ctx.PSSetShaderResources(0, Some(&bind_views[..22]));
+        gpu.ctx.PSSetShaderResources(27, Some(&bind_views[22..]));
+        if let Some(pass) = &gpu.weather_pass {
+            pass.draw(&gpu.ctx);
+        }
+
         gpu.ctx
             .OMSetRenderTargets(Some(std::slice::from_ref(&gpu.target)), None);
         gpu.ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -2760,8 +3080,7 @@ impl Renderer {
             MaxDepth: 1.,
             ..Default::default()
         }]));
-        gpu.ctx.PSSetShaderResources(0, Some(&bind_views[..22]));
-        gpu.ctx.PSSetShaderResources(27, Some(&bind_views[22..]));
+
         gpu.ctx.PSSetShaderResources(22, Some(&[view_a, view_b]));
         gpu.ctx
             .PSSetShaderResources(26, Some(std::slice::from_ref(&gpu.lunar)));
@@ -2771,16 +3090,13 @@ impl Renderer {
         } else {
             gpu.ctx.PSSetShaderResources(25, Some(&[None]));
         }
-        if let Some((q, start, _)) = timing {
-            gpu.ctx.Begin(q);
-            gpu.ctx.End(start);
-        }
-        gpu.ctx
-            .UpdateSubresource(&gpu.constants, 0, None, frame.as_ptr().cast(), 0, 0);
-        gpu.ctx.VSSetShader(&gpu.vs, None);
         gpu.ctx.PSSetShader(
             if use_cached {
                 &gpu.ps_cached
+            } else if gpu.cloud_noise.is_some() {
+                &gpu.snow_day_ps
+            } else if snow_day {
+                &gpu.scaled_snow_ps
             } else if full_mix {
                 &gpu.full_mix_ps
             } else {
@@ -2788,7 +3104,6 @@ impl Renderer {
             },
             None,
         );
-        gpu.ctx.OMSetBlendState(None, None, u32::MAX);
         gpu.ctx.Draw(3, 0);
         let accent = if sample && frame[32] < 0.01 {
             self.sample()
@@ -2899,7 +3214,7 @@ impl Drop for Pipeline {
         unsafe {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 31]));
+                .PSSetShaderResources(0, Some(&[const { None }; 34]));
         }
     }
 }
@@ -2909,7 +3224,7 @@ unsafe fn sample_background(r: &Renderer, srv: ID3D11ShaderResourceView) -> Vec<
     let [w, h] = r.size;
     // Render pure background via bgPS (no weather particles) 1:1 on a 16:9 viewport.
     let gpu = r.pipeline.as_ref().unwrap();
-    let mut frame = [0f32; 96];
+    let mut frame = [0f32; FRAME_FLOATS];
     frame[0] = w as f32;
     frame[1] = h as f32;
     frame[3] = 1.0; // exposure
@@ -3706,7 +4021,7 @@ fn rendered_formal_depth_particles() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 31]));
+                .PSSetShaderResources(0, Some(&[const { None }; 34]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -3720,7 +4035,7 @@ fn rendered_formal_depth_particles() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 31]));
+                .PSSetShaderResources(0, Some(&[const { None }; 34]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(&legacy_format4, |_, _, _, _| {}).unwrap();
@@ -3950,7 +4265,7 @@ fn rendered_real_snow_anchor_presets() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 31]));
+                .PSSetShaderResources(0, Some(&[const { None }; 34]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r
@@ -3965,7 +4280,7 @@ fn rendered_real_snow_anchor_presets() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 31]));
+                .PSSetShaderResources(0, Some(&[const { None }; 34]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -3999,7 +4314,7 @@ fn rendered_real_snow_anchor_presets() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 31]));
+                .PSSetShaderResources(0, Some(&[const { None }; 34]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(&package, |_, _, _, _| {}).unwrap();
@@ -4278,7 +4593,7 @@ fn rendered_ambient_sky_and_ripple() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 31]));
+                .PSSetShaderResources(0, Some(&[const { None }; 34]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -6586,6 +6901,124 @@ fn v7_actual_custom_park_wake_same_pixels() {
             "V7_PARK_WAKE_PASS resume_ms={:.3}",
             start.elapsed().as_secs_f64() * 1000.
         );
+        drop(r);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+#[ignore = "Native D3D11 wallpaper and weather buffers, hidden window"]
+fn native_wallpaper_at_every_weather_scale() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let (w, h) = (3440u32, 1440u32);
+        let hwnd = CreateWindowExW(
+            0,
+            windows_sys::core::w!("STATIC"),
+            std::ptr::null(),
+            WS_POPUP,
+            0,
+            0,
+            w as i32,
+            h as i32,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        assert!(!hwnd.is_null());
+        let mut r = Renderer::new(hwnd, w, h).unwrap();
+        let pack = std::fs::read("assets/scenes/forbidden-city-corner-tower.atmos").unwrap();
+        r.layers = r
+            .prepare_layers_variant(&pack, true, |_, _, _, _| {})
+            .unwrap();
+        let mut sim = crate::Simulation::default();
+        sim.tick_for(
+            &crate::Scene::preset(16),
+            &crate::Config::default(),
+            r.layers.location.as_ref(),
+            0.,
+        );
+        // Compare against the same renderer with the general shader forced.
+        // Include layer endpoints and transitions with deterministic particles.
+        let fast = r.pipeline.as_ref().unwrap().snow_day_ps.clone();
+        let general = r.pipeline.as_ref().unwrap().ps.clone();
+        for amount in [0.25, 0.375, 0.5, 0.75, 1.] {
+            let mut p = sim.params;
+            p[11] = amount;
+            let mut capture = |ps: ID3D11PixelShader| {
+                r.pipeline.as_mut().unwrap().snow_day_ps = ps;
+                r.reset_weather_for_scene();
+                r.weather.qa_seed(17);
+                r.draw(p, false).unwrap();
+                r.capture_rgba8().unwrap()
+            };
+            let a = capture(general.clone());
+            let b = capture(fast.clone());
+            let max = a.iter().zip(&b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+            println!(
+                "snow={amount} max_delta={max} changed_channels={}",
+                a.iter().zip(&b).filter(|(a, b)| a != b).count()
+            );
+            assert!(max <= 1);
+        }
+        let mut plain = sim.params;
+        plain[12] = 0.;
+        plain[28] = 0.;
+        plain[29] = 0.;
+        let mut reference = None;
+        let mut native_snow = None;
+        for scale in [100, 75, 50, 100] {
+            r.weather_scale = scale;
+            r.reset_weather_for_scene();
+            r.weather.qa_seed(17);
+            r.draw(plain, false).unwrap();
+            let background = r.capture_rgba8().unwrap();
+            assert_eq!(background.len(), (w * h * 4) as usize);
+            assert!(background.chunks_exact(4).any(|p| p != &background[..4]));
+            assert!(&background == reference.get_or_insert_with(|| background.clone()));
+            r.reset_weather_for_scene();
+            r.weather.qa_seed(17);
+            let mut times = Vec::new();
+            for i in 0..16 {
+                let mut p = sim.params;
+                p[2] = i as f32 / 30.;
+                if let Some(t) = r.draw_timed(p, false).unwrap().1
+                    && i >= 3
+                {
+                    times.push(t);
+                }
+            }
+            let actual = r
+                .pipeline
+                .as_ref()
+                .unwrap()
+                .weather_pass
+                .as_ref()
+                .map(|p| p.size);
+            assert_eq!(
+                actual,
+                (scale < 100).then_some([w * scale / 100, h * scale / 100])
+            );
+            let snow = r.capture_rgba8().unwrap();
+            assert_eq!(snow.len(), background.len());
+            let native = native_snow.get_or_insert_with(|| snow.clone());
+            let max = snow
+                .iter()
+                .zip(native.iter())
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap();
+            times.sort_by(f64::total_cmp);
+            println!(
+                "weather={scale}% native={w}x{h} fields={actual:?} max_delta={max} gpu_ms={:.2}",
+                times[times.len() / 2]
+            );
+            if scale == 100 {
+                assert_eq!(max, 0);
+            }
+            assert!(snow != background);
+        }
         drop(r);
         DestroyWindow(hwnd);
     }

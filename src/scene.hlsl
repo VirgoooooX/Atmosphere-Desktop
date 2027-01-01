@@ -16,6 +16,8 @@ cbuffer Frame : register(b0) {
  float modernScene,topSnow,cutBrightness,visualSnow;
  float4 colorSlots[7];
  float4 cellWeights[2];
+ float4 latticeOffsets[13];
+ float2 weatherSize;
 }
 #define customCrop cellWeights[1].w
 // Preserve the nine historical slots and particle atlas t9 for format 1/2 packs.
@@ -345,6 +347,20 @@ float3 background(float2 screen){
 float4 bgPS(float4 pos:SV_Position):SV_Target{
  return float4(background(pos.xy/size),1);
 }
+// The overcast snow variant is selected only at these exact endpoints.
+// Keep authoredSnow's original interpolation, including between stages.
+#ifdef ATMOSPHERE_SCALED_SNOW
+#define ATMOSPHERE_SNOW_DAY 1
+#endif
+#ifdef ATMOSPHERE_SNOW_DAY
+#define night 0.
+#define covered 1.
+#define cover 1.
+#define flash 0.
+#ifndef ATMOSPHERE_SCALED_SNOW
+#define weatherSize float2(0,0)
+#endif
+#endif
 static const float2x2 CLOUD_ROT=float2x2(.8,.6,-.6,.8);
 float2 grad2(float2 p){
  float3 a=frac(p.xyx*float3(.1031,.1030,.0973));
@@ -352,15 +368,60 @@ float2 grad2(float2 p){
  float2 g=frac((a.xx+a.yz)*a.zy)*2.-1.;
  return normalize(g+1e-5);
 }
-// C2-continuous 2D Perlin gradient noise in [0, 1] (zero boxy plateaus, zero grid creases).
-float perlin2(float2 p){
+// Cache adjacent gradients in FP32. The fractional coordinates and
+// interpolation stay per pixel, including the finest detail in moving clouds.
+Texture2D<float2> gradients:register(t31);
+float2 gradientPS(float4 pos:SV_Position):SV_Target{
+ int2 pixel=int2(pos.xy);
+ return grad2(float2(pixel)+latticeOffsets[pixel.y/128].xy);
+}
+// The first four Perlin functions are shared by the cloud deck and its five
+// shadow rays. Tabulate in noise space, independent of screen size and time.
+// Tile order and extents match CLOUD_TILES. The other octaves stay analytic.
+Texture2D<float> cloudNoise:register(t34);
+static const float2 tileStart[4]={float2(0,0),float2(1024,0),float2(2048,0),float2(0,1536)};
+// With the 16:9 camera, |x| < 4.36 and 0 < z < 8.31 before the
+// half-unit shadow offset. Include four cells of lattice snapping slack.
+static const float2 tileCenter[4]={float2(0,4),float2(4,6),float2(15,4),float2(15,-11)};
+float2 noiseOrigin(int b){
+ return latticeOffsets[b].xy+float2(64,64+b*128)+tileCenter[b]-float4(10,16,24,48)[b];
+}
+float noiseRate(int b){return b==0?48.:32.;}
+// C2-continuous 2D Perlin gradient noise in [0, 1].
+float perlin2(float2 p,int band=-1){
+ #if defined(ATMOSPHERE_SNOW_DAY) && !defined(ATMOSPHERE_SCALED_SNOW)
+ if(band>=0&&band<4){
+  int b=clamp(band,0,3);
+  float2 texel=(p-noiseOrigin(b))*noiseRate(b)+tileStart[b];
+  return cloudNoise.SampleLevel(s,texel/float2(3584,4608),0);
+ }
+#endif
  float2 i=floor(p),f=frac(p);
  float2 u=f*f*f*(f*(f*6.-15.)+10.);
- float a=dot(grad2(i),f);
- float b=dot(grad2(i+float2(1,0)),f-float2(1,0));
- float c=dot(grad2(i+float2(0,1)),f-float2(0,1));
- float d=dot(grad2(i+float2(1,1)),f-float2(1,1));
+ float2 g0,g1,g2,g3;
+ int3 addr=int3(i-latticeOffsets[max(band,0)].xy,0);
+ // A wide custom image or high octave can reach beyond its window.
+ if(band<0||((band==4||band==5||band>=10)&&(uint)addr.x>=127)||
+    (band>=10&&(uint)(addr.y-band*128)>=127)){
+  g0=grad2(i);
+  g1=grad2(i+float2(1,0));
+  g2=grad2(i+float2(0,1));
+  g3=grad2(i+float2(1,1));
+ }else{
+  g0=gradients.Load(addr);
+  g1=gradients.Load(addr,int2(1,0));
+  g2=gradients.Load(addr,int2(0,1));
+  g3=gradients.Load(addr,int2(1,1));
+ }
+ float a=dot(g0,f);
+ float b=dot(g1,f-float2(1,0));
+ float c=dot(g2,f-float2(0,1));
+ float d=dot(g3,f-float2(1,1));
  return lerp(lerp(a,b,u.x),lerp(c,d,u.x),u.y)*.7071+.5;
+}
+float cloudNoisePS(float4 pos:SV_Position):SV_Target{
+ int b=pos.y>=1536?3:min(2,int(pos.x)/1024);
+ return perlin2(noiseOrigin(b)+(pos.xy-tileStart[b])/noiseRate(b),b);
 }
 float shellHit(float dy,float r,float h){
  float b=r*dy;
@@ -368,50 +429,50 @@ float shellHit(float dy,float r,float h){
 }
 // Fast 2-octave macro weather field for distant shadow taps.
 float cloudMacro2(float2 p,float evolve){
- float n0=perlin2(p*.68+float2(1.7,5.2)+evolve*.06);
+ float n0=perlin2(p*.68+float2(1.7,5.2)+evolve*.06,0);
  float2 q1=mul(CLOUD_ROT,p*1.46)+float2(n0,-.6*n0)*.18;
- float n1=perlin2(q1+float2(8.3,2.9)-evolve*.05);
+ float n1=perlin2(q1+float2(8.3,2.9)-evolve*.05,1);
  return n0*.60+n1*.40;
 }
 // 4-octave mid-detail field for near/mid directional puff self-shadowing.
 float cloudMid4(float2 p,float evolve){
- float n0=perlin2(p*.68+float2(1.7,5.2)+evolve*.06);
+ float n0=perlin2(p*.68+float2(1.7,5.2)+evolve*.06,0);
  float2 q1=mul(CLOUD_ROT,p*1.46)+float2(n0,-.6*n0)*.18;
- float n1=perlin2(q1+float2(8.3,2.9)-evolve*.05);
+ float n1=perlin2(q1+float2(8.3,2.9)-evolve*.05,1);
  float2 q2=mul(CLOUD_ROT,q1*2.08);
- float n2=perlin2(q2+float2(3.4,8.9)+evolve*.09);
+ float n2=perlin2(q2+float2(3.4,8.9)+evolve*.09,2);
  float2 q3=mul(CLOUD_ROT,q2*2.06);
- float n3=perlin2(q3+float2(9.2,2.1)-evolve*.11);
+ float n3=perlin2(q3+float2(9.2,2.1)-evolve*.11,3);
  return n0*.455+n1*.275+n2*.165+n3*.105;
 }
 // Full 7-octave Kolmogorov-spectrum Perlin cloud field (distance-filtered for zero shimmer).
 // Pure smooth gradient noise with gentle macro drift yields real fluffy cumulus & wispy fringes.
 float cloudField(float2 p,float lod,float evolve,float thresh){
- float n0=perlin2(p*.68+float2(1.7,5.2)+evolve*.06);
+ float n0=perlin2(p*.68+float2(1.7,5.2)+evolve*.06,0);
  float2 q1=mul(CLOUD_ROT,p*1.46)+float2(n0,-.6*n0)*.18;
- float n1=perlin2(q1+float2(8.3,2.9)-evolve*.05);
+ float n1=perlin2(q1+float2(8.3,2.9)-evolve*.05,1);
  float macro=n0*.60+n1*.40;
  // Early skip fine octaves in wide open clear sky.
  if(macro<thresh-.24)return macro*.85;
  float2 q2=mul(CLOUD_ROT,q1*2.08);
- float n2=perlin2(q2+float2(3.4,8.9)+evolve*.09);
+ float n2=perlin2(q2+float2(3.4,8.9)+evolve*.09,2);
  float2 q3=mul(CLOUD_ROT,q2*2.06);
- float n3=perlin2(q3+float2(9.2,2.1)-evolve*.11);
+ float n3=perlin2(q3+float2(9.2,2.1)-evolve*.11,3);
  float w0=.41,w1=.245,w2=.145,w3=.092;
  float w4=.056*lod,w5=.033*lod*lod,w6=.019*lod*lod;
  float sum=n0*w0+n1*w1+n2*w2+n3*w3;
  float norm=w0+w1+w2+w3;
  if(lod>.06){
   float2 q4=mul(CLOUD_ROT,q3*2.05);
-  float n4=perlin2(q4+float2(5.6,11.4)+evolve*.15);
+  float n4=perlin2(q4+float2(5.6,11.4)+evolve*.15,10);
   sum+=n4*w4;norm+=w4;
   if(lod>.22){
    float2 q5=mul(CLOUD_ROT,q4*2.04);
-   float n5=perlin2(q5+float2(1.9,6.7)-evolve*.18);
+   float n5=perlin2(q5+float2(1.9,6.7)-evolve*.18,11);
    sum+=n5*w5;norm+=w5;
    if(lod>.45){
     float2 q6=mul(CLOUD_ROT,q5*2.03);
-    float n6=perlin2(q6+float2(7.3,4.1)+evolve*.22);
+    float n6=perlin2(q6+float2(7.3,4.1)+evolve*.22,12);
     sum+=n6*w6;norm+=w6;
    }
   }
@@ -420,14 +481,14 @@ float cloudField(float2 p,float lod,float evolve,float thresh){
 }
 // Delicate broken high-altitude cirrus wisps floating well above the cumulus deck.
 float cirrusAlpha(float2 p,float cov,float overcast){
- float patch=smoothstep(.52,.80,perlin2(p*.30+float2(14.1,7.3)));
+ float patch=smoothstep(.52,.80,perlin2(p*.30+float2(14.1,7.3),6));
  if(patch<=.001)return 0.;
  float2 dir=float2(.91,.41),perp=float2(-.41,.91);
  float2 cp=float2(dot(p,dir)*.28,dot(p,perp)*.82);
- float w1=perlin2(cp*.85+float2(5.1,2.3));
+ float w1=perlin2(cp*.85+float2(5.1,2.3),7);
  float2 wp=cp*2.15+float2(w1*1.25,-w1*.75);
- float f=perlin2(wp);
- float fine=perlin2(mul(CLOUD_ROT,wp*2.2)+float2(w1*.6,f*.6));
+ float f=perlin2(wp,8);
+ float fine=perlin2(mul(CLOUD_ROT,wp*2.2)+float2(w1*.6,f*.6),9);
  float streak=f*.58+fine*.42;
  float amount=smoothstep(.08,.36,cov)*(1.-overcast*.88);
  return smoothstep(.58,.87,streak)*patch*amount*.12;
@@ -443,6 +504,59 @@ float cloudOpacity(float density,float threshold){
  float d=saturate((density-threshold)/lerp(.175,.28,o));
  return 1.-exp(-pow(d,1.08)*lerp(4.6,3.0,o));
 }
+// Only procedural values are filtered. Background color, sky masks, depth,
+// moon, lighting and particle composition always use the native pixel grid.
+Texture2D<float4> weatherCloud:register(t32),weatherDetail:register(t33);
+struct WeatherFields {float4 cloud:SV_Target0;float4 detail:SV_Target1;};
+float fogStrands(float2 uv){
+ float2 pos=float2(uv.x*(customCrop>.5?imageAspect:1.77778),uv.y);
+ float2 windUV=float2(drift*.0019,drift*.00024);
+ float low=perlin2(pos*float2(2.7,10.8)-windUV,4);
+ float billows=perlin2(pos*float2(4.9,19.5)-windUV*1.45+float2(low,t*.027),5);
+ return smoothstep(.27,.74,.54*low+.46*billows);
+}
+WeatherFields cloudSamples(float3 rd,float tBase,float tCirrus,float overcast,float thresh,float span){
+ WeatherFields fields=(WeatherFields)0;
+ float2 windDrift=float2(drift*.0018,drift*.00035);
+ float evolve=drift*.00038;
+ float2 p=rd.xz*tBase-windDrift;
+ float lod=saturate(1.-(tBase-2.2)/5.0);
+ // Calibrated on 7-octave Perlin distribution (mean ~0.50, std ~0.085):
+ // cover=0.25 (少云) -> ~15% airy scattered fair-weather cumulus with vast open blue sky
+ // cover=0.55 (多云) -> ~35% sculpted cumulus clouds with generous open blue sky breathing room
+ // cover=1.00 (阴天) -> cohesive soft layered stratocumulus overcast deck
+ float f=cloudField(p,lod,evolve,thresh);
+ fields.cloud.x=f;
+ if(cover>.08&&fog<.95)fields.detail.z=cirrusAlpha(rd.xz*tCirrus-windDrift*.42,cover,overcast);
+ if((f-thresh)/span<=.002&&weatherSize.x<=0.)return fields;
+ // 5-step continuous directional self-shadow march along sun direction on the cloud dome.
+ // In cloud-plane coords, -z is UP on screen (smaller t), -x is LEFT on screen.
+ // Match the warm side of the sky without a direction jump at noon.
+ float2 sunDir2=normalize(float2((morning?-.62:.62)*sqrt(saturate(1.-noon))-.14*noon,lerp(-.45,-.84,saturate(noon*.85+.25))));
+ float s0=cloudMid4(p+sunDir2*.022,evolve);
+ float s1=cloudMid4(p+sunDir2*.060,evolve);
+ float s2=cloudMid4(p+sunDir2*.135,evolve);
+ float s3=cloudMacro2(p+sunDir2*.27,evolve);
+ float s4=cloudMacro2(p+sunDir2*.50,evolve);
+ fields.cloud.yzw=float3(s0,s1,s2);
+ fields.detail.xy=float2(s3,s4);
+ return fields;
+}
+WeatherFields weatherPS(float4 pos:SV_Position){
+ float2 uv=crop(pos.xy/weatherSize);
+ WeatherFields fields=(WeatherFields)0;
+ // Mark skipped sky samples outside the valid density range. Bilinear
+ // footprints straddling a roof or treetop are resolved at native resolution.
+ fields.cloud.x=-60000.;
+ [branch]if(cover>.01&&uv.y<.61&&skyWeight(uv)>0.){
+  float2 ndc=float2((uv.x-.5)*(customCrop>.5?imageAspect:16./9.),.59-uv.y);
+  float3 rd=normalize(float3(ndc.x,max(ndc.y,.012),1.45));
+  float overcast=overcastLevel();
+  fields=cloudSamples(rd,shellHit(rd.y,34.,1.),shellHit(rd.y,34.,2.5),overcast,cloudThreshold(),lerp(.175,.28,overcast));
+ }
+ if(fog>.025)fields.detail.w=fogStrands(uv);
+ return fields;
+}
 float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  // Canonical 16:9 camera ray keeps cloud proportions 1:1 across 16:9, 21:9 and portrait.
  float2 ndc=float2((uv.x-.5)*(customCrop>.5?imageAspect:16./9.),.59-uv.y);
@@ -454,9 +568,6 @@ float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  float covIn=smoothstep(.01,.10,cover);
  float daylight=1.-night;
  float twi=saturate((glow*1.10+gold*.72)*daylight*(1.-overcast*.80));
- float2 windDrift=float2(drift*.0018,drift*.00035);
- float evolve=drift*.00038;
- static const float R_SKY=34.;
  float3 warmSun=morning>.5?float3(1.10,.86,.74):float3(1.14,.78,.52);
  float3 ambNight=skyBase*.86+float3(.018,.026,.044);
  float moonRim=0.;
@@ -465,10 +576,18 @@ float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
   moonRim=exp(-length(md)*4.2)*night*fraction*(1.-overcast*.7);
  }
  // 1. Delicate high-altitude cirrus veil behind the cumulus deck.
- float tCirrus=shellHit(rd.y,R_SKY,2.5);
- float2 pCirrus=rd.xz*tCirrus-windDrift*.42;
- float ca=0.;
- [branch]if(fogDamp<1.&&cover>.08)ca=cirrusAlpha(pCirrus,cover,overcast)*horizonFade*covIn*(1.-fogDamp);
+ float tCirrus=shellHit(rd.y,34.,2.5);
+ float tBase=shellHit(rd.y,34.,1.0);
+ float thresh=cloudThreshold();
+ float span=lerp(.175,.28,overcast);
+ WeatherFields fields=(WeatherFields)0;
+ fields.cloud.x=-1.;
+ [branch]if(weatherSize.x>0.){
+  fields.cloud=weatherCloud.SampleLevel(s,screen,0);
+  fields.detail=weatherDetail.SampleLevel(s,screen,0);
+ }
+ [branch]if(fields.cloud.x<0.)fields=cloudSamples(rd,tBase,tCirrus,overcast,thresh,span);
+ float ca=fields.detail.z*horizonFade*covIn*(1.-fogDamp);
  if(ca>.001){
   float3 cirrusCol=lerp(lerp(float3(.96,.98,1.),warmSun*.96,twi*.84),ambNight+float3(.16,.22,.32)*moonRim,night);
   float aerialC=saturate((1.-exp(-max(0.,tCirrus-5.0)*.10))*.68);
@@ -477,29 +596,13 @@ float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  }
  // 2. Primary continuous 7-octave cumulus deck on curved atmosphere dome.
  // Zero UV-folding, zero raymarch pancake slicing, full Kolmogorov cloud edge detail.
- float tBase=shellHit(rd.y,R_SKY,1.0);
- float2 p=rd.xz*tBase-windDrift;
- float lod=saturate(1.-(tBase-2.2)/5.0);
- // Calibrated on 7-octave Perlin distribution (mean ~0.50, std ~0.085):
- // cover=0.25 (少云) -> ~15% airy scattered fair-weather cumulus with vast open blue sky
- // cover=0.55 (多云) -> ~35% sculpted cumulus clouds with generous open blue sky breathing room
- // cover=1.00 (阴天) -> cohesive soft layered stratocumulus overcast deck
- float thresh=cloudThreshold();
- float span=lerp(.175,.28,overcast);
- float f=cloudField(p,lod,evolve,thresh);
+ float f=fields.cloud.x;
  float dens=saturate((f-thresh)/span);
  if(dens<=.002)return c;
  // Physical Beer-Lambert optical opacity: feathery translucent fringes, dense opaque cores.
  float cloudAlpha=cloudOpacity(f,thresh);
- // 5-step continuous directional self-shadow march along sun direction on the cloud dome.
- // In cloud-plane coords, -z is UP on screen (smaller t), -x is LEFT on screen.
- // Match the warm side of the sky without a direction jump at noon.
- float2 sunDir2=normalize(float2((morning?-.62:.62)*sqrt(saturate(1.-noon))-.14*noon,lerp(-.45,-.84,saturate(noon*.85+.25))));
- float s0=cloudMid4(p+sunDir2*.022,evolve);
- float s1=cloudMid4(p+sunDir2*.060,evolve);
- float s2=cloudMid4(p+sunDir2*.135,evolve);
- float s3=cloudMacro2(p+sunDir2*.27,evolve);
- float s4=cloudMacro2(p+sunDir2*.50,evolve);
+ float s0=fields.cloud.y,s1=fields.cloud.z,s2=fields.cloud.w;
+ float s3=fields.detail.x,s4=fields.detail.y;
  float d0=saturate((s0-thresh)/span);
  float d1=saturate((s1-thresh)/span);
  float d2=saturate((s2-thresh)/span);
@@ -509,28 +612,31 @@ float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
  float puffSlope=saturate(.5+(f-s0)*7.2);
  float puffDome=saturate(.5+(f-s1)*4.0);
  float od=d0*.18+d1*.28+d2*.34+d3*.32+d4*.26;
- // Dual-octave multiple scattering keeps sunlit cumulus tops gleaming white!
- float direct=max(exp(-od*1.85),exp(-od*.42)*.70);
- // Keep billowing sunlit domes bright even across wide cumulus banks, while undersides stay sculpted.
- float lit=saturate(direct*(.60+.28*puffSlope+.26*puffDome)+.16*smoothstep(.0,.38,1.-d1)+.12*puffDome*smoothstep(.15,.85,dens));
- lit=saturate(lit-dens*d2*.11);
- float3 sunCol=lerp(float3(1.01,.998,.982),warmSun,twi);
- float skyLuma=dot(skyBase,float3(.213,.715,.072));
- // Clean, luminous alpine sky-blue cloud shadow (matches sunlit snow vs shadowed snow contrast).
- float3 dayShadow=lerp(float3(.59,.68,.81),saturate(lerp(skyLuma,skyBase,.42)*.56+.43),.45);
- float3 twiShadow=float3(.45,.49,.66);
- float3 shadowCol=lerp(dayShadow,twiShadow,twi*.80);
- float3 dayCloud=lerp(shadowCol,sunCol,smoothstep(.08,.78,lit));
- // Radiant golden-hour warm glow on sunlit faces without creating outline rings.
- dayCloud+=warmSun*(saturate(lit*1.15-.15)*twi*.18*daylight);
  // Overcast deck: cohesive soft silver-grey tonal depth seamlessly matched to authored sky.
  float overShade=saturate(.44+(puffSlope-.5)*.32+(puffDome-.5)*.34+(1.-od*.58)*.42);
  float3 overCloud=skyBase*lerp(.80,1.07,overShade);
- float3 cloudCol=lerp(dayCloud,overCloud,overcast);
- // Night clouds: soft dark indigo silhouettes with subtle cool silver rim near moon.
- float nightShade=saturate(.38+.36*lit+.26*puffDome);
- float3 nightCloud=ambNight*lerp(.82,1.16,nightShade)+float3(.20,.28,.42)*moonRim*(.40+.60*lit);
- cloudCol=lerp(cloudCol,nightCloud,night);
+ float3 cloudCol=overCloud;
+ [branch]if(overcast<1.||night>0.){
+  // Dual-octave multiple scattering keeps sunlit cumulus tops gleaming white!
+  float direct=max(exp(-od*1.85),exp(-od*.42)*.70);
+  // Keep billowing sunlit domes bright even across wide cumulus banks, while undersides stay sculpted.
+  float lit=saturate(direct*(.60+.28*puffSlope+.26*puffDome)+.16*smoothstep(.0,.38,1.-d1)+.12*puffDome*smoothstep(.15,.85,dens));
+  lit=saturate(lit-dens*d2*.11);
+  float3 sunCol=lerp(float3(1.01,.998,.982),warmSun,twi);
+  float skyLuma=dot(skyBase,float3(.213,.715,.072));
+  // Clean, luminous alpine sky-blue cloud shadow (matches sunlit snow vs shadowed snow contrast).
+  float3 dayShadow=lerp(float3(.59,.68,.81),saturate(lerp(skyLuma,skyBase,.42)*.56+.43),.45);
+  float3 twiShadow=float3(.45,.49,.66);
+  float3 shadowCol=lerp(dayShadow,twiShadow,twi*.80);
+  float3 dayCloud=lerp(shadowCol,sunCol,smoothstep(.08,.78,lit));
+  // Radiant golden-hour warm glow on sunlit faces without creating outline rings.
+  dayCloud+=warmSun*(saturate(lit*1.15-.15)*twi*.18*daylight);
+  cloudCol=lerp(dayCloud,overCloud,overcast);
+  // Night clouds: soft dark indigo silhouettes with subtle cool silver rim near moon.
+  float nightShade=saturate(.38+.36*lit+.26*puffDome);
+  float3 nightCloud=ambNight*lerp(.82,1.16,nightShade)+float3(.20,.28,.42)*moonRim*(.40+.60*lit);
+  cloudCol=lerp(cloudCol,nightCloud,night);
+ }
  // Thunderstorm lightning illuminates storm cloud undersides from within.
  if(flash>.004){
   cloudCol+=float3(.80,.90,1.)*flash*lightning(screen)*(.24+.56*dens)*overcast;
@@ -621,7 +727,6 @@ float3 atmosphere(float3 c,float2 screen,float direct){
  bool needsDistance=shadows||(!singleNoTint&&fog>.025)||flash>.001;
  [branch]if(twilight<=.001&&!needsDistance)return c;
  float2 uv=crop(screen);
- float2 pos=float2(uv.x*(customCrop>.5?imageAspect:1.77778),uv.y);
  float sky=skyWeight(uv);
  float side=(morning?-.36:.36)*sqrt(saturate(1.-noon));
  float2 sun=float2(.5+side,.47-noon*.62);
@@ -659,11 +764,10 @@ float3 atmosphere(float3 c,float2 screen,float direct){
   c*=1.-float3(.19,.16,.12)*shade*direct*(1.-night)*(1.-sky)*smoothstep(.01,.30,cover)*(1.-.43*dist);
  }
  [branch]if(!singleNoTint&&fog>.025){
-  float2 windUV=float2(drift*.0019,drift*.00024);
   float valley=exp(-abs(uv.y-.525)*10.);
-  float low=perlin2(pos*float2(2.7,10.8)-windUV);
-  float billows=perlin2(pos*float2(4.9,19.5)-windUV*1.45+float2(low,t*.027));
-  float strands=smoothstep(.27,.74,.54*low+.46*billows);
+  float strands;
+  [branch]if(weatherSize.x>0.)strands=weatherDetail.SampleLevel(s,screen,0).w;
+  else strands=fogStrands(uv);
   float optical=fog*((.14+.55*valley)*strands+.32*dist);
   optical*=lerp(1.,.19,sky)*(kind==4?.79:.41);
   float3 haze=lerp(float3(.76,.83,.90),float3(.10,.17,.255),night);
@@ -692,7 +796,13 @@ float3 rainbowLight(float3 c,float2 screen,float sunFactor){
 float4 ps(float4 pos:SV_Position):SV_Target{
  float2 screen=pos.xy/size;
  float2 p=(screen-.5)*float2(size.x/size.y,1);
- float3 c=air(background(screen),screen);
+#ifdef ATMOSPHERE_SNOW_DAY
+ // Snow at or above the first stage has no bare-season contribution.
+ float3 base=saturate(authoredSnow(float3(0,0,0),crop(screen),1.)*exposure);
+#else
+ float3 base=background(screen);
+#endif
+ float3 c=air(base,screen);
  float direct=(1-covered)*(1-smoothstep(0,1,cloudAmount()));
  float sunFactor=direct*(1-night)*(.64+.36*noon);
  c=atmosphere(c,screen,direct);
