@@ -119,7 +119,11 @@ fn paint_snow(pixels: &mut [u32], stride: usize, side: usize, snow: &[f32; 12], 
         }
         let thick = depth * scale * taper;
         let top = bottom - thick;
-        for y in 0..side.min(pixels.len().div_ceil(stride)) {
+        for y in (top - 1.).max(0.) as usize
+            ..side
+                .min(pixels.len().div_ceil(stride))
+                .min(bottom as usize + 1)
+        {
             let py = y as f32 + 0.5;
             if py < top - 0.5 || py > bottom + 0.5 {
                 continue;
@@ -376,9 +380,6 @@ struct Icon {
     dew: f32,
     shell_position: [i32; 2],
     dirty: bool,
-    layer: Option<Layer>,
-    canvas: Option<ui_draw::Canvas>,
-    scratch: Vec<u32>,
 }
 
 impl Icon {
@@ -542,7 +543,8 @@ impl Icon {
                     let px = &mut pixels[j * width + i];
                     let blend = |shift: u32, value: f32| {
                         let old = ((*px >> shift) & 255) as f32;
-                        ((old + (value - old) * a).round() as u32) << shift
+                        let v = old + (value - old) * a;
+                        (if v < 0.5 { 0 } else { (v + 0.5) as u32 }) << shift
                     };
                     *px = blend(24, 255.)
                         | blend(16, 244. * shade)
@@ -610,55 +612,102 @@ impl Icon {
             hit.spray(self.surface(hit.x), &mut streak);
         }
     }
+}
 
-    unsafe fn present(&mut self, def: HWND, moved: bool) -> Result<(), String> {
-        if !self.dirty {
-            return Ok(());
+// Share an upload only across adjacent, non-overlapping decorations. Retain
+// the actual Shell positions, including free placement and gaps between icons.
+#[derive(Default)]
+struct Row {
+    x: i32,
+    y: i32,
+    width: usize,
+    height: usize,
+    members: Vec<(Vec<u8>, usize)>,
+    pixels: Vec<u32>,
+    layer: Option<Layer>,
+    canvas: Option<ui_draw::Canvas>,
+}
+
+impl Row {
+    fn update(
+        &mut self,
+        items: &mut std::collections::BTreeMap<Vec<u8>, Icon>,
+        scratch: &mut Vec<u32>,
+    ) -> bool {
+        let fresh = self.pixels.is_empty();
+        let mut changed = false;
+        for (id, offset) in &self.members {
+            let icon = items.get_mut(id).unwrap();
+            if !icon.dirty && !fresh {
+                continue;
+            }
+            icon.dirty = false;
+            icon.paint_into(scratch);
+            let (width, _, _) = icon.dimensions();
+            self.pixels.resize(self.width * self.height, 0);
+            for (src, dst) in scratch
+                .chunks_exact(width)
+                .zip(self.pixels.chunks_exact_mut(self.width))
+            {
+                let target = &mut dst[*offset..*offset + width];
+                if target != src {
+                    target.copy_from_slice(src);
+                    changed = true;
+                }
+            }
         }
-        self.dirty = false;
-        let mut pixels = std::mem::take(&mut self.scratch);
-        self.paint_into(&mut pixels);
-        self.scratch = pixels;
-        let pixels = &self.scratch;
-        if !pixels.iter().any(|&p| p != 0) {
+        changed
+    }
+
+    unsafe fn present(&mut self, def: HWND) -> Result<(), String> {
+        if !self.pixels.iter().any(|&p| p != 0) {
             if let Some(layer) = &self.layer {
                 ShowWindow(layer.h, SW_HIDE);
             }
             return Ok(());
         }
-        let [w, h] = self.pixels;
-        let (width, height, pad) = self.dimensions();
         if self.layer.is_none() {
             self.layer = Some(create_layer(def)?);
             eprintln!(
-                "icon weather {w}x{h} at {},{}",
-                self.position.x, self.position.y
+                "icon weather row {}x{} at {},{} count={}",
+                self.width,
+                self.height,
+                self.x,
+                self.y,
+                self.members.len()
             );
         }
         let h = self.layer.as_ref().unwrap().h;
-        if self
+        // Snow and frost typically touch just the top. Keep all rows for
+        // running drops, and grow the DIB as soon as a lower pixel is used.
+        let half = self.height.div_ceil(2);
+        let height = if self
             .canvas
             .as_ref()
-            .is_none_or(|c| c.w != width as i32 || c.h != height as i32)
+            .is_some_and(|c| c.h as usize == self.height)
+            || self.pixels[self.width * half..].iter().any(|&px| px != 0)
         {
-            self.canvas = ui_draw::Canvas::new(null_mut(), width as _, height as _);
+            self.height
+        } else {
+            half
+        };
+        if self.canvas.as_ref().is_none_or(|c| c.h as usize != height) {
+            self.canvas = ui_draw::Canvas::new(null_mut(), self.width as _, height as _);
         }
         let canvas = self.canvas.as_mut().ok_or("图标画布创建失败")?;
-        if !canvas.present_alpha(h, pixels) {
+        if !canvas.present_alpha(h, &self.pixels[..self.width * height]) {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        if IsWindowVisible(h) != 0 && !moved {
-            return Ok(());
-        }
-        if SetWindowPos(
-            h,
-            HWND_TOP,
-            self.position.x - pad as i32,
-            self.position.y - w / 4,
-            width as i32,
-            height as i32,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        ) == 0
+        if IsWindowVisible(h) == 0
+            && SetWindowPos(
+                h,
+                HWND_TOP,
+                self.x,
+                self.y,
+                self.width as _,
+                height as _,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            ) == 0
         {
             return Err(std::io::Error::last_os_error().to_string());
         }
@@ -672,15 +721,67 @@ pub(crate) struct Field {
     items: std::collections::BTreeMap<Vec<u8>, Icon>,
     flights: Vec<Option<([f32; 2], bool)>>,
     kind: usize,
+    rows: Vec<Row>,
+    scratch: Vec<u32>,
 }
 
 impl Field {
     pub fn visible(&self) -> bool {
-        self.items.values().any(|i| {
-            i.layer
+        self.rows.iter().any(|row| {
+            row.layer
                 .as_ref()
-                .is_some_and(|layer| unsafe { IsWindowVisible(layer.h) != 0 })
+                .is_some_and(|l| unsafe { IsWindowVisible(l.h) != 0 })
         })
+    }
+    fn arrange(&mut self, def: HWND) {
+        let mut icons = self.items.iter().collect::<Vec<_>>();
+        icons.sort_by_key(|(_, icon)| (icon.position.y, icon.position.x));
+        let mut rows: Vec<Row> = Vec::new();
+        for (id, icon) in icons {
+            let (width, height, pad) = icon.dimensions();
+            let x = icon.position.x - pad as i32;
+            let y = icon.position.y - icon.pixels[0] / 4;
+            // An icon's glow extends just past its cell. Interleave two
+            // strips on a tight grid so neighbours never overwrite each other.
+            let index = rows
+                .iter()
+                .enumerate()
+                .rev()
+                .take(2)
+                .find_map(|(i, r)| {
+                    let gap = x - (r.x + r.width as i32);
+                    (y == r.y && height == r.height && gap >= 0 && gap <= width as i32).then_some(i)
+                })
+                .unwrap_or_else(|| {
+                    rows.push(Row {
+                        x,
+                        y,
+                        height,
+                        ..Default::default()
+                    });
+                    rows.len() - 1
+                });
+            let row = &mut rows[index];
+            let offset = (x - row.x) as usize;
+            row.width = offset + width;
+            row.members.push((id.clone(), offset));
+        }
+        // A periodic verification normally changes nothing. Retain windows,
+        // DIBs and the unmodified parts of the image across those scans.
+        if def == self.def {
+            for (row, old) in rows.iter_mut().zip(&mut self.rows) {
+                if row.x == old.x
+                    && row.y == old.y
+                    && row.width == old.width
+                    && row.height == old.height
+                    && row.members == old.members
+                {
+                    std::mem::swap(row, old);
+                }
+            }
+        }
+        self.def = def;
+        self.rows = rows;
     }
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
@@ -766,48 +867,148 @@ impl Field {
     }
 
     pub unsafe fn present(&mut self) {
-        for icon in self.items.values_mut() {
-            if let Err(e) = icon.present(self.def, false) {
-                icon.layer = None;
+        for row in &mut self.rows {
+            if row.update(&mut self.items, &mut self.scratch)
+                && let Err(e) = row.present(self.def)
+            {
+                row.layer = None;
+                row.pixels.clear();
                 eprintln!("图标特效已撤下：{e}");
             }
         }
     }
 }
 
+struct LayoutProbe {
+    list: usize,
+    side: i32,
+    positions: Vec<(Vec<u8>, [i32; 2])>,
+}
+
+struct LayoutItem {
+    id: Vec<u8>,
+    position: [i32; 2],
+    pt: POINT,
+    pixels: [i32; 2],
+}
+
+struct Layout {
+    list: usize,
+    side: i32,
+    count: i32,
+    items: Vec<LayoutItem>,
+}
+
+// Explorer can block for hundreds of milliseconds on a large desktop. Keep
+// COM, PIDL enumeration and MSAA on this worker. Only owned data crosses back.
+unsafe fn read_layout(probe: Option<LayoutProbe>) -> WinResult<Option<Layout>> {
+    let (def, view) = desktop_view()?;
+    let list = FindWindowExW(def, null_mut(), w("SysListView32").as_ptr(), null());
+    if list.is_null()
+        || class(def) != "SHELLDLL_DefView"
+        || !matches!(class(GetParent(def)).as_str(), "Progman" | "WorkerW")
+    {
+        return Err(windows::core::Error::new(E_FAIL, "无法确认桌面图标层"));
+    }
+    let hidden = IsWindowVisible(list) == 0
+        || view.GetCurrentFolderFlags()? & Shell::FWF_NOICONS.0 as u32 != 0;
+    let count = if hidden {
+        0
+    } else {
+        view.ItemCount(Shell::SVGIO_ALLVIEW)?
+    };
+    let side = if count > 0 { icon_size(&view)? } else { 0 };
+    if let Some(previous) = probe
+        && previous.list == list as usize
+        && side == previous.side
+        && previous.positions.len() == count as usize
+        && previous.positions.iter().all(|(id, pos)| {
+            view.GetItemPosition(id.as_ptr().cast())
+                .is_ok_and(|p| [p.x, p.y] == *pos)
+        })
+    {
+        return Ok(None);
+    }
+    let mut layout = Layout {
+        list: list as usize,
+        side,
+        count,
+        items: Vec::new(),
+    };
+    if count == 0 {
+        return Ok(Some(layout));
+    }
+    let acc = accessible_list(list)?;
+    for i in 0..count {
+        let Ok(pidl) = view.Item(i) else { continue };
+        if pidl.is_null() {
+            continue;
+        }
+        let id =
+            std::slice::from_raw_parts(pidl.cast::<u8>(), Shell::ILGetSize(Some(pidl)) as usize)
+                .to_vec();
+        let pos = view.GetItemPosition(pidl);
+        CoTaskMemFree(Some(pidl.cast()));
+        let Ok(pos) = pos else { continue };
+        let Ok((pt, pixels)) = bounds(list, &acc, POINT { x: pos.x, y: pos.y }, side) else {
+            continue;
+        };
+        layout.items.push(LayoutItem {
+            id,
+            position: [pos.x, pos.y],
+            pt,
+            pixels,
+        });
+    }
+    Ok(Some(layout))
+}
+
 pub(crate) struct Tracker {
     list: HWND,
     hook: Option<Hook>,
-    view: Option<IFolderView2>,
     side: i32,
     last: Option<Instant>,
     last_input: u32,
     verify_until: Instant,
     refresh: Instant,
-}
-
-impl Drop for Tracker {
-    fn drop(&mut self) {
-        self.hook.take();
-        self.view.take();
-        unsafe {
-            CoUninitialize();
-        }
-    }
+    requests: std::sync::mpsc::Sender<Option<LayoutProbe>>,
+    replies: std::sync::mpsc::Receiver<WinResult<Option<Layout>>>,
+    pending: bool,
 }
 
 impl Tracker {
     pub unsafe fn new() -> Option<Self> {
-        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().ok()?;
+        let (requests, rx) = std::sync::mpsc::channel();
+        let (tx, replies) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("icon-layout".into())
+            .spawn(move || {
+                // The worker owns no windows or COM interfaces between requests.
+                while let Ok(probe) = rx.recv() {
+                    let result = CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+                        .ok()
+                        .and_then(|_| {
+                            let layout = read_layout(probe);
+                            CoUninitialize();
+                            layout
+                        });
+                    if tx.send(result).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
         Some(Self {
             list: null_mut(),
             hook: None,
-            view: None,
             side: 0,
             last: None,
             last_input: 0,
             verify_until: Instant::now(),
             refresh: Instant::now(),
+            requests,
+            replies,
+            pending: false,
         })
     }
     // Explorer can notify before the final rearrangement, or omit the
@@ -831,6 +1032,40 @@ impl Tracker {
     }
 
     pub unsafe fn sync(&mut self, screens: &mut [Screen], now: Instant) -> Option<Instant> {
+        // One outstanding scan. A change arriving during it remains queued
+        // in CHANGED, so an outdated snapshot never replaces the new layout.
+        let poll = now + Duration::from_millis(16);
+        if self.pending {
+            use std::sync::mpsc::TryRecvError;
+            match self.replies.try_recv() {
+                Err(TryRecvError::Empty) => return Some(poll),
+                Err(TryRecvError::Disconnected) => {
+                    for s in screens {
+                        *s.gpu.icons() = Field::default();
+                    }
+                    return None;
+                }
+                Ok(result) => {
+                    self.pending = false;
+                    match result {
+                        Ok(Some(layout)) if !CHANGED.load(Relaxed) => {
+                            self.apply_layout(screens, layout);
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            self.list = null_mut();
+                            self.hook = None;
+                            self.refresh = now + Duration::from_millis(750);
+                            self.verify_until = now;
+                            for s in screens.iter_mut() {
+                                *s.gpu.icons() = Field::default();
+                            }
+                            eprintln!("读取桌面图标失败：{e}");
+                        }
+                    }
+                }
+            }
+        }
         let event = CHANGED.load(Relaxed);
         let checking = now < self.verify_until;
         if let Some(last) = self.last {
@@ -850,98 +1085,59 @@ impl Tracker {
             self.verify_until = now + Duration::from_millis(320);
         }
         if full {
-            self.view = None;
             self.refresh = now + Duration::from_secs(5);
         }
-        if let Err(e) = self.read_layout(screens, !(event || full)) {
-            self.view = None;
-            self.list = null_mut();
-            self.hook = None;
-            self.refresh = now + Duration::from_millis(750);
-            self.verify_until = now;
-            for s in screens {
-                *s.gpu.icons() = Field::default();
-            }
-            eprintln!("读取桌面图标失败：{e}");
-        }
-        (now < self.verify_until).then_some(now + Duration::from_millis(48))
+        let probe = self.probe(screens, !(event || full));
+        self.pending = self.requests.send(probe).is_ok();
+        self.pending.then_some(poll)
     }
 
-    unsafe fn read_layout(&mut self, screens: &mut [Screen], probe: bool) -> WinResult<()> {
-        let (def, view) = if let Some(view) = &self.view {
-            (GetParent(self.list), view.clone())
-        } else {
-            desktop_view()?
-        };
-        let list = FindWindowExW(def, null_mut(), w("SysListView32").as_ptr(), null());
-        if list.is_null()
-            || class(def) != "SHELLDLL_DefView"
-            || !matches!(class(GetParent(def)).as_str(), "Progman" | "WorkerW")
-        {
-            return Err(windows::core::Error::new(E_FAIL, "无法确认桌面图标层"));
+    fn probe(&self, screens: &mut [Screen], check: bool) -> Option<LayoutProbe> {
+        (check && self.hook.is_some() && screens.iter().all(|s| !s.layers_changed)).then(|| {
+            LayoutProbe {
+                list: self.list as usize,
+                side: self.side,
+                positions: screens
+                    .iter_mut()
+                    .flat_map(|s| {
+                        s.gpu
+                            .icons()
+                            .items
+                            .iter()
+                            .map(|(id, icon)| (id.clone(), icon.shell_position))
+                    })
+                    .collect(),
+            }
+        })
+    }
+
+    unsafe fn apply_layout(&mut self, screens: &mut [Screen], layout: Layout) {
+        let list = layout.list as HWND;
+        let def = GetParent(list);
+        if class(list) != "SysListView32" || class(def) != "SHELLDLL_DefView" {
+            self.refresh = Instant::now();
+            return;
         }
-        self.view = Some(view.clone());
         if self.list != list || self.hook.is_none() {
             self.list = list;
             self.hook = watch(list).ok();
         }
-        let hidden = IsWindowVisible(list) == 0
-            || view.GetCurrentFolderFlags()? & Shell::FWF_NOICONS.0 as u32 != 0;
-        let count = if hidden {
-            0
-        } else {
-            view.ItemCount(Shell::SVGIO_ALLVIEW)?
-        };
-        let side = if count > 0 { icon_size(&view)? } else { 0 };
-        // The keys own complete Shell PIDLs, including the terminating zero.
-        // Only re-enumerate and validate accessible rectangles if layout changed.
-        if probe
-            && screens.iter().all(|s| !s.layers_changed)
-            && self.side == side
-            && screens
-                .iter_mut()
-                .map(|s| s.gpu.icons().items.len())
-                .sum::<usize>()
-                == count as usize
-            && screens.iter_mut().all(|s| {
-                s.gpu.icons().items.iter().all(|(id, icon)| {
-                    view.GetItemPosition(id.as_ptr().cast())
-                        .is_ok_and(|p| [p.x, p.y] == icon.shell_position)
-                })
-            })
-        {
-            return Ok(());
-        }
-        self.side = side;
+        self.side = layout.side;
+        let count = layout.count;
         let mut old = std::collections::BTreeMap::new();
         for s in screens.iter_mut() {
             let field = s.gpu.icons();
             old.append(&mut field.items);
-            field.def = def;
         }
         let before = old.len();
-        if count == 0 {
-            return Ok(());
-        }
-        let acc = accessible_list(list)?;
         let mut found = 0;
-        for i in 0..count {
-            let Ok(pidl) = view.Item(i) else { continue };
-            if pidl.is_null() {
-                continue;
-            }
-            let id = std::slice::from_raw_parts(
-                pidl.cast::<u8>(),
-                Shell::ILGetSize(Some(pidl)) as usize,
-            )
-            .to_vec();
-            let pos = view.GetItemPosition(pidl);
-            CoTaskMemFree(Some(pidl.cast()));
-            let Ok(pos) = pos else { continue };
-            let origin = POINT { x: pos.x, y: pos.y };
-            let Ok((mut pt, pixels)) = bounds(list, &acc, origin, side) else {
-                continue;
-            };
+        for LayoutItem {
+            id,
+            position,
+            mut pt,
+            pixels,
+        } in layout.items
+        {
             let Some(screen) = screens.iter_mut().find(|s| {
                 let r = s.mon.rect;
                 (r.left..r.right).contains(&(pt.x + pixels[0] / 2))
@@ -963,11 +1159,7 @@ impl Tracker {
                 phase: (crc32fast::hash(&id) % 628) as f32 * 0.01,
                 ..Default::default()
             });
-            icon.shell_position = [pos.x, pos.y];
-            if icon.layer.as_ref().is_some_and(|l| GetParent(l.h) != def) {
-                icon.layer = None;
-                icon.dirty = true;
-            }
+            icon.shell_position = position;
             let extent = pixels.map(|v| v as f32 * ratio);
             let moved = icon.position.x != pt.x
                 || icon.position.y != pt.y
@@ -979,18 +1171,34 @@ impl Tracker {
             icon.extent = extent;
             icon.dpi = dpi;
             if moved {
-                icon.dirty = icon.layer.is_some() || icon.dirty;
+                icon.dirty = true;
                 icon.pixels = pixels;
                 icon.position = pt;
-                if icon.dirty && icon.present(def, true).is_err() {
-                    icon.layer = None;
-                }
             }
             screen.gpu.icons().items.insert(id, icon);
             found += 1;
         }
+        for screen in screens {
+            let field = screen.gpu.icons();
+            field.arrange(def);
+            // A paused wallpaper may not draw another frame after a move.
+            field.present();
+        }
         if found != before || found != count as usize {
             eprintln!("desktop icons: {found}/{count}");
+        }
+    }
+
+    #[cfg(test)]
+    unsafe fn read_layout(&mut self, screens: &mut [Screen], check: bool) -> WinResult<()> {
+        let probe = self.probe(screens, check);
+        self.requests.send(probe).unwrap();
+        if let Some(layout) = self
+            .replies
+            .recv_timeout(Duration::from_secs(15))
+            .unwrap()?
+        {
+            self.apply_layout(screens, layout);
         }
         Ok(())
     }
@@ -1007,6 +1215,48 @@ mod tests {
             pixels: [75, 83],
             dpi: 96,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tight_rows_retain_every_icon_pixel_after_relayout() {
+        let mut field = Field::default();
+        for i in 0..200u8 {
+            let mut icon = icon_at(120.);
+            icon.position = POINT {
+                x: (i as i32 % 16) * 75,
+                y: (i as i32 / 16) * 108,
+            };
+            icon.snow.fill(0.25 + (i % 10) as f32);
+            field.items.insert(vec![i], icon);
+        }
+        for moved in [false, true] {
+            if moved {
+                field.items.remove(&vec![1]);
+                field.items.get_mut(&vec![3]).unwrap().position.x += 1200;
+            }
+            field.arrange(null_mut());
+            assert!(field.rows.len() < 30);
+            let mut count = 0;
+            for row in &mut field.rows {
+                row.update(&mut field.items, &mut field.scratch);
+                assert!(!row.update(&mut field.items, &mut field.scratch));
+                for (id, offset) in &row.members {
+                    count += 1;
+                    let icon = &field.items[id];
+                    let (width, _, pad) = icon.dimensions();
+                    assert_eq!(row.x + *offset as i32, icon.position.x - pad as i32);
+                    assert_eq!(row.y, icon.position.y - icon.pixels[0] / 4);
+                    for (want, line) in icon
+                        .paint()
+                        .chunks_exact(width)
+                        .zip(row.pixels.chunks_exact(row.width))
+                    {
+                        assert_eq!(want, &line[*offset..*offset + width]);
+                    }
+                }
+            }
+            assert_eq!(count, field.items.len());
         }
     }
 
@@ -1131,7 +1381,14 @@ mod tests {
                 tracker.read_layout(&mut screens, true).unwrap();
                 let icon = &screens[0].gpu.icons().items[&id];
                 assert_eq!((icon.origin, icon.extent, icon.pixels), expected);
-                assert!(icon.layer.is_none());
+                assert!(
+                    screens[0]
+                        .gpu
+                        .icons()
+                        .rows
+                        .iter()
+                        .all(|row| row.layer.is_none())
+                );
             }
         }
     }
