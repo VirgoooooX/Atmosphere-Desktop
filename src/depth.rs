@@ -34,6 +34,7 @@ pub struct DepthMap {
     identity: (u32, u32),
     particle_scale: f32,
     weather_far_start: f32,
+    outdoor: Option<std::sync::Arc<[u8]>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -179,12 +180,47 @@ impl DepthMap {
             .map(|q| near * (log_range * q as f32 / 65534.).exp())
             .collect::<Vec<_>>()
             .into();
+        let (particle_scale, weather_far_start) =
+            Self::compute_scales(width, height, near, &codes, &semantic, &lut, None);
+        Ok(Self {
+            width,
+            height,
+            crop_centered: false,
+            near,
+            far,
+            codes,
+            semantic,
+            fx,
+            fy,
+            cx,
+            cy,
+            camera,
+            lut,
+            log_range,
+            identity: (scene_crc, uint(20)),
+            particle_scale,
+            weather_far_start,
+            outdoor: None,
+        })
+    }
+
+    fn compute_scales(
+        width: u32,
+        height: u32,
+        near: f32,
+        codes: &[u16],
+        semantic: &[u8],
+        lut: &[f32],
+        outdoor: Option<&[u8]>,
+    ) -> (f32, f32) {
+        let count = width as usize * height as usize;
+        let allowed = |i: usize| outdoor.is_none_or(|m| m[i] != 0);
         // Histogram median avoids sorting millions of samples and excludes
         // sky, vegetation and water from the preferred local solid reference.
         let mut histogram = vec![0u32; 65535];
         let mut n = 0u64;
-        for (&q, &class) in codes.iter().zip(&semantic) {
-            if q != 65535 && matches!(class, GROUND | BUILDING | ROCK) {
+        for (i, (&q, &class)) in codes.iter().zip(semantic).enumerate() {
+            if allowed(i) && q != 65535 && matches!(class, GROUND | BUILDING | ROCK) {
                 histogram[q as usize] += 1;
                 n += 1;
             }
@@ -192,12 +228,15 @@ impl DepthMap {
         if n < 16 {
             histogram.fill(0);
             n = 0;
-            for &q in &codes {
-                if q != 65535 && lut[q as usize] < 10000. {
+            for (i, &q) in codes.iter().enumerate() {
+                if allowed(i) && q != 65535 && lut[q as usize] < 10000. {
                     histogram[q as usize] += 1;
                     n += 1;
                 }
             }
+        }
+        if n < 16 && outdoor.is_some() {
+            return Self::compute_scales(width, height, near, codes, semantic, lut, None);
         }
         let mut sum = 0u64;
         let median = if n == 0 {
@@ -225,9 +264,14 @@ impl DepthMap {
         let (x0, x1) = (w * 15 / 100, w * 85 / 100);
         let (y0, y1) = (h * 60 / 100, h * 86 / 100);
         let mut foreground_count = 0u64;
+        let mut outdoor_band = 0u64;
         for y in y0..y1 {
             for x in x0..x1 {
                 let i = y * w + x;
+                if !allowed(i) {
+                    continue;
+                }
+                outdoor_band += 1;
                 let q = codes[i];
                 // Visible foliage is reliable for depth/scale, not solid support.
                 // Water, glass and unknown data do not define local-land scale.
@@ -237,7 +281,7 @@ impl DepthMap {
                 }
             }
         }
-        let min_samples = ((x1.saturating_sub(x0) * y1.saturating_sub(y0)) / 8).max(16) as u64;
+        let min_samples = (outdoor_band / 8).max(16);
         let reference = if foreground_count >= min_samples {
             let mut total = 0u64;
             let q = histogram
@@ -268,6 +312,9 @@ impl DepthMap {
         for y in h * 14 / 100..h * 86 / 100 {
             for x in w * 5 / 100..w * 95 / 100 {
                 let i = y * w + x;
+                if !allowed(i) {
+                    continue;
+                }
                 let q = codes[i];
                 if q == 65535 || !matches!(semantic[i], 1 | GROUND | BUILDING | ROCK) {
                     continue;
@@ -292,25 +339,69 @@ impl DepthMap {
         } else {
             30.
         };
-        Ok(Self {
-            width,
-            height,
-            crop_centered: false,
-            near,
-            far,
-            codes,
-            semantic,
-            fx,
-            fy,
-            cx,
-            cy,
-            camera,
-            lut,
-            log_range,
-            identity: (scene_crc, uint(20)),
-            particle_scale,
-            weather_far_start,
-        })
+        (particle_scale, weather_far_start)
+    }
+
+    pub fn build_outdoor_mask(
+        depth_w: u32,
+        depth_h: u32,
+        mask_w: u32,
+        mask_h: u32,
+        pixels: &[u8],
+        stride: usize,
+    ) -> Option<std::sync::Arc<[u8]>> {
+        if depth_w == 0 || depth_h == 0 || mask_w == 0 || mask_h == 0 || stride == 0 {
+            return None;
+        }
+        let needed = (mask_w as usize)
+            .checked_mul(mask_h as usize)?
+            .checked_mul(stride)?;
+        if pixels.len() < needed {
+            return None;
+        }
+        let mut out = vec![0u8; depth_w as usize * depth_h as usize];
+        for y in 0..depth_h as usize {
+            let sy = (((y as u64 * 2 + 1) * mask_h as u64) / (depth_h as u64 * 2))
+                .min(mask_h as u64 - 1) as usize;
+            for x in 0..depth_w as usize {
+                let sx = (((x as u64 * 2 + 1) * mask_w as u64) / (depth_w as u64 * 2))
+                    .min(mask_w as u64 - 1) as usize;
+                let v = pixels[(sy * mask_w as usize + sx) * stride];
+                out[y * depth_w as usize + x] = u8::from(v >= 128);
+            }
+        }
+        Some(out.into())
+    }
+
+    pub fn set_outdoor_mask(&mut self, outdoor: std::sync::Arc<[u8]>) {
+        if outdoor.len() != self.width as usize * self.height as usize {
+            return;
+        }
+        let (scale, far_start) = Self::compute_scales(
+            self.width,
+            self.height,
+            self.near,
+            &self.codes,
+            &self.semantic,
+            &self.lut,
+            Some(&outdoor),
+        );
+        self.particle_scale = scale;
+        self.weather_far_start = far_start;
+        self.outdoor = Some(outdoor);
+    }
+
+    pub fn apply_weather_mask(&mut self, mask_w: u32, mask_h: u32, pixels: &[u8], stride: usize) {
+        if let Some(outdoor) =
+            Self::build_outdoor_mask(self.width, self.height, mask_w, mask_h, pixels, stride)
+        {
+            self.set_outdoor_mask(outdoor);
+        }
+    }
+
+    #[inline]
+    fn is_outdoor(&self, i: usize) -> bool {
+        self.outdoor.as_ref().is_none_or(|m| m[i] != 0)
     }
 
     /// All authored depth anchors must use an identical calibration and code range.
@@ -364,7 +455,7 @@ impl DepthMap {
             let rows = h.div_ceil(step_y);
             let mut tile: Vec<Option<(usize, Vec3)>> = vec![None; cols * rows];
             for (i, &class) in self.semantic.iter().enumerate() {
-                if class != GROUND {
+                if class != GROUND || !self.is_outdoor(i) {
                     continue;
                 }
                 let Some(z) = self.decode(self.codes[i]) else {
@@ -418,6 +509,13 @@ impl DepthMap {
     pub fn share_lut(&mut self, other: &Self) {
         if self.near == other.near && self.far == other.far {
             self.lut = other.lut.clone();
+        }
+        if self.outdoor.is_none()
+            && self.width == other.width
+            && self.height == other.height
+            && let Some(outdoor) = &other.outdoor
+        {
+            self.set_outdoor_mask(outdoor.clone());
         }
     }
 
@@ -491,6 +589,9 @@ impl DepthMap {
     #[inline]
     fn sample(&self, x: usize, y: usize) -> Option<(Vec3, f32, u8)> {
         let i = y * self.width as usize + x;
+        if !self.is_outdoor(i) {
+            return None;
+        }
         let z = self.decode(self.codes[i])?;
         Some((
             self.unproject(
@@ -953,6 +1054,69 @@ mod tests {
         eprintln!(
             "32 real targeted sweeps p50={:.4} p95={:.4} p99={:.4} ms; optimized module only, no D3D",
             durations[150], durations[285], durations[297]
+        );
+    }
+
+    #[test]
+    fn weather_mask_filters_scale_habitat_and_contacts() {
+        // Left half: close indoor ground/building at z=1.5m; right half: outdoor ground at z=24m.
+        let mut raw = fixture(GROUND);
+        let (w, h) = (160usize, 90usize);
+        let encode =
+            |z: f32| -> u16 { ((z / 0.05).ln() / (100000f32 / 0.05).ln() * 65534.).round() as u16 };
+        let q_indoor = encode(1.5);
+        let q_outdoor = encode(24.0);
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let q = if x < w / 2 { q_indoor } else { q_outdoor };
+                raw[96 + i * 2..96 + i * 2 + 2].copy_from_slice(&q.to_le_bytes());
+            }
+        }
+        let crc = crc32fast::hash(&raw[24..]);
+        raw[20..24].copy_from_slice(&crc.to_le_bytes());
+        let mut d = DepthMap::parse(&raw, 42).unwrap();
+        let unmasked_scale = d.particle_scale();
+        // Mask out left half (indoor = 0), keep right half (outdoor = 255).
+        let mut mask = vec![0u8; w * h * 4];
+        for y in 0..h {
+            for x in w / 2..w {
+                let o = (y * w + x) * 4;
+                mask[o..o + 4].copy_from_slice(&[255, 255, 255, 255]);
+            }
+        }
+        d.apply_weather_mask(w as u32, h as u32, &mask, 4);
+        assert!(
+            d.particle_scale() > unmasked_scale && (d.particle_scale() - 2.0).abs() < 0.02,
+            "expected outdoor scale ~2.0, got {} (unmasked {})",
+            d.particle_scale(),
+            unmasked_scale
+        );
+        let habitat = d.ambient_habitat();
+        assert!(!habitat.is_empty());
+        for p in &habitat {
+            let [u, _, _] = d.project(*p).unwrap();
+            assert!(
+                u >= 0.5,
+                "firefly habitat leaked into sheltered indoor half: u={u}"
+            );
+        }
+        // Indoor contact must be ignored; outdoor contact must still hit.
+        let indoor_pt = d.unproject([0.25, 0.5], 1.5);
+        assert!(
+            d.swept(
+                [indoor_pt[0], indoor_pt[1], indoor_pt[2] + 0.5],
+                [indoor_pt[0], indoor_pt[1], indoor_pt[2] - 0.5]
+            )
+            .is_none()
+        );
+        let outdoor_pt = d.unproject([0.75, 0.5], 24.0);
+        assert!(
+            d.swept(
+                [outdoor_pt[0], outdoor_pt[1], outdoor_pt[2] + 1.0],
+                [outdoor_pt[0], outdoor_pt[1], outdoor_pt[2] - 1.0]
+            )
+            .is_some()
         );
     }
 }

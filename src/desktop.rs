@@ -51,8 +51,9 @@ pub unsafe fn monitors() -> Vec<Monitor> {
             1
         }
     }
-    let mut v = vec![];
+    let mut v: Vec<Monitor> = vec![];
     EnumDisplayMonitors(null_mut(), null(), Some(collect), &mut v as *mut _ as _);
+    v.sort_by_key(|m| m.rect.left != 0 || m.rect.top != 0);
     v
 }
 pub unsafe fn mount(parent: HWND, def: HWND, r: RECT) -> Result<HWND, String> {

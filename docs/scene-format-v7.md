@@ -19,9 +19,9 @@
 
 ## 2. 完整插槽清单与 Manifest 合同
 
-### 2.1 插槽定义（`PARTS`: 22 → 26）
+### 2.1 插槽定义（`PARTS`: 22 → 26 → 28）
 
-保留 `0..21` 历史槽位编号不变，追加 `22..25` 四个按季阴/夜可选槽位（共 26 槽，继续复用现有 `u32` 位掩码与 `LayerPool` 按需显存驻留，未激活季节不占显存）。新包拒绝槽7（历史snowfield）及槽9（运行时粒子图集），旧包仍按原顺序/CRC读取。
+保留 `0..21` 历史槽位编号不变，追加 `22..25` 四个按季阴/夜可选槽位，以及 `26..27` 两个空间遮蔽与玻璃遮罩槽（共 28 槽，继续复用现有 `u32` 位掩码与 `LayerPool` 按需显存驻留，未激活季节不占显存；完整声明合同见[场景自定义声明与空间遮蔽遮罩规范](scene-effects-contract.md)）。新包拒绝槽7（历史snowfield）及槽9（运行时粒子图集），旧包仍按原顺序/CRC读取。
 
 | 分组 | 槽位名（共 24 个可声明内容槽） | 必填性 | 槽位/寄存器说明 |
 | :--- | :--- | :---: | :--- |
@@ -34,7 +34,8 @@
 | **积雪 3 档 (9)** | 薄雪：`snow-thin`（+ `snow-thin-overcast`、`snow-thin-night`） | 全可选 | 槽 `10 / 14 / 16`；提供晴雪图即启用该档，阴雪/夜雪独立可选 |
 | | 中雪：`snow-medium`（+ `snow-medium-overcast`、`snow-medium-night`） | 全可选 | 槽 `11 / 15 / 17`；同上 |
 | | 厚雪：`snow`（+ `snow-overcast`、`snow-night`） | 全可选 | 槽 `4 / 12 / 13`；同上 |
-| **天空遮罩 (2)** | `sky`、`snow-sky` | **全可选** | 槽 `8 / 21`；允许 `masks: []`（无天空场景）；声明 snow-sky 时必须已有 sky 和至少一档晴雪图 |
+| **空间遮罩 (4)** | `sky`、`snow-sky` | **全可选** | 槽 `8 / 21`；允许 `masks: []`（无天空场景）；声明 snow-sky 时必须已有 sky 和至少一档晴雪图 |
+| | `weather`、`glass` | **全可选** | 槽 `26 / 27`（`t35 / t36`）；室外/遮蔽遮罩与玻璃承载遮罩，详见[场景自定义声明规范](scene-effects-contract.md) |
 
 > **约束**：不允许重复槽位、不允许未知图层或遮罩名；任何季节和雪档的专属阴/夜均依赖对应晴图。clear恰好一次，拒绝错组、零长度、越界、非法尾部；读取按名称映射，先layers后masks的lengths与物理顺序一致，写入以clear首位。
 
@@ -52,6 +53,7 @@
 - **`location`**：真实经纬度与 IANA 时区（详见[场景气象位置与冻河](scene-weather-location-ice.md#1-位置选择与兼容)）。
 - **`depth`**：`ATDP1-Anchors`，声明时须有0无雪锚及实际晴雪图对应锚，有序同标定（详见[深度与粒子](depth-particles.md)）。
 - **`frozen`**：首版仅支持完整主视觉套、完整冬季及三档雪光照，主套和冰态各四个同标定真实锚，冰内包继续Format5，无递归（详见[场景气象位置与冻河](scene-weather-location-ice.md#3-format6-打包合同)）。
+- **`effects`**：可选场景默认特效声明块（`glassDrops`、`petals`、`leaves`、`fireflies`、`dust`、`fog`、`cloudShadows`、`lightning`），缺省沿用引擎默认（详见[场景自定义声明与空间遮蔽遮罩规范](scene-effects-contract.md)）。
 
 #### Manifest 示例 A：极简单图自定义壁纸
 ```json

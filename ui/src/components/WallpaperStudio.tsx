@@ -75,6 +75,7 @@ import { coverUrl, postAction } from '../bridge';
 import { FloatingScroll } from './FloatingScroll';
 
 interface WallpaperStudioProps {
+  onWeather: () => void;
   state: UiState;
   workspaceTab: WorkspaceTab;
   onWorkspaceTab: (tab: WorkspaceTab) => void;
@@ -240,6 +241,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
   previewSlotRef,
   onOpenFullscreen,
   onDialogOpenChange,
+  onWeather,
 }) => {
   const [filter, setFilter] = useState<'all' | 'installed' | 'official'>('all');
   const [dateDraft, setDateDraft] = useState<string>(state.scene.date ?? '');
@@ -259,6 +261,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
 
   const sc = state.scene;
   const activeScreen = state.screens[state.activeMonitorIndex] ?? state.screens[0];
+  const fallback = activeScreen?.fallback && !state.hasCandidate;
   const faved = useMemo(
     () => state.favorites.some((f) => sceneEqual(f, sc)),
     [state.favorites, sc],
@@ -390,10 +393,10 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
         <div className="f-card stage-preview-card">
           <div className="monitor-bezel-shell">
             <div ref={previewSlotRef} className="preview-slot" id="preview-slot">
-              {coverUrl(sc.package, state.coverRev) ? (
+              {coverUrl(fallback ? '@system' : sc.package, state.coverRev, activeScreen?.systemVersion) ? (
                 <img
                   className="preview-fallback-img"
-                  src={coverUrl(sc.package, state.coverRev)}
+                  src={coverUrl(fallback ? '@system' : sc.package, state.coverRev, activeScreen?.systemVersion)}
                   alt={state.packageName}
                 />
               ) : null}
@@ -409,7 +412,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
           <div className="stage-preview-footer">
             <span className="stage-preview-footer-left">
               <span className={`dot ${dotClass}`} />
-              <span>{statusText}</span>
+              <span title={statusText}>{state.independent ? '显示器 ' + (state.activeMonitorIndex + 1) : '主屏'} · {statusText}</span>
               {activeScreen && (
                 <>
                   <span>·</span>
@@ -450,12 +453,13 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
         </div>
 
         {/* High-Frequency Atmosphere Controls */}
-        <div className="f-card stage-control-card">
+        <FloatingScroll className="f-card stage-controls-scroll">
+        <div className="stage-control-card">
           <div className="stage-scene-bar">
             <div className="stage-scene-title-group">
-              <h1 className="stage-scene-name">{state.packageName || '山谷林海'}</h1>
+              <h1 className="stage-scene-name">{fallback ? activeEntry?.name || sc.package : state.packageName || '跟随系统壁纸'}</h1>
               <span className="f-caption tabular">
-                {activeEntry?.builtin ? '内置' : activeEntry?.official ? '官方' : '本地'}
+                {sc.package === '@system' ? '系统' : activeEntry?.official ? '官方' : '本地'} · {state.hasCandidate ? '预览中' : fallback ? '临时显示系统壁纸' : '使用中'}
                 {activeEntry && activeEntry.version > 0 ? ` · v${activeEntry.version}` : ''}
               </span>
             </div>
@@ -477,6 +481,20 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
             </div>
           </div>
 
+          <div className="source-line">
+            {fallback || (sc.package === '@system' && activeScreen?.systemError) ?
+              <Button size="small" appearance="transparent" title={state.recoveryError} onClick={() => postAction('retrySource')}>
+                {fallback ? state.mountainPending && sc.package === 'mountain' ? '山谷林海待恢复' : '场景加载失败' : '暂时无法读取系统壁纸'} · 重试
+              </Button> : <>
+                <span>{state.weatherManual ? '手动指定 · ' : ''}{state.city ? state.city.name + ' · ' : ''}{state.weatherTag}</span>
+                <Button size="small" appearance="transparent" onClick={onWeather}>{state.city ? '更换城市' : '选择城市同步天气'}</Button>
+              </>}
+          </div>
+          {state.customSkyAvailable && <div className="source-line">
+            <strong>壁纸效果</strong>
+            <Switch label="光影调色" checked={sc.custom_tint} onChange={(_, d) => postAction('setCustomEffects', { customTint: d.checked })} />
+            <Switch label="天空云层" checked={sc.custom_sky} onChange={(_, d) => postAction('setCustomEffects', { customSky: d.checked })} />
+          </div>}
           {/* Running Mode */}
           <div>
             <div className="ctrl-row-head">
@@ -581,6 +599,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
             </div>
           </div>
         </div>
+        </FloatingScroll>
       </div>
 
       {/* ==================== Lower Scrollable Pivot Workspace ==================== */}
@@ -699,7 +718,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                 <div className="h-shelf" role="region" aria-label="壁纸库列表">
                   <div ref={libraryTrackRef} className="h-shelf-track thumb-shelf">
                     {filteredLibrary.map((item) => {
-                    const isLive = sameSceneId(item.id, state.livePackage);
+                    const isLive = !activeScreen?.fallback && sameSceneId(item.id, state.livePackage);
                     const isPreview = state.hasCandidate && sameSceneId(item.id, sc.package);
                     const downloading = item.downloadDone !== null && item.downloadTotal !== null;
                     const pct = downloading
@@ -717,7 +736,8 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                         : '';
                     return (
                       <div
-                        key={item.id || 'mountain'}
+                        key={item.id}
+                        data-scene={item.id}
                         className={`thumb-item ${cardCls}${downloading ? ' is-downloading' : ''}`}
                         tabIndex={0}
                         onClick={() => handleCardClick(item)}
@@ -729,10 +749,10 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                         }}
                       >
                         <div className="thumb-media">
-                          {coverUrl(item.id, state.coverRev) && (
+                          {coverUrl(item.id, state.coverRev, activeScreen?.systemVersion) && (
                             <img
                               className="thumb-img"
-                              src={coverUrl(item.id, state.coverRev)}
+                              src={coverUrl(item.id, state.coverRev, activeScreen?.systemVersion)}
                               alt={item.name}
                               loading="lazy"
                             />
@@ -763,7 +783,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                             </span>
                           ) : null}
 
-                          <div
+                          {item.id !== '@system' && <div
                             className="thumb-more-wrap"
                             onClick={(e) => e.stopPropagation()}
                           >
@@ -814,7 +834,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                                 </MenuList>
                               </MenuPopover>
                             </Menu>
-                          </div>
+                          </div>}
 
                           {downloading && (
                             <div className="thumb-dl-layer">
@@ -829,12 +849,10 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                         <div className="thumb-footer">
                           <span className="thumb-name">{item.name}</span>
                           <span className="thumb-meta tabular">
-                            {item.installed
+                            {item.id === '@system' ? '系统' : item.installed
                               ? item.updateAvailable
                                 ? `v${item.version} → v${item.latestVersion}`
-                                : item.builtin
-                                  ? `内置 v${item.version}`
-                                  : item.customImage
+                                : item.customImage
                                     ? '自定义'
                                     : item.official
                                       ? `官方 v${item.version}`
@@ -880,7 +898,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                     <div ref={favTrackRef} className="h-shelf-track fav-shelf">
                       {state.favorites.map((fav, idx) => {
                       const meta = state.library.find((x) => sameSceneId(x.id, fav.package));
-                      const name = meta?.name ?? (fav.package || '山谷林海');
+                      const name = meta?.name ?? fav.package;
                       const isCur = sceneEqual(fav, sc);
                       return (
                         <div
@@ -888,8 +906,8 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                           className={`fav-item${isCur ? ' is-active' : ''}`}
                           onClick={() => postAction('applyFavorite', { index: idx })}
                         >
-                          {coverUrl(fav.package, state.coverRev) ? (
-                            <img src={coverUrl(fav.package, state.coverRev)} alt={name} />
+                          {coverUrl(fav.package, state.coverRev, activeScreen?.systemVersion) ? (
+                            <img src={coverUrl(fav.package, state.coverRev, activeScreen?.systemVersion)} alt={name} />
                           ) : (
                             <div className="fav-thumb-fallback" />
                           )}
@@ -1014,6 +1032,40 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                     </div>
                   </div>
                 </div>
+
+                <div>
+                  <div className="ctrl-row-head" style={{ marginBottom: 6 }}>
+                    <span className="ctrl-label">雨天玻璃水珠</span>
+                    <span className="f-caption">
+                      当前场景默认：
+                      {state.sceneEffects?.glassDrops === 'mask'
+                        ? '仅限窗面'
+                        : state.sceneEffects?.glassDrops === 'off'
+                          ? '关闭'
+                          : '全屏镜头'}
+                    </span>
+                  </div>
+                  <div className="f-segmented is-full">
+                    {(
+                      [
+                        ['auto', '跟随场景'],
+                        ...(state.sceneHasWeatherMask || state.sceneHasGlassMask
+                          ? ([['mask', '仅限窗面']] as const)
+                          : []),
+                        ['fullscreen', '全屏镜头'],
+                        ['off', '关闭'],
+                      ] as const
+                    ).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        className={`f-seg-btn${(sc.glass_drops ?? 'auto') === mode ? ' is-active' : ''}`}
+                        onClick={() => postAction('setCustomEffects', { glassDrops: mode })}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -1034,12 +1086,10 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
               {detailScene?.description && <p style={{ margin: '0 0 8px' }}>{detailScene.description}</p>}
               <dl className="dialog-kv">
                 <dt>场景 ID</dt>
-                <dd>{detailScene?.id || 'mountain'}</dd>
+                <dd>{detailScene?.id}</dd>
                 <dt>来源</dt>
                 <dd>
-                  {detailScene?.builtin
-                    ? '内置默认场景'
-                    : detailScene?.customImage
+                  {detailScene?.customImage
                       ? '自定义单图场景'
                       : detailScene?.official
                         ? '官方场景库'
@@ -1054,7 +1104,7 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
                     : '—'}
                 </dd>
                 <dt>体积</dt>
-                <dd className="tabular">{detailScene && detailScene.size > 0 ? formatBytes(detailScene.size) : '随主程序内置'}</dd>
+                <dd className="tabular">{detailScene && detailScene.size > 0 ? formatBytes(detailScene.size) : '—'}</dd>
               </dl>
             </DialogContent>
             <DialogActions>
@@ -1089,9 +1139,11 @@ export const WallpaperStudio: React.FC<WallpaperStudioProps> = ({
           <DialogBody>
             <DialogTitle>移除本地壁纸「{removeScene?.name}」？</DialogTitle>
             <DialogContent>
-              {removeScene?.builtin
-                ? '将移除本地覆盖更新，并恢复使用同名内置场景资源。'
-                : '将从本机安装目录删除该场景包；使用它的显示器与收藏将回退到内置「山谷林海」，并保留模拟参数。官方场景随时可重新下载。'}
+              将移除本地场景包。受影响的显示器和收藏将改用系统壁纸，保留天气与时间设置。
+              {removeScene && <p>
+                显示器 {state.screens.map((s, i) => sameSceneId(s.packageId, removeScene.id) ? i + 1 : null).filter(Boolean).join('、') || '无'}
+                {' · '}收藏 {state.favorites.filter(f => sameSceneId(f.package, removeScene.id)).length} 项
+              </p>}
             </DialogContent>
             <DialogActions>
               <Button appearance="secondary" onClick={() => setRemoveScene(null)}>

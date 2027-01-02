@@ -68,8 +68,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ state }) => {
                 onClick={() => postAction('selectMonitor', { index: idx })}
               >
                 <div className="mon-bezel">
-                  {coverUrl(s.packageId, state.coverRev) && (
-                    <img src={coverUrl(s.packageId, state.coverRev)} alt={s.name} />
+                  {coverUrl(s.packageId, state.coverRev, s.systemVersion) && (
+                    <img src={coverUrl(s.packageId, state.coverRev, s.systemVersion)} alt={s.name} />
                   )}
                 </div>
                 <div style={{ minWidth: 0, flex: 1 }}>

@@ -13,64 +13,38 @@ try {
         throw "Catalog file not found: $catalogPath"
     }
 
-    # Refresh size, version, and SHA-256 from local .atmos packages before uploading.
-    python -X utf8 -c "
-import hashlib, json
-from pathlib import Path
-
-p = Path(r'$catalogPath')
-doc = json.loads(p.read_text(encoding='utf-8'))
-for item in doc.get('scenes', []):
-    sid = item['id']
-    pkg = Path('assets/scenes') / f'{sid}.atmos'
-    if not pkg.is_file():
-        raise FileNotFoundError(pkg)
-    data = pkg.read_bytes()
-    nl = data.index(b'\n')
-    m = json.loads(data[4:nl].decode('utf-8'))
-    item['name'] = m['name']
-    item['version'] = m['version']
-    item['size'] = len(data)
-    item['sha256'] = hashlib.sha256(data).hexdigest()
-    item['url'] = f'https://github.com/$Repo/releases/download/$Tag/{sid}.atmos'
-    preview = Path('assets/scenes/previews') / f'{sid}.webp'
-    if preview.is_file():
-        item['preview_url'] = f'https://github.com/$Repo/releases/download/$Tag/{sid}-preview.webp'
-p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
-"
-    if ($LASTEXITCODE -ne 0) { throw 'Failed to refresh official-catalog.json.' }
-
-    $doc = Get-Content $catalogPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $stage = Join-Path $env:TEMP "atmosphere-scenes-upload-$PID"
-    if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
-    New-Item -ItemType Directory -Force -Path $stage | Out-Null
-
+    $doc = Get-Content -LiteralPath $catalogPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    if (($doc.scenes.id -join ',') -cne 'mountain,lighthouse-coast,alpine-meadow,forbidden-city-corner-tower') {
+        throw 'Expected four distinct official scene IDs in library order.'
+    }
+    $stage = [IO.Directory]::CreateTempSubdirectory('atmosphere-scenes-').FullName
     try {
-        # The player embeds mountain. Only the other scenes appear in the online catalog.
-        $assets = @(Join-Path $root 'assets/scenes/mountain.atmos')
-        if (!(Test-Path -LiteralPath $assets[0])) { throw 'Missing mountain.atmos' }
-        $catalogUpload = Join-Path $stage 'scenes-catalog.json'
-        Copy-Item $catalogPath $catalogUpload
-        $assets += $catalogUpload
-
+        $assets = @()
         foreach ($item in $doc.scenes) {
             $sid = $item.id
-            $pkg = Join-Path $root "assets\scenes\$sid.atmos"
-            if (Test-Path $pkg) {
-                $assets += $pkg
-            } else {
-                Write-Warning "Local package not found (skipping upload): $pkg"
+            $pkg = Join-Path $root "assets/scenes/$sid.atmos"
+            $preview = Join-Path $root "assets/scenes/previews/$sid.webp"
+            if (!(Test-Path -LiteralPath $pkg -PathType Leaf) -or !(Test-Path -LiteralPath $preview -PathType Leaf)) {
+                throw "Missing package or preview for $sid"
             }
-            $preview = Join-Path $root "assets\scenes\previews\$sid.webp"
-            if (Test-Path $preview) {
-                $previewUpload = Join-Path $stage "$sid-preview.webp"
-                Copy-Item $preview $previewUpload
-                $assets += $previewUpload
+            $bytes = [IO.File]::ReadAllBytes($pkg)
+            $nl = [Array]::IndexOf($bytes, [byte]10, 4)
+            if ($nl -lt 5 -or $nl -gt 65536) { throw "Bad header for $sid" }
+            $header = [Text.Encoding]::UTF8.GetString($bytes, 4, $nl - 4) | ConvertFrom-Json
+            $base = "https://github.com/$Repo/releases/download/$Tag/$sid"
+            if ($header.id -cne $sid -or $header.name -cne $item.name -or $header.version -ne $item.version -or
+                $bytes.Length -ne $item.size -or (Get-FileHash -LiteralPath $pkg).Hash -ne $item.sha256 -or
+                $item.url -cne "$base.atmos" -or $item.preview_url -cne "$base-preview.webp") {
+                throw "Catalog does not match package for $sid"
             }
+            $previewUpload = Join-Path $stage "$sid-preview.webp"
+            Copy-Item -LiteralPath $preview -Destination $previewUpload
+            $assets += $pkg, $previewUpload
         }
-
+        $catalogUpload = Join-Path $stage 'scenes-catalog.json'
+        Copy-Item -LiteralPath $catalogPath -Destination $catalogUpload
         Write-Host "Prepared assets for release '$Tag':"
-        $assets | ForEach-Object { Write-Host "  - $(Split-Path -Leaf $_)" }
+        ($assets + $catalogUpload) | ForEach-Object { Write-Host "  - $(Split-Path -Leaf $_)" }
         if ($DryRun) { return }
 
         $exists = $true
@@ -84,7 +58,7 @@ p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + '\n', encoding='utf
             & gh release create $Tag `
                 --repo $Repo `
                 --title '官方场景' `
-                --notes '可在 Atmosphere Desktop 壁纸库中下载灯塔海岸、雪山草甸和故宫角楼。山谷林海已内置，编译时使用 mountain.atmos。官方场景单独分发，使用条件见仓库 README。' `
+                --notes '可在 Atmosphere Desktop 壁纸库中下载山谷林海、灯塔海岸、雪山草甸和故宫角楼。官方场景单独分发，使用条件见仓库 README。' `
                 --latest=false `
                 @assets
             if ($LASTEXITCODE -ne 0) { throw 'gh release create failed.' }
@@ -92,9 +66,13 @@ p.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + '\n', encoding='utf
             & gh release upload $Tag --repo $Repo --clobber @assets
             if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed.' }
         }
+        & gh release upload $Tag --repo $Repo --clobber $catalogUpload
+        if ($LASTEXITCODE -ne 0) { throw 'Catalog publication failed.' }
         Write-Host "Published official scene packs to $Repo release '$Tag'."
     } finally {
-        if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+        if ((Split-Path -Parent $stage) -eq [IO.Path]::GetTempPath().TrimEnd('\')) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
     }
 } finally {
     Pop-Location

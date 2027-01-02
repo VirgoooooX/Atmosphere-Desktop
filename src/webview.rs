@@ -58,9 +58,6 @@ fn cover_identity(key: &str) -> String {
             }
         }
     }
-    if pack::builtin(key).is_some() || key == "mountain" {
-        return format!("builtin:{key}");
-    }
     if catalog::cached_preview_bytes(key).is_some() {
         return format!("official:{key}");
     }
@@ -73,7 +70,7 @@ pub fn sync_cover_files<'a>(ids: impl IntoIterator<Item = &'a str>) {
         return;
     }
     for raw in ids {
-        let key = if raw.is_empty() { "mountain" } else { raw };
+        let key = raw;
         if !model::valid_id(key) {
             continue;
         }
@@ -556,6 +553,17 @@ fn serve_virtual_uri(uri: &str) -> (i32, &'static str, &'static str, Vec<u8>) {
             EMBEDDED_UI_HTML.to_vec(),
         );
     }
+    if let Some(key) = path.strip_prefix("/cover/system/")
+        && let Ok(version) = key.parse()
+        && let Some(bytes) = crate::wallpaper::cover(version)
+    {
+        return (
+            200,
+            "OK",
+            "Content-Type: image/webp\r\nCache-Control: no-store",
+            bytes,
+        );
+    }
     if let Some(rest) = path.strip_prefix("/cover/draft/") {
         let mut parts = rest.split('/');
         if let (Some(rev), Some(slot), None) = (parts.next(), parts.next(), parts.next())
@@ -580,11 +588,7 @@ fn serve_virtual_uri(uri: &str) -> (i32, &'static str, &'static str, Vec<u8>) {
         if !model::valid_id(id) {
             return (404, "Not Found", "Content-Type: text/plain", Vec::new());
         }
-        let key = if id.eq_ignore_ascii_case("mountain") {
-            ""
-        } else {
-            id
-        };
+        let key = id;
         let local_custom = !key.is_empty()
             && model::find_scene_file(key).is_some_and(|p| {
                 model::read_manifest_header(&p)
@@ -645,20 +649,6 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn fast_slice_layer_from_bytes(bytes: &[u8], target_idx: usize) -> Option<Vec<u8>> {
-    let end = bytes
-        .iter()
-        .take(4096)
-        .enumerate()
-        .skip(4)
-        .find(|(_, b)| **b == 10)?
-        .0;
-    let m: pack::Manifest = serde_json::from_slice(&bytes[4..end]).ok()?;
-    let (rel, len) = m.layer_span(target_idx)?;
-    let offset = end + 1 + rel;
-    bytes.get(offset..offset + len).map(|s| s.to_vec())
-}
-
 fn fast_slice_layer_from_file(path: &std::path::Path, target_idx: usize) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
@@ -699,11 +689,7 @@ fn sniff_image_mime(bytes: &[u8]) -> &'static str {
 }
 
 pub fn invalidate_cover(id: &str) {
-    let key = if id.is_empty() || id.eq_ignore_ascii_case("mountain") {
-        "mountain"
-    } else {
-        id
-    };
+    let key = id;
     if model::valid_id(key)
         && let Ok(_guard) = COVER_PUBLICATION.get_or_init(|| Mutex::new(())).lock()
     {
@@ -714,11 +700,7 @@ pub fn invalidate_cover(id: &str) {
 }
 
 fn resolve_cover_webp(id: &str) -> Option<Vec<u8>> {
-    let lookup_id = if id.eq_ignore_ascii_case("mountain") {
-        ""
-    } else {
-        id
-    };
+    let lookup_id = id;
     // Never serve a deleted local file from memory. Local photos use only a
     // bounded thumbnail, not a second copy of the original encoded photo.
     let local = (!lookup_id.is_empty())
@@ -752,14 +734,8 @@ fn resolve_cover_webp(id: &str) -> Option<Vec<u8>> {
     {
         return Some(bytes);
     }
-    if lookup_id.is_empty() {
-        return pack::builtin("").and_then(|b| fast_slice_layer_from_bytes(b.bytes, 2));
-    }
     if let Some(path) = local {
         return fast_slice_layer_from_file(&path, 0);
-    }
-    if let Some(b) = pack::builtin(lookup_id) {
-        return fast_slice_layer_from_bytes(b.bytes, 0);
     }
     None
 }

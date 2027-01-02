@@ -45,6 +45,7 @@ Name: "startup"; Description: "Start Atmosphere Desktop automatically with Windo
 Name: "{app}\scenes"; Permissions: users-modify
 
 [Files]
+Source: "{#AppExePath}"; DestName: "migrate.exe"; Flags: dontcopy
 Source: "{#AppExePath}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
@@ -56,3 +57,23 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\Atmosphere.exe"; Description: "Launch Atmosphere Desktop"; Flags: nowait postinstall
+
+[Code]
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  OldExe: String;
+  ExitCode: Integer;
+begin
+  Result := '';
+  OldExe := ExpandConstant('{app}\Atmosphere.exe');
+  if FileExists(OldExe) then begin
+    try
+      ExtractTemporaryFile('migrate.exe');
+      if not ExecAsOriginalUser(ExpandConstant('{tmp}\migrate.exe'),
+        '--migrate-mountain "' + OldExe + '"', '', SW_HIDE, ewWaitUntilTerminated, ExitCode)
+        or (ExitCode <> 0) then Log('Offline scene recovery deferred');
+    except
+      Log('Unable to start offline scene recovery');
+    end;
+  end;
+end;

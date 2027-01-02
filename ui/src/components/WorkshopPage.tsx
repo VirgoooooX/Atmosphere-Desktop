@@ -27,9 +27,12 @@ import {
   WeatherPartlyCloudyDay20Regular,
 } from '@fluentui/react-icons';
 import {
+  DEFAULT_SCENE_EFFECTS,
   formatBytes,
   formatHour,
+  GlassDropsMode,
   LibraryEntry,
+  SceneEffects,
   SEASONS,
   seasonTitle,
   UiState,
@@ -120,10 +123,12 @@ const SLOT_GROUPS: { title: string; items: [number, string, number?][] }[] = [
     ],
   },
   {
-    title: '天空区域',
+    title: '空间遮罩',
     items: [
       [8, '普通天空遮罩'],
       [21, '雪态天空遮罩', 8],
+      [26, '室外遮蔽遮罩'],
+      [27, '玻璃水珠遮罩'],
     ],
   },
 ];
@@ -408,12 +413,17 @@ export const WorkshopPage: React.FC<WorkshopPageProps> = ({
         postAction('workshopSlot', { slot });
         return;
       }
-      const isMask = slot === 8 || slot === 21;
+      const body =
+        slot === 8 || slot === 21
+          ? '天空遮罩须与主图保持完全一致的构图，非天空区域应为透明或纯黑（0）。是否继续选择图片？'
+          : slot === 26
+            ? '室外遮蔽遮罩须与主图同构图：白色（255）为窗外/檐外露天区，纯黑或透明（0）为室内、窗框或亭檐柱体遮蔽区。是否继续选择图片？'
+            : slot === 27
+              ? '玻璃水珠遮罩须与主图同构图：白色（255）为透明玻璃面（承接雨天水珠），纯黑或透明（0）为非玻璃区。是否继续选择图片？'
+              : '附图将按等比填充并居中裁切至主图尺寸，添加后可在左侧实时预览检查对齐效果。是否继续选择图片？';
       openConfirm({
         title: `${added ? '更换' : '添加'}${label}`,
-        body: isMask
-          ? '天空遮罩须与主图保持完全一致的构图，非天空区域应为透明或纯黑（0）。是否继续选择图片？'
-          : '附图将按等比填充并居中裁切至主图尺寸，添加后可在左侧实时预览检查对齐效果。是否继续选择图片？',
+        body,
         confirmLabel: '选择图片',
         onConfirm: () => postAction('workshopSlot', { slot }),
       });
@@ -465,6 +475,13 @@ export const WorkshopPage: React.FC<WorkshopPageProps> = ({
         </div>
       </div>
     );
+  };
+
+  const currentEffects: SceneEffects = w.effects ?? DEFAULT_SCENE_EFFECTS;
+  const hasShelterOrGlass = has(26) || has(27);
+  const submitEffects = (next: SceneEffects) => {
+    const safeName = validName ? name.trim() : w.name;
+    postAction('workshopMeta', { name: safeName, discrete, schedule, effects: next });
   };
 
   return (
@@ -686,7 +703,12 @@ export const WorkshopPage: React.FC<WorkshopPageProps> = ({
                   onChange={(e) => setName(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter' && validName && !busy && metaDirty) {
-                      postAction('workshopMeta', { name: name.trim(), discrete, schedule });
+                      postAction('workshopMeta', {
+                        name: name.trim(),
+                        discrete,
+                        schedule,
+                        effects: currentEffects,
+                      });
                     }
                   }}
                 />
@@ -694,7 +716,12 @@ export const WorkshopPage: React.FC<WorkshopPageProps> = ({
                   size="small"
                   disabled={!validName || busy || !metaDirty}
                   onClick={() =>
-                    postAction('workshopMeta', { name: name.trim(), discrete, schedule })
+                    postAction('workshopMeta', {
+                      name: name.trim(),
+                      discrete,
+                      schedule,
+                      effects: currentEffects,
+                    })
                   }
                 >
                   更新
@@ -775,11 +802,70 @@ export const WorkshopPage: React.FC<WorkshopPageProps> = ({
                   size="small"
                   disabled={busy || !validName || !hasSeasonSlots}
                   onClick={() =>
-                    postAction('workshopMeta', { name: name.trim(), discrete, schedule })
+                    postAction('workshopMeta', {
+                      name: name.trim(),
+                      discrete,
+                      schedule,
+                      effects: currentEffects,
+                    })
                   }
                 >
                   更新
                 </Button>
+              </div>
+            </section>
+
+            {/* 2.5 场景特效声明 */}
+            <section className="workshop-section is-compact">
+              <div className="workshop-form-row">
+                <Tooltip
+                  content="控制雨天及雨后屏幕/窗面水珠的默认显示方式；需添加室外遮蔽遮罩或玻璃水珠遮罩后才能选择「仅限遮罩区」"
+                  relationship="label"
+                >
+                  <span className="workshop-field-label">雨天水珠</span>
+                </Tooltip>
+                <select
+                  className="workshop-select"
+                  disabled={busy}
+                  value={currentEffects.glassDrops}
+                  onChange={(e) =>
+                    submitEffects({
+                      ...currentEffects,
+                      glassDrops: e.target.value as GlassDropsMode,
+                    })
+                  }
+                >
+                  <option value="fullscreen">全屏镜头水珠</option>
+                  <option value="mask" disabled={!hasShelterOrGlass}>
+                    仅限遮罩区{hasShelterOrGlass ? '' : '（需室外/玻璃遮罩）'}
+                  </option>
+                  <option value="off">关闭水珠</option>
+                </select>
+              </div>
+              <div className="workshop-form-row" style={{ flexWrap: 'wrap', gap: '4px 12px' }}>
+                <span className="workshop-field-label">场景特效</span>
+                {(
+                  [
+                    ['petals', '春花'],
+                    ['leaves', '秋叶'],
+                    ['fireflies', '流萤'],
+                    ['dust', '微尘'],
+                    ['fog', '浓雾'],
+                    ['cloudShadows', '云影'],
+                    ['lightning', '雷电'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <Checkbox
+                    key={key}
+                    size="medium"
+                    disabled={busy}
+                    label={label}
+                    checked={currentEffects[key]}
+                    onChange={(_, d) =>
+                      submitEffects({ ...currentEffects, [key]: d.checked === true })
+                    }
+                  />
+                ))}
               </div>
             </section>
 
@@ -864,32 +950,42 @@ export const WorkshopPage: React.FC<WorkshopPageProps> = ({
                       </p>
                     )}
 
-                    {slotTab === 3 && has(8) && (
+                    {slotTab === 3 && [8, 21, 26, 27].some(has) && (
                       <div className="workshop-mask-section" style={{ marginTop: 10 }}>
                         <p className="workshop-hint" style={{ marginTop: 0, marginBottom: 8 }}>
-                          真实天空遮罩优先于模拟天空。蓝色区域为实际遮罩允许的天空区域（缩略检查）。
+                          蓝色高亮区域为各遮罩允许生效的范围（天空 / 室外露天 / 玻璃水珠区域缩略检查）。
                         </p>
                         <div className="workshop-mask-grid">
-                          {[8, ...(has(21) ? [21] : [])].map((slot) => (
-                            <div key={slot} className="workshop-mask-card">
-                              <div className="workshop-mask-preview">
-                                <SlotThumb
-                                  src={thumb(slot === 21 ? ([4, 11, 10].find(has) ?? 0) : 0)}
-                                  alt="背景图"
-                                  className="workshop-mask-bg"
-                                />
-                                <div
-                                  aria-label="遮罩叠色预览"
-                                  className="workshop-mask-overlay"
-                                  style={{
-                                    maskImage: `url(${thumb(slot)})`,
-                                    WebkitMaskImage: `url(${thumb(slot)})`,
-                                  }}
-                                />
+                          {[8, 21, 26, 27]
+                            .filter(has)
+                            .map((slot) => (
+                              <div key={slot} className="workshop-mask-card">
+                                <div className="workshop-mask-preview">
+                                  <SlotThumb
+                                    src={thumb(slot === 21 ? ([4, 11, 10].find(has) ?? 0) : 0)}
+                                    alt="背景图"
+                                    className="workshop-mask-bg"
+                                  />
+                                  <div
+                                    aria-label="遮罩叠色预览"
+                                    className="workshop-mask-overlay"
+                                    style={{
+                                      maskImage: `url(${thumb(slot)})`,
+                                      WebkitMaskImage: `url(${thumb(slot)})`,
+                                    }}
+                                  />
+                                </div>
+                                <span className="f-caption">
+                                  {slot === 8
+                                    ? '普通天空'
+                                    : slot === 21
+                                      ? '雪态天空'
+                                      : slot === 26
+                                        ? '室外遮蔽'
+                                        : '玻璃水珠'}
+                                </span>
                               </div>
-                              <span className="f-caption">{slot === 8 ? '普通天空' : '雪态天空'}</span>
-                            </div>
-                          ))}
+                            ))}
                         </div>
                       </div>
                     )}

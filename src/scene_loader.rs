@@ -120,6 +120,7 @@ struct Job {
 struct Queue {
     stop: bool,
     next: Option<Job>,
+    wallpaper: Option<Box<dyn FnOnce() + Send>>,
 }
 type Shared = Arc<(Mutex<Queue>, Condvar)>;
 pub struct Worker {
@@ -145,6 +146,7 @@ impl Worker {
             Mutex::new(Queue {
                 stop: false,
                 next: None,
+                wallpaper: None,
             }),
             Condvar::new(),
         ));
@@ -154,18 +156,30 @@ impl Worker {
                 let job = {
                     let (lock, wait) = &*worker;
                     let mut q = lock.lock().unwrap();
-                    while !q.stop && q.next.is_none() {
+                    while !q.stop && q.next.is_none() && q.wallpaper.is_none() {
                         q = wait.wait(q).unwrap()
                     }
                     if q.stop {
                         return;
                     }
-                    q.next.take().unwrap()
+                    if let Some(job) = q.next.take() {
+                        job
+                    } else {
+                        let run = q.wallpaper.take().unwrap();
+                        drop(q);
+                        run();
+                        continue;
+                    }
                 };
                 job.run();
             }
         });
         Self { shared }
+    }
+    pub fn wallpaper(&self, run: impl FnOnce() + Send + 'static) {
+        let (lock, wait) = &*self.shared;
+        lock.lock().unwrap().wallpaper = Some(Box::new(run));
+        wait.notify_one();
     }
     pub fn start(&self, request: Request) -> Session {
         let (tx, rx) = mpsc::sync_channel(1);
@@ -205,7 +219,10 @@ impl Job {
         self.tx.send(e).map_err(|_| "cancelled".into())
     }
     fn package(&self, id: &str) -> Result<Source, String> {
-        let real = pack::builtin(id).map_or(id, |b| b.id);
+        if !model::valid_id(id) {
+            return Err("场景 ID 无效".into());
+        }
+        let real = id;
         let path = model::find_scene_file(real).unwrap_or_else(|| model::scene_path(real));
         let prior = stamp(&path);
         let b = model::package(id)?;
@@ -294,8 +311,7 @@ impl Job {
                         pack::decode_for_format(
                             format,
                             b,
-                            i == pack::FIELD
-                                || (format == 7 && matches!(i, pack::SKY | pack::SNOW_SKY)),
+                            i == pack::FIELD || (format == 7 && pack::is_alpha_mask(i)),
                         )
                         .map_err(|e| format!("{}: {e}", pack::SLOT_NAMES[i]))?;
                     }
@@ -345,8 +361,7 @@ impl Job {
                 let (w, h, mut pixels) = pack::decode_for_format(
                     format,
                     bytes,
-                    index == pack::FIELD
-                        || (format == 7 && matches!(index, pack::SKY | pack::SNOW_SKY)),
+                    index == pack::FIELD || (format == 7 && pack::is_alpha_mask(index)),
                 )
                 .inspect_err(|_| failed.store(true, Ordering::Release))?;
                 if pack::is_color_layer(index) {
@@ -405,28 +420,7 @@ impl Job {
     ) -> Result<(), String> {
         self.package(id).and_then(|source| {
             let source = source.with_frozen(requested);
-            let loaded = self.decode(source.clone(), scene, cfg, &[]);
-            if loaded.is_err()
-                && !self.cancelled()
-                && matches!(&source.bytes, Bytes::Owned(_))
-                && let Some(b) = pack::builtin(id)
-            {
-                // A corrupt newer local override must never mix layers with the builtin.
-                // A new Begin event atomically drops any partially uploaded old data.
-                self.decode(
-                    Source {
-                        bytes: Bytes::Static(b.bytes),
-                        watch: source.watch,
-                        frozen_water: false,
-                        meta: None,
-                    },
-                    scene,
-                    cfg,
-                    &[],
-                )
-            } else {
-                loaded
-            }
+            self.decode(source, scene, cfg, &[])
         })
     }
 }

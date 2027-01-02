@@ -2,6 +2,16 @@
   "version": 1,
   "scenes": [
     {
+      "id": "mountain",
+      "name": "山谷林海",
+      "description": "云海群山与松林",
+      "version": 5,
+      "size": 27788939,
+      "sha256": "968f41edafbd7f39fb027d04ee7a729250a76e1df4471ee5a6eff5de84ffe2ba",
+      "url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/mountain.atmos",
+      "preview_url": "https://github.com/VirgoooooX/Atmosphere-Desktop/releases/download/scenes/mountain-preview.webp"
+    },
+    {
       "id": "lighthouse-coast",
       "name": "灯塔海岸",
       "description": "礁石灯塔与海浪",

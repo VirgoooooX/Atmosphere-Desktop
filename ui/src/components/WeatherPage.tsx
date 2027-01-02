@@ -33,27 +33,8 @@ export const WeatherPage: React.FC<WeatherPageProps> = ({
   scopeLabel,
   onGoAtmosphere,
 }) => {
-  const [query, setQuery] = useState('');
-  const [showSuggest, setShowSuggest] = useState(false);
+  const [manual, setManual] = useState(state.weatherManual);
   const [confirmClearFallback, setConfirmClearFallback] = useState(false);
-  const anchorRef = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (state.cityResults.length > 0) {
-      setShowSuggest(true);
-    }
-  }, [state.cityResults]);
-
-  useEffect(() => {
-    const onDocClick = (e: MouseEvent) => {
-      if (anchorRef.current && !anchorRef.current.contains(e.target as Node)) {
-        setShowSuggest(false);
-      }
-    };
-    document.addEventListener('mousedown', onDocClick);
-    return () => document.removeEventListener('mousedown', onDocClick);
-  }, []);
-
   const city = state.city;
   const forecast = state.forecast;
   const follow = state.scene.kind === 0 && state.scene.mode === 0;
@@ -62,13 +43,6 @@ export const WeatherPage: React.FC<WeatherPageProps> = ({
     : state.declaredLocation
       ? `跟随场景位置 · ${state.packageName}`
       : '跟随场景 · 使用备用城市';
-
-  const triggerSearch = () => {
-    const trimmed = query.trim();
-    if (!trimmed) return;
-    setShowSuggest(true);
-    postAction('searchCity', { query: trimmed });
-  };
 
   return (
     <FloatingScroll resetKey="weather">
@@ -146,7 +120,7 @@ export const WeatherPage: React.FC<WeatherPageProps> = ({
             </div>
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
               {state.weatherManual ? (
-                <Button onClick={() => postAction('restoreSceneLocation')}>恢复跟随场景</Button>
+                <Button onClick={() => { setManual(false); postAction('restoreSceneLocation'); }}>恢复跟随场景</Button>
               ) : state.fallbackCity ? (
                 <Button onClick={() => setConfirmClearFallback(true)}>清除备用城市</Button>
               ) : (
@@ -161,58 +135,12 @@ export const WeatherPage: React.FC<WeatherPageProps> = ({
                 <Search16Regular style={{ width: 18, height: 18 }} />
               </span>
               <div>
-                <div className="f-setting-title">搜索并手动指定城市</div>
-                <div className="f-setting-desc">输入城市名后按回车或点击搜索，从实时候选列表中选择</div>
+                <div className="f-setting-title">{manual || state.weatherManual ? '手动指定所有显示器的城市' : state.fallbackLocation ? '更换备用城市 · ' + state.fallbackLocation.name : '设置备用城市'}</div>
+                <div className="f-setting-desc"><span>{manual || state.weatherManual ? '选中候选城市后覆盖所有场景的位置' : '用于系统壁纸和没有地点的场景'}</span>
+                  {!state.weatherManual && <Button size="small" appearance="transparent" onClick={() => setManual(!manual)}>{manual ? '设置备用城市' : '手动指定所有显示器的城市'}</Button>}</div>
               </div>
             </div>
-            <div
-              ref={anchorRef}
-              style={{ display: 'flex', alignItems: 'center', gap: 8, width: 410, maxWidth: '52%' }}
-            >
-              <div className="suggest-anchor">
-                <Input
-                  style={{ width: '100%' }}
-                  placeholder="如：无锡、上海、北京、东京"
-                  value={query}
-                  contentAfter={state.netBusy ? <Spinner size="extra-tiny" /> : undefined}
-                  onChange={(_, data) => setQuery(data.value)}
-                  onFocus={() => {
-                    if (state.cityResults.length > 0) setShowSuggest(true);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      triggerSearch();
-                    }
-                  }}
-                />
-                {showSuggest && state.cityResults.length > 0 && (
-                  <div className="suggest-flyout" role="listbox">
-                    {state.cityResults.map((c, idx) => (
-                      <button
-                        key={`${c.name}-${idx}`}
-                        className="suggest-row"
-                        onClick={() => {
-                          setShowSuggest(false);
-                          setQuery('');
-                          postAction('selectCity', { index: idx });
-                        }}
-                      >
-                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                          {c.name}
-                        </span>
-                        <span className="f-caption tabular" style={{ flexShrink: 0, marginLeft: 8 }}>
-                          {c.latitude.toFixed(2)}°, {c.longitude.toFixed(2)}°
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-              <Button appearance="primary" disabled={state.netBusy || !query.trim()} onClick={triggerSearch}>
-                搜索
-              </Button>
-            </div>
+            <div style={{width:'48%'}}><CitySearch state={state} onSelect={index => postAction(manual || state.weatherManual ? 'selectCity' : 'setFallback', { index })} /></div>
           </div>
 
           {city && (
@@ -295,3 +223,84 @@ export const WeatherPage: React.FC<WeatherPageProps> = ({
     </FloatingScroll>
   );
 };
+
+
+export function CitySearch({ state, onSelect }: { state: UiState; onSelect: (index: number) => void }) {
+  const [query, setQuery] = useState('');
+  const [showSuggest, setShowSuggest] = useState(false);
+  const anchorRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (state.cityResults.length > 0) {
+      setShowSuggest(true);
+    }
+  }, [state.cityResults]);
+
+  useEffect(() => {
+    const onDocClick = (e: MouseEvent) => {
+      if (anchorRef.current && !anchorRef.current.contains(e.target as Node)) {
+        setShowSuggest(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocClick);
+    return () => document.removeEventListener('mousedown', onDocClick);
+  }, []);
+
+  const triggerSearch = () => {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    setShowSuggest(true);
+    postAction('searchCity', { query: trimmed });
+  };
+
+  return (
+            <div
+              ref={anchorRef}
+              style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', minWidth: 0 }}
+            >
+              <div className="suggest-anchor">
+                <Input
+                  style={{ width: '100%' }}
+                  placeholder="如：无锡、上海、北京、东京"
+                  value={query}
+                  contentAfter={state.netBusy ? <Spinner size="extra-tiny" /> : undefined}
+                  onChange={(_, data) => setQuery(data.value)}
+                  onFocus={() => {
+                    if (state.cityResults.length > 0) setShowSuggest(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      triggerSearch();
+                    }
+                  }}
+                />
+                {showSuggest && state.cityResults.length > 0 && (
+                  <div className="suggest-flyout" role="listbox">
+                    {state.cityResults.map((c, idx) => (
+                      <button
+                        key={`${c.name}-${idx}`}
+                        className="suggest-row"
+                        onClick={() => {
+                          setShowSuggest(false);
+                          setQuery('');
+                          onSelect(idx);
+                        }}
+                      >
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {c.name}
+                        </span>
+                        <span className="f-caption tabular" style={{ flexShrink: 0, marginLeft: 8 }}>
+                          {c.latitude.toFixed(2)}°, {c.longitude.toFixed(2)}°
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+              <Button appearance="primary" disabled={state.netBusy || !query.trim()} onClick={triggerSearch}>
+                搜索
+              </Button>
+            </div>
+  );
+}

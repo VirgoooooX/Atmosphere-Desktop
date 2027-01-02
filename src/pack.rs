@@ -1,40 +1,36 @@
 use serde::Deserialize;
 use std::{io::Cursor, path::PathBuf, sync::Arc, time::SystemTime};
+pub const SYSTEM: &str = "@system";
+#[cfg(test)]
 pub static BUILTIN: &[u8] = include_bytes!("../assets/scenes/mountain.atmos");
 #[cfg(test)]
 pub static LIGHTHOUSE: &[u8] = include_bytes!("../assets/scenes/lighthouse-coast.atmos");
 #[cfg(test)]
 pub static ALPINE_MEADOW: &[u8] = include_bytes!("../assets/scenes/alpine-meadow.atmos");
 
+#[cfg(test)]
 pub struct BuiltinScene {
     pub id: &'static str,
     pub name: &'static str,
     pub version: u32,
     pub bytes: &'static [u8],
 }
-// Static compressed source only: Renderer decodes the selected scene on demand, not this catalog.
+#[cfg(test)]
 pub static BUILTINS: [BuiltinScene; 1] = [BuiltinScene {
     id: "mountain",
     name: "山谷林海",
     version: 5,
     bytes: BUILTIN,
 }];
-pub fn builtin(id: &str) -> Option<&'static BuiltinScene> {
-    let id = if id.is_empty() { "mountain" } else { id };
-    BUILTINS.iter().find(|b| b.id.eq_ignore_ascii_case(id))
-}
-pub fn selection_id(id: &str) -> &str {
-    builtin(id).map_or(id, |b| if b.id == "mountain" { "" } else { b.id })
-}
 pub fn same_scene(a: &str, b: &str) -> bool {
-    selection_id(a).eq_ignore_ascii_case(selection_id(b))
+    a.eq_ignore_ascii_case(b)
 }
 
 /// Default geographic location binding for official scenes whose manifest
 /// does not already declare a `location` field.
 pub fn default_location(id: &str) -> Option<crate::weather::City> {
-    let key = selection_id(id);
-    let (name, latitude, longitude) = if key.is_empty() || key.eq_ignore_ascii_case("mountain") {
+    let key = id;
+    let (name, latitude, longitude) = if key.eq_ignore_ascii_case("mountain") {
         ("吉林长白山二道白河镇", 42.400, 128.110)
     } else if key.eq_ignore_ascii_case("alpine-meadow") {
         ("新疆伊犁那拉提镇", 43.255, 84.006)
@@ -56,7 +52,6 @@ pub fn default_location(id: &str) -> Option<crate::weather::City> {
 fn custom_single_image_and_default_locations_work() {
     // 1. Default locations for all 4 official scenes must be valid.
     for id in [
-        "",
         "mountain",
         "alpine-meadow",
         "lighthouse-coast",
@@ -99,9 +94,10 @@ fn custom_single_image_and_default_locations_work() {
 
 #[test]
 fn builtin_catalog_integrity() {
-    assert_eq!(builtin("").unwrap().id, "mountain");
-    assert_eq!(selection_id("Mountain"), "");
-    assert!(same_scene("MOUNTAIN", ""));
+    assert!(same_scene("MOUNTAIN", "mountain"));
+    assert!(!same_scene("mountain", ""));
+    assert!(!same_scene(SYSTEM, "mountain"));
+    assert!(default_location(SYSTEM).is_none());
     for entry in &BUILTINS {
         let (m, layers) = parse(entry.bytes).unwrap();
         assert_eq!(
@@ -175,6 +171,58 @@ pub struct Manifest {
     frozen: Option<FrozenDescriptor>,
     #[serde(default)]
     pub seasons: Option<Seasons>,
+    #[serde(default)]
+    pub effects: Option<SceneEffects>,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassDropsMode {
+    #[default]
+    Fullscreen,
+    Mask,
+    Off,
+}
+fn default_true() -> bool {
+    true
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SceneEffects {
+    #[serde(default)]
+    pub glass_drops: GlassDropsMode,
+    #[serde(default = "default_true")]
+    pub petals: bool,
+    #[serde(default = "default_true")]
+    pub leaves: bool,
+    #[serde(default = "default_true")]
+    pub fireflies: bool,
+    #[serde(default = "default_true")]
+    pub dust: bool,
+    #[serde(default = "default_true")]
+    pub fog: bool,
+    #[serde(default = "default_true")]
+    pub cloud_shadows: bool,
+    #[serde(default = "default_true")]
+    pub lightning: bool,
+}
+impl Default for SceneEffects {
+    fn default() -> Self {
+        Self {
+            glass_drops: GlassDropsMode::Fullscreen,
+            petals: true,
+            leaves: true,
+            fireflies: true,
+            dust: true,
+            fog: true,
+            cloud_shadows: true,
+            lightning: true,
+        }
+    }
+}
+impl SceneEffects {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -272,6 +320,10 @@ impl Manifest {
             && self.frozen.is_none()
             && self.location.is_none()
             && self.seasons.is_none()
+            && self.effects.is_none()
+    }
+    pub fn resolved_effects(&self) -> SceneEffects {
+        self.effects.unwrap_or_default()
     }
     pub fn editable_custom(&self) -> bool {
         self.format == 7
@@ -346,10 +398,15 @@ pub const SKY: usize = 8;
 pub const ATLAS: usize = 9;
 pub const RICH_START: usize = 10;
 pub const SNOW_SKY: usize = 21;
-pub fn is_color_layer(i: usize) -> bool {
-    !matches!(i, FIELD | SKY | SNOW_SKY | ATLAS)
+pub const WEATHER: usize = 26;
+pub const GLASS: usize = 27;
+pub fn is_alpha_mask(i: usize) -> bool {
+    matches!(i, SKY | SNOW_SKY | WEATHER | GLASS)
 }
-pub const PARTS: usize = 26;
+pub fn is_color_layer(i: usize) -> bool {
+    !matches!(i, FIELD | SKY | SNOW_SKY | WEATHER | GLASS | ATLAS)
+}
+pub const PARTS: usize = 28;
 pub const SLOT_NAMES: [&str; PARTS] = [
     "clear",
     "spring",
@@ -377,6 +434,8 @@ pub const SLOT_NAMES: [&str; PARTS] = [
     "spring-night",
     "autumn-overcast",
     "autumn-night",
+    "weather",
+    "glass",
 ];
 pub fn slot_name(name: &str) -> Option<usize> {
     SLOT_NAMES.iter().position(|n| *n == name)
@@ -391,7 +450,12 @@ fn valid_v7_slots(m: &Manifest) -> bool {
         || !m
             .masks
             .iter()
-            .all(|n| matches!(slot_name(n), Some(SKY | SNOW_SKY)))
+            .all(|n| slot_name(n).is_some_and(is_alpha_mask))
+    {
+        return false;
+    }
+    if m.effects
+        .is_some_and(|e| e.glass_drops == GlassDropsMode::Mask && !has(GLASS) && !has(WEATHER))
     {
         return false;
     }
@@ -453,7 +517,7 @@ fn parse_inner(bytes: &[u8], allow_extended: bool) -> Result<(Manifest, [&[u8]; 
             !f.policy.valid() || f.policy.freeze_hours < 24 || f.policy.thaw_hours < 24
         })
         || (m.format < 4 && m.depth.is_some())
-        || (!is_custom && m.seasons.is_some())
+        || (!is_custom && (m.seasons.is_some() || m.effects.is_some()))
         || m.seasons.is_some_and(|s| !s.valid())
         || m.version == 0
         || m.id.is_empty()
@@ -992,7 +1056,7 @@ impl SceneBacking {
         let (w, h, mut pixels) = decode_for_format(
             self.format,
             &raw,
-            index == FIELD || (self.format == 7 && matches!(index, SKY | SNOW_SKY)),
+            index == FIELD || (self.format == 7 && is_alpha_mask(index)),
         )
         .map_err(std::io::Error::other)?;
         crate::gpu::prepare_pixels(index, self.format, w, h, &mut pixels);
@@ -1004,12 +1068,17 @@ impl SceneBacking {
             return Ok(None);
         };
         let raw = self.read_slice(slice)?;
-        crate::depth::DepthMap::parse(&raw, crc)
-            .map_err(std::io::Error::other)
-            .map(|mut map| {
-                map.crop_centered = self.format == 7;
-                Some(map)
-            })
+        let mut map = crate::depth::DepthMap::parse(&raw, crc).map_err(std::io::Error::other)?;
+        map.crop_centered = self.format == 7;
+        if self.format == 7
+            && let Some(mask_slice) = self.parts[WEATHER]
+        {
+            let mask_raw = self.read_slice(mask_slice)?;
+            let (mw, mh, mp) =
+                decode_for_format(7, &mask_raw, true).map_err(std::io::Error::other)?;
+            map.apply_weather_mask(mw, mh, &mp, 4);
+        }
+        Ok(Some(map))
     }
 }
 
@@ -1181,7 +1250,7 @@ fn fit_custom_dimensions(w: u32, h: u32) -> (u32, u32) {
     )
 }
 
-fn downscale_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+pub fn downscale_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
     let mut dst = vec![0u8; (dw as usize) * (dh as usize) * 4];
     for y in 0..dh {
         let sy = ((y as f32 + 0.5) * sh as f32 / dh as f32 - 0.5).clamp(0.0, (sh - 1) as f32);
@@ -1236,6 +1305,13 @@ fn decode_custom_image(data: &[u8], mask: bool) -> Result<(u32, u32, Vec<u8>), S
 }
 
 fn decode_with_wic(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    decode_wic(data, false)
+}
+pub fn desktop_image(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let (w, h, p) = decode_wic(data, true)?;
+    Ok(orient_rgba(w, h, p, orientation(data)))
+}
+fn decode_wic(data: &[u8], desktop: bool) -> Result<(u32, u32, Vec<u8>), String> {
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_WICPixelFormat32bppRGBA, IWICBitmapSource,
         IWICImagingFactory, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
@@ -1282,12 +1358,20 @@ fn decode_with_wic(data: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         frame
             .GetSize(&mut w, &mut h)
             .map_err(|e| format!("读取图像尺寸失败：{e}"))?;
-        if w < 64 || h < 64 || w > 12000 || h > 12000 {
+        if desktop {
+            if w == 0 || h == 0 || w > 32768 || h > 32768 || w as u64 * h as u64 > 64_000_000 {
+                return Err("系统图片尺寸超出限制".into());
+            }
+        } else if w < 64 || h < 64 || w > 12000 || h > 12000 {
             return Err(format!(
                 "图片尺寸需在 64×64 至 12000×12000 之间（当前 {w}×{h}）"
             ));
         }
-        let (tw, th) = fit_before_orientation(w, h, orientation(data));
+        let (tw, th) = if desktop {
+            (w, h)
+        } else {
+            fit_before_orientation(w, h, orientation(data))
+        };
         let source: IWICBitmapSource = if (tw, th) != (w, h) {
             let scaler = factory
                 .CreateBitmapScaler()
@@ -1463,7 +1547,7 @@ fn orient_rgba(w: u32, h: u32, pixels: Vec<u8>, o: u16) -> (u32, u32, Vec<u8>) {
     }
     (dw, dh, dst)
 }
-fn encode_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+pub fn encode_rgba(w: u32, h: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     image_webp::WebPEncoder::new(&mut out)
         .encode(rgba, w, h, image_webp::ColorType::Rgba8)
@@ -1558,7 +1642,19 @@ pub fn build_custom_scene(
     layers: &[(usize, Vec<u8>)],
     seasons: Option<Seasons>,
 ) -> Result<Vec<u8>, String> {
-    let raw_single = layers.len() == 1 && layers[0].0 == 0 && seasons.is_none();
+    build_custom_scene_with_effects(id, name, version, layers, seasons, None)
+}
+pub fn build_custom_scene_with_effects(
+    id: &str,
+    name: &str,
+    version: u32,
+    layers: &[(usize, Vec<u8>)],
+    seasons: Option<Seasons>,
+    effects: Option<SceneEffects>,
+) -> Result<Vec<u8>, String> {
+    let effects = effects.filter(|e| !e.is_default());
+    let raw_single =
+        layers.len() == 1 && layers[0].0 == 0 && seasons.is_none() && effects.is_none();
     let mut ordered: Vec<_> = layers.iter().collect();
     ordered.sort_by_key(|(i, _)| (!is_color_layer(*i), *i));
     let mut names = Vec::new();
@@ -1599,6 +1695,9 @@ pub fn build_custom_scene(
         } else {
             serde_json::to_value(seasons).map_err(|e| e.to_string())?
         };
+    }
+    if let Some(effects) = effects {
+        m["effects"] = serde_json::to_value(effects).map_err(|e| e.to_string())?;
     }
     let header = m.to_string();
     let mut out = Vec::with_capacity(total + header.len() + 5);
@@ -1703,6 +1802,93 @@ fn v7_sparse_roundtrip_and_dependencies() {
         build_custom_scene("test", "test", 1, &[(0, p.clone()), (0, p.clone())], None).is_err()
     );
     assert_eq!(depth_anchor_mix_sparse(0.625, 0b1011), Some((1, 3, 0.5)));
+}
+
+#[test]
+fn v7_effects_and_occlusion_masks_contract() {
+    let p = encode_rgba(64, 64, &vec![255; 64 * 64 * 4]).unwrap();
+    let custom = SceneEffects {
+        glass_drops: GlassDropsMode::Mask,
+        petals: false,
+        leaves: false,
+        fireflies: false,
+        dust: false,
+        fog: false,
+        cloud_shadows: false,
+        lightning: false,
+    };
+    // Mask mode without weather or glass mask must be rejected.
+    assert!(
+        build_custom_scene_with_effects(
+            "no-mask-invalid",
+            "invalid",
+            1,
+            &[(0, p.clone())],
+            None,
+            Some(custom),
+        )
+        .is_err()
+    );
+    // Weather mask alone satisfies glassDrops=mask.
+    let weather_only = build_custom_scene_with_effects(
+        "window-scene",
+        "窗景",
+        1,
+        &[(0, p.clone()), (WEATHER, p.clone())],
+        None,
+        Some(custom),
+    )
+    .unwrap();
+    let (m, slots) = parse(&weather_only).unwrap();
+    assert_eq!(m.slot_mask(), (1 << 0) | (1 << WEATHER));
+    assert_eq!(m.resolved_effects(), custom);
+    assert!(!m.is_legacy_single());
+    assert_eq!(slots[WEATHER], p);
+    assert!(slots[GLASS].is_empty());
+
+    // Independent glass + weather masks roundtrip cleanly.
+    let both = build_custom_scene_with_effects(
+        "half-open-window",
+        "半开窗",
+        1,
+        &[(0, p.clone()), (WEATHER, p.clone()), (GLASS, p.clone())],
+        None,
+        Some(custom),
+    )
+    .unwrap();
+    let (m2, slots2) = parse(&both).unwrap();
+    assert_eq!(m2.slot_mask(), (1 << 0) | (1 << WEATHER) | (1 << GLASS));
+    assert_eq!(slots2[GLASS], p);
+
+    // Default effects are omitted so legacy single-image behavior is preserved.
+    let default_pack = build_custom_scene_with_effects(
+        "default-effects",
+        "默认",
+        1,
+        &[(0, p.clone())],
+        None,
+        Some(SceneEffects::default()),
+    )
+    .unwrap();
+    let (m3, _) = parse(&default_pack).unwrap();
+    assert!(m3.effects.is_none());
+    assert!(m3.is_legacy_single());
+
+    // Unknown fields inside effects are rejected.
+    assert!(serde_json::from_str::<SceneEffects>(r#"{"unknownField":true}"#).is_err());
+    // Partial effects object fills omitted fields with true / fullscreen defaults.
+    let partial: SceneEffects =
+        serde_json::from_str(r#"{"glassDrops":"off","fireflies":false}"#).unwrap();
+    assert_eq!(partial.glass_drops, GlassDropsMode::Off);
+    assert!(!partial.fireflies);
+    assert!(
+        partial.petals
+            && partial.leaves
+            && partial.dust
+            && partial.fog
+            && partial.cloud_shadows
+            && partial.lightning
+    );
 }
 pub fn build_custom_single_image(
     id: &str,

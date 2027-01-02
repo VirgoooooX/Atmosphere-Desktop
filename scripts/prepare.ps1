@@ -1,12 +1,12 @@
 #requires -Version 7.4
-param([switch]$Tests)
+param([switch]$Tests, [switch]$SkipUI)
 . "$PSScriptRoot/dev-common.ps1"
 
-# The default scene is compiled into the player. Two more packs are used by cargo test.
-$packs = @{ mountain = '968f41edafbd7f39fb027d04ee7a729250a76e1df4471ee5a6eff5de84ffe2ba' }
+# Full scenes are fixtures only. Production embeds the catalog and WebP covers.
+$packs = @{}
 if ($Tests) {
     $catalog = Get-Content -LiteralPath "$root/assets/scenes/official-catalog.json" -Raw | ConvertFrom-Json
-    foreach ($id in 'lighthouse-coast', 'alpine-meadow') {
+    foreach ($id in 'mountain', 'lighthouse-coast', 'alpine-meadow') {
         $packs[$id] = ($catalog.scenes | Where-Object id -eq $id).sha256
     }
 }
@@ -28,6 +28,7 @@ foreach ($id in $packs.Keys) {
     }
 }
 
+if ($SkipUI -and $Tests -and (Test-Path -LiteralPath "$root/ui/dist/index.html")) { return }
 Push-Location -LiteralPath "$root/ui"
 try {
     if (!(Test-Path -LiteralPath 'node_modules')) { npm ci }

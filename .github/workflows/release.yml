@@ -26,9 +26,10 @@ jobs:
           $body = ($section -split '\r?\n', 2)[1].Trim()
           if ($body -notmatch '(?m)^- \S') { throw 'Empty changelog' }
           $body | Set-Content notes.md -Encoding utf8NoBOM
-      - name: Test and package
+      - name: Build player before preparing scene fixtures, test and package
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
           ./scripts/check.ps1
           $v = (cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
           $tag = $env:GITHUB_REF_NAME

@@ -17,7 +17,8 @@ cbuffer Frame : register(b0) {
  float4 colorSlots[7];
  float4 cellWeights[2];
  float4 latticeOffsets[13];
- float2 weatherSize;
+ float2 weatherSize;float hasWeatherMask,hasGlassMask;
+ float glassMaskMode,allowFog,allowCloudShadows,_padEffects;
 }
 #define customCrop cellWeights[1].w
 // Preserve the nine historical slots and particle atlas t9 for format 1/2 packs.
@@ -34,6 +35,7 @@ Texture2D controls:register(t24);
 Texture2D cachedBg:register(t25);
 Texture2D lunarMap:register(t26);
 Texture2D springCloud:register(t27),springEvening:register(t28),autumnCloud:register(t29),autumnEvening:register(t30);
+Texture2D weatherMask:register(t35),glassMask:register(t36);
 float4 previewPS(float4 pos:SV_Position):SV_Target {
  float4 cfg=controls.Load(int3(0,0,0));
  float r=cfg.a*255.;
@@ -56,11 +58,22 @@ float hash(float2 p){
  a+=dot(a,a.yzx+33.33);
  return frac((a.x+a.y)*a.z);
 }
+float weatherWeight(float2 uv){
+ return hasWeatherMask>.5?weatherMask.SampleLevel(s,uv,0).r:1.;
+}
+float glassWeight(float2 uv){
+ if(glassMaskMode<.5)return 1.;
+ if(glassMaskMode>1.5)return 0.;
+ if(hasGlassMask>.5)return glassMask.SampleLevel(s,uv,0).r;
+ if(hasWeatherMask>.5)return weatherMask.SampleLevel(s,uv,0).r;
+ return 1.;
+}
 float skyWeight(float2 uv){
  if(customCrop>.5 && !hasSky){
-  float sy=min(1.,max(imageAspect,.1)/(size.x/size.y));
+  float sy=customCrop>1.5?1.:min(1.,max(imageAspect,.1)/(size.x/size.y));
   float y=(uv.y-.5)/max(sy,.00001)+.5;
-  return customSky>.5?smoothstep(.62,.16,y):0.;
+  float visible=customSky>.5?smoothstep(.62,.16,y):0.;
+  return hasWeatherMask>.5?visible*weatherWeight(uv):visible;
  }
  float visible=0;
  if(hasSky){
@@ -71,7 +84,7 @@ float skyWeight(float2 uv){
    visible=pack>=(modernScene>.5?topSnow:1.)?snowySky:min(visible,snowySky);
   }
  }else if(legacy)visible=1-terrain.SampleLevel(s,uv,0).r;
- return visible;
+ return hasWeatherMask>.5?visible*weatherWeight(uv):visible;
 }
 
 float digit(float2 p,float value){
@@ -82,6 +95,7 @@ float digit(float2 p,float value){
 }
 
 float2 crop(float2 screen){
+ if(customCrop>1.5)return screen;
  float imgAspect=customCrop>.5?max(imageAspect,.1):(16./9.);
  float aspect=size.x/size.y/imgAspect;
  float2 scale=min(1,float2(aspect,1/aspect));
@@ -554,7 +568,7 @@ WeatherFields weatherPS(float4 pos:SV_Position){
   float overcast=overcastLevel();
   fields=cloudSamples(rd,shellHit(rd.y,34.,1.),shellHit(rd.y,34.,2.5),overcast,cloudThreshold(),lerp(.175,.28,overcast));
  }
- if(fog>.025)fields.detail.w=fogStrands(uv);
+ if(allowFog>.5&&fog>.025)fields.detail.w=fogStrands(uv);
  return fields;
 }
 float3 renderClouds(float3 c,float3 skyBase,float2 screen,float2 uv){
@@ -723,10 +737,12 @@ float3 atmosphere(float3 c,float2 screen,float direct){
  if(singleNoTint&&customSky<=.5&&!hasSky&&modernScene<=.5&&flash<=.001)return c;
  float warm=(glow+gold*.38)*direct;
  float twilight=saturate(warm+blue*(1.-covered));
- bool shadows=!singleNoTint&&cover>.01&&direct>.015&&night<.99;
- bool needsDistance=shadows||(!singleNoTint&&fog>.025)||flash>.001;
+ bool shadows=allowCloudShadows>.5&&!singleNoTint&&cover>.01&&direct>.015&&night<.99;
+ bool fogOn=allowFog>.5&&!singleNoTint&&fog>.025;
+ bool needsDistance=shadows||fogOn||flash>.001;
  [branch]if(twilight<=.001&&!needsDistance)return c;
  float2 uv=crop(screen);
+ float outdoor=weatherWeight(uv);
  float sky=skyWeight(uv);
  float side=(morning?-.36:.36)*sqrt(saturate(1.-noon));
  float2 sun=float2(.5+side,.47-noon*.62);
@@ -739,10 +755,10 @@ float3 atmosphere(float3 c,float2 screen,float direct){
   float horizon=exp(-h2*146.);
   float nearSun=exp(-dot(ds,ds)*23.);
   float scatter=low*(.095+.47*front)+horizon*.19*front;
-  c=lerp(c,hue,saturate(warm*scatter)*lerp(singleNoTint?0.:.13,1.,sky));
+  c=lerp(c,hue,saturate(warm*scatter)*lerp(singleNoTint?0.:.13*outdoor,1.,sky));
   c+=warm*nearSun*sky*float3(.29,.153,.061);
   c=lerp(c,float3(.12,.24,.46),(.17*blue+.07*warm*(1.-front))*sky*(1.-covered));
-  if(!singleNoTint)c*=1.+float3(.139,.013,-.115)*warm*(.36+.64*front)*(1.-sky);
+  if(!singleNoTint)c*=1.+float3(.139,.013,-.115)*warm*(.36+.64*front)*(1.-sky)*outdoor;
  }
  [branch]if(!needsDistance)return c;
  float dist=1.-smoothstep(.33,1.,uv.y);
@@ -761,20 +777,20 @@ float3 atmosphere(float3 c,float2 screen,float direct){
   p-=float2(drift*.0018,drift*.00035);
   float cloud=cloudMacro2(p,drift*.00038);
   float shade=smoothstep(cloudThreshold()-.04,cloudThreshold()+.125,cloud);
-  c*=1.-float3(.19,.16,.12)*shade*direct*(1.-night)*(1.-sky)*smoothstep(.01,.30,cover)*(1.-.43*dist);
+  c*=1.-float3(.19,.16,.12)*shade*direct*(1.-night)*(1.-sky)*smoothstep(.01,.30,cover)*(1.-.43*dist)*outdoor;
  }
- [branch]if(!singleNoTint&&fog>.025){
+ [branch]if(fogOn){
   float valley=exp(-abs(uv.y-.525)*10.);
   float strands;
   [branch]if(weatherSize.x>0.)strands=weatherDetail.SampleLevel(s,screen,0).w;
   else strands=fogStrands(uv);
-  float optical=fog*((.14+.55*valley)*strands+.32*dist);
+  float optical=fog*((.14+.55*valley)*strands+.32*dist)*outdoor;
   optical*=lerp(1.,.19,sky)*(kind==4?.79:.41);
   float3 haze=lerp(float3(.76,.83,.90),float3(.10,.17,.255),night);
   haze+=float3(.13,.045,-.028)*warm;
   c=lerp(c,haze,1.-exp(-optical));
  }
- [branch]if(flash>.001)c+=float3(.59,.71,.92)*flash*lightning(screen)*(.32+.54*sky+.21*dist);
+ [branch]if(flash>.001)c+=float3(.59,.71,.92)*flash*lightning(screen)*(.32+.54*sky+.21*dist)*lerp(.10,1.,outdoor);
  return c;
 }
 float3 rainbowLight(float3 c,float2 screen,float sunFactor){
@@ -851,6 +867,10 @@ float4 spriteColor(Vertex v){
  float2 q=v.q;
  float tile=v.meta.y,a=v.meta.z,k=v.meta.w,r=length(q);
  float2 screen=v.pos.xy/size;
+ [branch]if(hasWeatherMask>.5 && tile<0 && tile>-12.5 && tile!=-6 && tile!=-11){
+  a*=weatherWeight(crop(screen));
+  clip(a-.00001);
+ }
  [branch]if(hasDepth && v.depth>0 && tile<0){
   float2 uv=crop(screen);
   // First test each anchor independently, then blend visibility in the same
@@ -869,7 +889,7 @@ float4 spriteColor(Vertex v){
  clip(normal.a-.02);
  bool rain=kind>=5&&kind<=8;
  float glass=rain ? 1 : saturate(residue*1.6);
- float opacity=normal.a*a*glass*glassOpacity;
+ float opacity=normal.a*a*glass*glassOpacity*glassWeight(crop(screen));
  clip(opacity-.00001);
  float2 n=normal.rg*2-1;
  float sn=sin(v.meta.x),cs=cos(v.meta.x);

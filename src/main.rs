@@ -8,6 +8,7 @@ mod desktop;
 mod distribution_qa;
 mod freeze;
 mod icon_snow;
+mod migration;
 mod model;
 mod moon;
 mod particles;
@@ -16,6 +17,7 @@ mod scene_runtime;
 mod ui;
 mod ui_draw;
 mod update;
+mod wallpaper;
 mod weather;
 mod webview;
 use model::*;
@@ -84,7 +86,9 @@ fn flag(bit: u32, on: bool) {
     if on {
         FLAGS.fetch_or(bit, Relaxed);
     } else {
-        FLAGS.fetch_and(!bit, Relaxed);
+        if FLAGS.fetch_and(!bit, Relaxed) & bit != 0 {
+            wallpaper::changed();
+        }
     }
     DIRTY.store(1, Relaxed);
 }
@@ -173,7 +177,9 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, a: usize, b: isize) -> isize {
                 }
                 return DefWindowProcW(h, msg, a, b);
             }
+            WM_SETTINGCHANGE => wallpaper::changed(),
             WM_DPICHANGED => {
+                wallpaper::changed();
                 if let Some(p) = panel_ptr(h) {
                     let new_dpi = (a & 0xFFFF) as i32;
                     p.handle_dpi_changed(new_dpi, b as *const RECT);
@@ -443,6 +449,7 @@ struct Screen {
     mon: Monitor,
     gpu: gpu::Renderer,
     thumbs: ui::Thumbnails,
+    wallpaper: wallpaper::State,
     layers_changed: bool,
     frames: u64,
     t: f64,
@@ -455,16 +462,7 @@ struct Screen {
 impl Screen {
     unsafe fn prepare(&self, id: &str) -> Result<ui::PreparedScene, String> {
         let bytes = package(id)?;
-        match ui::prepare_scene(&self.gpu, bytes.as_ref()) {
-            Err(e)
-                if matches!(bytes, std::borrow::Cow::Owned(_)) && pack::builtin(id).is_some() =>
-            {
-                // A newer local override with undecodable textures must not hide the built-in.
-                eprintln!("本地场景更新无法解码，恢复同 ID 内置场景：{e}");
-                ui::prepare_scene(&self.gpu, pack::builtin(id).unwrap().bytes)
-            }
-            result => result,
-        }
+        ui::prepare_scene(&self.gpu, bytes.as_ref())
     }
 
     unsafe fn prepare_for_cfg(
@@ -474,7 +472,7 @@ impl Screen {
         cfg: &Config,
     ) -> Result<ui::PreparedScene, String> {
         let bytes = package(id)?;
-        let real = pack::builtin(id).map_or(id, |b| b.id);
+        let real = id;
         let backing_data = match &bytes {
             std::borrow::Cow::Borrowed(static_bytes) => pack::BackingData::Static(static_bytes),
             std::borrow::Cow::Owned(owned) => {
@@ -495,27 +493,11 @@ impl Screen {
         let meta = gpu::SceneMeta::new(bytes.as_ref(), &manifest, false);
         let frozen =
             scene_runtime::desired_frozen(scene, cfg, &meta, chrono::Utc::now().timestamp());
-        match ui::prepare_scene_for_cfg(&self.gpu, bytes.as_ref(), backing_data, scene, cfg, frozen)
-        {
-            Err(e)
-                if matches!(bytes, std::borrow::Cow::Owned(_)) && pack::builtin(id).is_some() =>
-            {
-                eprintln!("本地场景更新无法解码，恢复同 ID 内置场景：{e}");
-                let b = pack::builtin(id).unwrap().bytes;
-                ui::prepare_scene_for_cfg(
-                    &self.gpu,
-                    b,
-                    pack::BackingData::Static(b),
-                    scene,
-                    cfg,
-                    false,
-                )
-            }
-            result => result,
-        }
+        ui::prepare_scene_for_cfg(&self.gpu, bytes.as_ref(), backing_data, scene, cfg, frozen)
     }
 
     fn apply(&mut self, scene: ui::PreparedScene) {
+        self.wallpaper.fallback = false;
         (self.gpu.layers, self.thumbs) = scene;
         self.gpu.reset_weather_for_scene();
         self.layers_changed = true;
@@ -724,6 +706,7 @@ unsafe fn screens(cfg: &mut Config, rebuilding: bool) -> Result<Vec<Screen>, Str
             mon,
             gpu,
             thumbs: Rc::default(),
+            wallpaper: Default::default(),
             layers_changed: true,
             frames: 0,
             t: 0.,
@@ -734,9 +717,16 @@ unsafe fn screens(cfg: &mut Config, rebuilding: bool) -> Result<Vec<Screen>, Str
             sim: Simulation::default(),
         };
         let id = &cfg.scene(&s.mon.id).package;
+        if id == pack::SYSTEM || cfg.mountain_pending && id == "mountain" {
+            s.wallpaper.fallback = id != pack::SYSTEM;
+            s.gpu.layers.name = "跟随系统壁纸".into();
+            ShowWindow(h, SW_HIDE);
+            out.push(s);
+            continue;
+        }
         if rebuilding {
             // The ordinary wake worker will upload the first frame without blocking input.
-            s.gpu.layers.name = pack::builtin(id).map_or(id.as_str(), |b| b.name).to_owned();
+            s.gpu.layers.name = id.clone();
             out.push(s);
             continue;
         }
@@ -757,12 +747,14 @@ unsafe fn screens(cfg: &mut Config, rebuilding: bool) -> Result<Vec<Screen>, Str
         }
         let scene = match s.prepare_for_cfg(id, cfg.scene(&s.mon.id), cfg) {
             Ok(scene) => scene,
-            Err(e) if !id.is_empty() => {
-                eprintln!("{} 场景加载失败，恢复内置山谷林海：{e}", s.mon.id);
+            Err(e) => {
+                eprintln!("{} 场景加载失败：{e}", s.mon.id);
                 fallback.push(s.mon.id.clone());
-                s.prepare("")?
+                s.wallpaper.fallback = true;
+                ShowWindow(h, SW_HIDE);
+                out.push(s);
+                continue;
             }
-            Err(e) => return Err(e),
         };
         s.apply(scene);
         eprintln!(
@@ -775,19 +767,6 @@ unsafe fn screens(cfg: &mut Config, rebuilding: bool) -> Result<Vec<Screen>, Str
     }
     if out.is_empty() {
         return Err("未检测到显示器".into());
-    }
-    if !fallback.is_empty() {
-        if !cfg.independent {
-            for s in &mut out {
-                if !fallback.contains(&s.mon.id) {
-                    s.apply(s.prepare("")?);
-                }
-            }
-        }
-        for id in fallback {
-            cfg.edit(&id).package.clear();
-        }
-        persist(cfg);
     }
     Ok(out)
 }
@@ -848,20 +827,37 @@ unsafe fn run(
     let mut cfg = if probe {
         // Probe is explicitly diagnostic, never loads or overrides the user's config.
         let mut cfg = Config {
+            onboarding_complete: true,
+            common: Scene {
+                package: pack::SYSTEM.into(),
+                ..Default::default()
+            },
             fps: 60,
             scale: 100,
             ..Default::default()
         };
         if let Ok(id) = std::env::var("ATMOSPHERE_PROBE_SCENE")
-            && let Some(b) = pack::builtin(&id)
+            && valid_id(&id)
         {
             cfg.common = Scene::preset(13);
-            cfg.common.package = b.id.into();
+            cfg.common.package = id;
         }
         cfg
     } else {
-        Config::load()
+        Config::load_upgrade(
+            restarting
+                .as_ref()
+                .map(|(dir, _)| dir.join("backup.exe"))
+                .as_deref(),
+        )
     };
+    cfg.rollback_pending = restarting.is_some();
+    if !diagnostic && cfg.mountain_pending {
+        migration::restore(
+            &mut cfg,
+            restarting.as_ref().map(|(dir, _)| dir.join("backup.exe")),
+        );
+    }
     let mut panel = Box::new(ui::Panel::new(h));
     SetWindowLongPtrW(h, GWLP_USERDATA, (&mut *panel as *mut ui::Panel) as isize);
     let _guard = UserDataGuard(h);
@@ -897,6 +893,10 @@ unsafe fn run(
     let mut static_states: Vec<StaticState> = Vec::new();
     let mut last_evict = start;
     let mut last_tray_tip = String::new();
+    let mut backgrounds = wallpaper::Sync::default();
+    if !diagnostic && (!cfg.onboarding_complete || cfg.read_error) {
+        PostMessageW(h, ACTION, 1, 0);
+    }
     loop {
         let mut msg = MSG::default();
         let mut rebuild = false;
@@ -1056,6 +1056,7 @@ unsafe fn run(
             playing = None;
             icons = None;
             list = replacement;
+            backgrounds = Default::default();
             static_states.clear();
             panel.refresh(&list[panel.index]);
         }
@@ -1091,7 +1092,7 @@ unsafe fn run(
             check = now + Duration::from_millis(750);
         }
         let mut next = check;
-        if cfg.disable_icon_weather {
+        if cfg.disable_icon_weather || !cfg.onboarding_complete || cfg.read_error {
             if icons.take().is_some() {
                 for screen in &mut list {
                     *screen.gpu.icons() = Default::default();
@@ -1138,6 +1139,22 @@ unsafe fn run(
         if panel_hidden {
             panel.release_idle_preview();
         }
+        let wanted: Vec<_> = list
+            .iter()
+            .map(|s| {
+                cfg.onboarding_complete
+                    && playback_reason(s.mon.rect, blocker, cfg.always, paused, FLAGS.load(Relaxed))
+                        == "播放中"
+            })
+            .collect();
+        changed |= backgrounds.poll(
+            &mut list,
+            &cfg,
+            &mut panel,
+            !panel_hidden,
+            &wanted,
+            &mut next,
+        );
         let preview_requested =
             !panel_hidden && panel.preview_active() && panel.candidate.is_none();
         // Service at most one on-demand streamed layer/depth upload per loop tick.
@@ -1296,7 +1313,7 @@ unsafe fn run(
             // During a geometric water-state transition retain the last submitted
             // complete frame. Never blend the old liquid/ice geometry or draw
             // with a mismatched depth set. Once loaded, resume without dt replay.
-            if frozen || !resident || variant_needed {
+            if !cfg.onboarding_complete || frozen || !resident || variant_needed {
                 s.last = None;
                 continue;
             }
@@ -1369,6 +1386,7 @@ unsafe fn run(
             // or blocking UI; retain the previous complete frame until ready (~100 ms).
             s.gpu
                 .set_custom_options(!scene.custom_no_tint, scene.custom_sky);
+            s.gpu.set_glass_drops_override(scene.glass_drops);
             let Some(params) = s
                 .gpu
                 .prepare_frame(params, s.sim.scene_snow(), dt, &streamer)
@@ -1402,6 +1420,9 @@ unsafe fn run(
                     break;
                 }
             }
+            if IsWindowVisible(s.h) == 0 {
+                ShowWindow(s.h, SW_SHOWNA);
+            }
             s.gpu.icons().present();
             s.frames += 1;
             s.last = Some((now, scheduled));
@@ -1410,7 +1431,7 @@ unsafe fn run(
                 now,
                 scene,
                 &s.sim,
-                !diagnostic && can_park && s.gpu.is_frame_static(),
+                !diagnostic && can_park && !s.uses_system(&cfg) && s.gpu.is_frame_static(),
             ) {
                 state.since = None;
                 s.gpu.park_scene();
@@ -1424,10 +1445,23 @@ unsafe fn run(
             next = next.min(scheduled + interval);
         }
         // Only consecutive failed rebuilds exhaust the recovery budget.
-        if !draw_failed && list.iter().all(|s| s.frames > 0) {
+        if !draw_failed
+            && list.iter().all(|s| {
+                s.frames > 0
+                    || s.uses_system(&cfg) && IsWindow(s.h) != 0 && IsWindowVisible(s.h) == 0
+            })
+        {
             retries = 0;
+            if !diagnostic {
+                panel.recover_mountain(&mut cfg, &list);
+            }
             if let Some((dir, pid)) = restarting.take() {
                 update::startup_ready(dir, pid)?;
+                cfg.rollback_pending = false;
+            }
+            if cfg.needs_save && !diagnostic {
+                cfg.needs_save = false;
+                persist(&cfg);
             }
         }
         if !active {
@@ -1557,7 +1591,7 @@ unsafe fn run(
         if wake_load.is_none() && !panel.load_pending() {
             for i in 0..list.len() {
                 let s = &list[i];
-                if wake_needed[i] {
+                if wake_needed[i] && !s.uses_system(&cfg) {
                     if let Some(retry) = s.restore_retry
                         && retry > now
                     {
@@ -1626,7 +1660,11 @@ unsafe fn run(
                 }
                 p[22] = -1. - remaining * remaining;
                 panel.last = now;
-                preview.set_custom_options(!sc.custom_no_tint, sc.custom_sky);
+                let (tint, sky) = panel
+                    .onboarding_preview
+                    .unwrap_or((!sc.custom_no_tint, sc.custom_sky));
+                preview.set_custom_options(tint, sky);
+                preview.set_glass_drops_override(sc.glass_drops);
                 if let Some(p) =
                     preview.prepare_frame(p, panel.sim.scene_snow(), preview_dt, &streamer)
                 {
@@ -1793,6 +1831,9 @@ unsafe fn run(
     }
 }
 fn persist(cfg: &Config) {
+    if cfg.read_error || cfg.rollback_pending {
+        return;
+    }
     if let Err(e) = cfg.store() {
         unsafe { alert(&e) }
     }
@@ -1803,6 +1844,9 @@ unsafe fn app() -> Result<(), String> {
         .first()
         .map(|a| a.to_string_lossy().into_owned())
         .unwrap_or_default();
+    if arg == "--migrate-mountain" {
+        return migration::installer(std::path::Path::new(args.get(1).ok_or("缺少旧程序")?));
+    }
     if arg == "--apply-update" {
         return update::apply_update(&args[1..]);
     }
@@ -2007,9 +2051,12 @@ fn main() {
     unsafe {
         if let Err(e) = app() {
             eprintln!("{e}");
-            if !std::env::args_os()
-                .any(|a| a == "--probe" || a == "--icon-probe" || a == "--update-restarted")
-            {
+            if !std::env::args_os().any(|a| {
+                a == "--migrate-mountain"
+                    || a == "--probe"
+                    || a == "--icon-probe"
+                    || a == "--update-restarted"
+            }) {
                 alert(&e)
             }
             std::process::exit(1)

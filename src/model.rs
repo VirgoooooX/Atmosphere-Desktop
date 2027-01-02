@@ -46,6 +46,34 @@ pub const PICKS: [&str; 20] = [
     "冬夜静谧",
 ];
 pub const MODES: [&str; 4] = ["实时同步", "四季流转", "固定场景", "完全随机"];
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GlassDropsOverride {
+    #[default]
+    Auto,
+    Mask,
+    Fullscreen,
+    Off,
+}
+
+pub fn effective_glass_drops(
+    override_mode: GlassDropsOverride,
+    declared: crate::pack::GlassDropsMode,
+    has_mask: bool,
+) -> crate::pack::GlassDropsMode {
+    let chosen = match override_mode {
+        GlassDropsOverride::Auto => declared,
+        GlassDropsOverride::Mask => crate::pack::GlassDropsMode::Mask,
+        GlassDropsOverride::Fullscreen => crate::pack::GlassDropsMode::Fullscreen,
+        GlassDropsOverride::Off => crate::pack::GlassDropsMode::Off,
+    };
+    if chosen == crate::pack::GlassDropsMode::Mask && !has_mask {
+        crate::pack::GlassDropsMode::Fullscreen
+    } else {
+        chosen
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(default)]
 pub struct Scene {
@@ -70,6 +98,8 @@ pub struct Scene {
     /// Single-image custom wallpaper option: allow procedural sky/celestial effects
     /// (clouds, moon, stars, rainbow, twilight glow) over the upper frame.
     pub custom_sky: bool,
+    /// User override for rain glass droplets (Auto follows scene declaration).
+    pub glass_drops: GlassDropsOverride,
 }
 impl Scene {
     pub fn solar_pick(&self) -> u8 {
@@ -92,6 +122,7 @@ impl Scene {
         source.package.clone_from(&self.package);
         source.custom_no_tint = self.custom_no_tint;
         source.custom_sky = self.custom_sky;
+        source.glass_drops = self.glass_drops;
         *self != source
     }
     pub fn preset(i: usize) -> Self {
@@ -148,11 +179,22 @@ pub struct WindowState {
 pub struct WallpaperPreferences {
     pub no_tint: bool,
     pub sky: bool,
+    pub glass_drops: GlassDropsOverride,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default = "legacy_complete")]
+    pub onboarding_complete: bool,
+    pub mountain_pending: bool,
+    pub system_preferences: BTreeMap<String, WallpaperPreferences>,
+    #[serde(skip)]
+    pub read_error: bool,
+    #[serde(skip)]
+    pub rollback_pending: bool,
+    #[serde(skip)]
+    pub needs_save: bool,
     pub always: bool,
     pub independent: bool,
     pub common: Scene,
@@ -177,6 +219,9 @@ pub struct Config {
     pub disable_update_check: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowState>,
+}
+fn legacy_complete() -> bool {
+    true
 }
 pub fn path(file: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
@@ -309,40 +354,18 @@ fn package_entry(id: &str) -> Result<(crate::pack::Manifest, Vec<u8>), String> {
 
 pub fn package(id: &str) -> Result<std::borrow::Cow<'static, [u8]>, String> {
     use std::borrow::Cow;
-    if let Some(b) = crate::pack::builtin(id) {
-        // A local copy of equal or older version is preserved but never shadows the built-in.
-        // An absent or corrupt local upgrade likewise falls back to the built-in.
-        return Ok(match upgrade(b.id, b.version) {
-            Some((_, data)) => Cow::Owned(data),
-            _ => Cow::Borrowed(b.bytes),
-        });
-    }
     package_entry(id).map(|(_, data)| Cow::Owned(data))
 }
 
 pub fn validate_import(m: &crate::pack::Manifest) -> Result<(), String> {
-    if let Some(b) = crate::pack::builtin(&m.id) {
-        let active =
-            upgrade(b.id, b.version).map_or(b.version, |(old, _)| b.version.max(old.version));
-        if m.version <= active {
-            return Err(format!(
-                "「{}」已有内置或本地较新版（v{}），无需重复导入。请从「切换场景包」选择；如需独立版本，请使用不同场景 ID。",
-                b.name, active
-            ));
-        }
+    if let Some(file) = find_scene_file(&m.id)
+        && let Some(current) = read_manifest_header(&file)
+        && current.id.eq_ignore_ascii_case(&m.id)
+        && current.version > m.version
+    {
+        return Err("本地已有较高版本，已保留原场景".into());
     }
     Ok(())
-}
-
-// Only an upgrade can shadow a built-in. A cheap header check may reject
-// obsolete files, but never authorizes loading one without full validation.
-fn upgrade(id: &str, version: u32) -> Option<(crate::pack::Manifest, Vec<u8>)> {
-    let file_path = find_scene_file(id)?;
-    let manifest = read_manifest_header(&file_path)?;
-    if manifest.version <= version {
-        return None;
-    }
-    package_entry(id).ok().filter(|(m, _)| m.version > version)
 }
 
 pub type CatalogFiles = Vec<(String, u64, Option<std::time::SystemTime>)>;
@@ -434,35 +457,13 @@ fn external_label(id: &str) -> String {
 }
 
 pub fn catalog(files: &CatalogFiles) -> Vec<(String, String)> {
-    let mut entries = Vec::new();
-    for b in &crate::pack::BUILTINS {
-        let label = match upgrade(b.id, b.version) {
-            Some((m, _)) => format!("{} · 内置 / 本地更新 v{}", b.name, m.version),
-            None => format!("{} · 内置 v{}", b.name, b.version),
-        };
-        entries.push((crate::pack::selection_id(b.id).to_owned(), label));
-    }
-    for (id, ..) in files {
-        if crate::pack::builtin(id).is_none() {
-            entries.push((id.clone(), external_label(id)));
-        }
-    }
-    entries
+    files
+        .iter()
+        .map(|(id, ..)| (id.clone(), external_label(id)))
+        .collect()
 }
-
 pub fn removable() -> Result<Vec<(String, String)>, String> {
-    Ok(catalog_files()?
-        .into_iter()
-        .filter_map(|(id, ..)| match crate::pack::builtin(&id) {
-            Some(b) => upgrade(b.id, b.version).map(|(m, _)| {
-                (
-                    b.id.to_owned(),
-                    format!("{} · 移除本地更新 v{}（保留内置）", b.name, m.version),
-                )
-            }),
-            None => Some((id.clone(), external_label(&id))),
-        })
-        .collect())
+    Ok(catalog(&catalog_files()?))
 }
 
 #[cfg(test)]
@@ -478,7 +479,7 @@ fn available() -> Result<Vec<(String, String)>, String> {
     Ok(catalog(&catalog_files()?))
 }
 
-fn save_to_path(target: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn save_to_path(target: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::*;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -509,6 +510,9 @@ pub fn save(file: &str, data: &[u8]) -> std::io::Result<()> {
     save_to_path(&path(file), data)
 }
 pub fn save_scene(id: &str, data: &[u8]) -> std::io::Result<()> {
+    if !valid_id(id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     save_to_path(&scene_path(id), data)?;
     let legacy = legacy_scene_path(id);
     if legacy.is_file() {
@@ -517,6 +521,9 @@ pub fn save_scene(id: &str, data: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 pub fn remove_scene(id: &str) -> std::io::Result<()> {
+    if !valid_id(id) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
     let mut removed = false;
     let mut last_err = None;
     let primary_dir = scenes_dir();
@@ -601,7 +608,7 @@ fn recover_workshop_transaction() -> Result<(), String> {
     let tx: WorkshopTransaction =
         serde_json::from_slice(&fs::read(&journal).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-    if !valid_id(&tx.id) || crate::pack::builtin(&tx.id).is_some() {
+    if !valid_id(&tx.id) {
         return Err("工坊事务 ID 无效".into());
     }
     let settings = workshop_file_revision(&path("settings.json"));
@@ -645,7 +652,7 @@ pub fn commit_workshop_package(
     next: &Config,
     expected: Option<(usize, u32)>,
 ) -> Result<(), String> {
-    if !valid_id(id) || crate::pack::builtin(id).is_some() || crate::pack::parse(data)?.0.id != id {
+    if !valid_id(id) || crate::pack::parse(data)?.0.id != id {
         return Err("工坊作品 ID 无效".into());
     }
     recover_workshop_transaction()?;
@@ -719,13 +726,22 @@ impl Config {
             WallpaperPreferences {
                 no_tint: scene.custom_no_tint,
                 sky: scene.custom_sky,
+                glass_drops: scene.glass_drops,
             },
         );
     }
 
     pub fn store(&self) -> Result<(), String> {
+        if self.read_error {
+            return Err("配置读取失败，已保护原文件".into());
+        }
+        if self.rollback_pending {
+            return Err("正在确认升级，请稍后重试".into());
+        }
         let data = serde_json::to_vec(self).map_err(|e| e.to_string())?;
-        save("settings.json", &data).map_err(|e| e.to_string())
+        save("settings.json", &data).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(path("legacy-mountain"));
+        Ok(())
     }
 
     pub fn forget_package(&mut self, id: &str) {
@@ -733,12 +749,23 @@ impl Config {
             .retain(|owned| !owned.eq_ignore_ascii_case(id));
         self.workshop_preferences
             .retain(|owned, _| !owned.eq_ignore_ascii_case(id));
-        for scene in std::iter::once(&mut self.common)
-            .chain(self.screens.values_mut())
-            .chain(&mut self.favorites)
+        if id.eq_ignore_ascii_case("mountain") {
+            self.mountain_pending = false
+        }
+        for (key, scene) in std::iter::once(("", &mut self.common))
+            .chain(self.screens.iter_mut().map(|(k, s)| (k.as_str(), s)))
+            .chain(self.favorites.iter_mut().map(|s| ("", s)))
         {
             if scene.package.eq_ignore_ascii_case(id) {
-                scene.package.clear();
+                let prefs = self
+                    .system_preferences
+                    .get(key)
+                    .copied()
+                    .unwrap_or_default();
+                scene.package = crate::pack::SYSTEM.into();
+                scene.custom_no_tint = prefs.no_tint;
+                scene.custom_sky = prefs.sky;
+                scene.glass_drops = prefs.glass_drops;
                 scene.frozen_water = false;
             }
         }
@@ -760,14 +787,91 @@ impl Config {
         Scene::preset(16).kind
     }
 
-    pub fn load() -> Self {
-        if let Err(e) = recover_workshop_transaction() {
-            eprintln!("工坊事务恢复：{e}");
+    pub fn system_effects(&self, id: &str) -> WallpaperPreferences {
+        self.system_preferences
+            .get(if self.independent { id } else { "" })
+            .copied()
+            .unwrap_or_default()
+    }
+    pub fn remember_system(&mut self, id: &str) {
+        let scene = self.scene(id);
+        if scene.package == crate::pack::SYSTEM {
+            self.system_preferences.insert(
+                if self.independent {
+                    id.into()
+                } else {
+                    String::new()
+                },
+                WallpaperPreferences {
+                    no_tint: scene.custom_no_tint,
+                    sky: scene.custom_sky,
+                    glass_drops: scene.glass_drops,
+                },
+            );
         }
-        let mut cfg: Self = fs::read(path("settings.json"))
-            .ok()
-            .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default();
+    }
+    pub fn references_mountain(&self) -> bool {
+        std::iter::once(&self.common)
+            .chain(self.screens.values())
+            .chain(&self.favorites)
+            .any(|x| x.package.eq_ignore_ascii_case("mountain"))
+    }
+    pub fn fresh() -> Self {
+        Self {
+            common: Scene {
+                package: crate::pack::SYSTEM.into(),
+                ..Default::default()
+            },
+            disable_accent_sync: true,
+            fps: 60,
+            scale: 100,
+            ..Default::default()
+        }
+    }
+    pub fn parse_settings(data: &[u8]) -> Result<Self, String> {
+        let json: serde_json::Value = serde_json::from_slice(data).map_err(|e| e.to_string())?;
+        let old = !json
+            .as_object()
+            .ok_or("配置格式错误")?
+            .contains_key("onboarding_complete");
+        let mut cfg: Self = serde_json::from_value(json).map_err(|e| e.to_string())?;
+        if old {
+            for scene in std::iter::once(&mut cfg.common)
+                .chain(cfg.screens.values_mut())
+                .chain(&mut cfg.favorites)
+            {
+                if scene.package.is_empty() || scene.package.eq_ignore_ascii_case("mountain") {
+                    scene.package = "mountain".into();
+                }
+            }
+            cfg.mountain_pending = cfg.references_mountain();
+            cfg.needs_save = true;
+        }
+        Ok(cfg)
+    }
+    pub fn load() -> Self {
+        Self::load_upgrade(None)
+    }
+    pub fn load_upgrade(backup: Option<&std::path::Path>) -> Self {
+        let loaded =
+            recover_workshop_transaction().and_then(|_| match fs::read(path("settings.json")) {
+                Ok(data) => Self::parse_settings(&data),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if path("legacy-mountain").is_file()
+                        || backup.is_some_and(crate::migration::known_upgrade)
+                    {
+                        Self::parse_settings(b"{}")
+                    } else {
+                        Ok(Self::fresh())
+                    }
+                }
+                Err(e) => Err(e.to_string()),
+            });
+        let mut cfg = loaded.unwrap_or_else(|_| Self {
+            read_error: true,
+            onboarding_complete: true,
+            ..Self::fresh()
+        });
         if ![15, 30, 60, 90, 120].contains(&cfg.fps) {
             cfg.fps = 60
         }
@@ -1675,9 +1779,9 @@ fn remove_package_preserves_settings() {
         },
     );
     cfg.forget_package("test");
-    assert!(cfg.common.package.is_empty());
-    assert!(cfg.screens["left"].package.is_empty());
-    assert!(cfg.favorites[0].package.is_empty());
+    assert_eq!(cfg.common.package, crate::pack::SYSTEM);
+    assert_eq!(cfg.screens["left"].package, crate::pack::SYSTEM);
+    assert_eq!(cfg.favorites[0].package, crate::pack::SYSTEM);
     assert_eq!(cfg.favorites[0].kind, 8);
     assert_eq!(cfg.screens["right"].package, "other");
 }
@@ -1949,26 +2053,14 @@ fn builtins_storage_upgrade_and_catalog() {
     assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
     assert!(std::path::PathBuf::from(root).ends_with("builtins-storage-sandbox"));
     assert!(installed().unwrap().is_empty());
-    let names = available().unwrap();
-    assert_eq!(
-        names.iter().map(|v| v.0.as_str()).collect::<Vec<_>>(),
-        ["", "lighthouse-coast", "alpine-meadow"]
-    );
-    assert!(removable().unwrap().is_empty());
-    for b in &crate::pack::BUILTINS {
-        assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
-        let (m, _) = crate::pack::parse(b.bytes).unwrap();
-        assert!(validate_import(&m).is_err());
-    }
+    assert!(available().unwrap().is_empty());
+    assert!(package(crate::pack::SYSTEM).is_err());
     for b in &crate::pack::BUILTINS {
         let file = format!("scene-{}.atmos", b.id);
         save(&file, b.bytes).unwrap();
         assert_eq!(available().unwrap().len(), crate::pack::BUILTINS.len());
-        assert!(removable().unwrap().is_empty());
-        assert!(matches!(
-            package(b.id).unwrap(),
-            std::borrow::Cow::Borrowed(_)
-        ));
+        assert_eq!(removable().unwrap().len(), 1);
+        assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
         // Real compatible update from identical authored layers, only manifest version differs.
         let tail = b.bytes[4..].iter().position(|&x| x == 10).unwrap() + 4;
         let mut m: serde_json::Value = serde_json::from_slice(&b.bytes[4..tail]).unwrap();
@@ -1986,19 +2078,15 @@ fn builtins_storage_upgrade_and_catalog() {
         assert_eq!(removable().unwrap().len(), 1);
         assert_eq!(removable().unwrap()[0].0, b.id);
         assert!(validate_import(&crate::pack::parse(b.bytes).unwrap().0).is_err());
-        // A damaged copy never masks the built-in.
         save(&file, b"corrupt").unwrap();
-        assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
-        assert_eq!(available().unwrap().len(), crate::pack::BUILTINS.len());
-        assert!(removable().unwrap().is_empty());
+        assert!(package(b.id).is_err());
         std::fs::remove_file(path(&file)).unwrap();
-        assert_eq!(package(b.id).unwrap().as_ref(), b.bytes);
-        assert!(removable().unwrap().is_empty());
+        assert!(package(b.id).is_err());
     }
 }
 #[test]
 #[ignore = "Actual old external meadow package + isolated LOCALAPPDATA"]
-fn old_meadow_override_becomes_embedded_without_settings_loss() {
+fn old_meadow_stays_local_without_settings_loss() {
     let root = std::env::var_os("ATMOSPHERE_QA_BUILTINS_ROOT").expect("isolated root");
     assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
     assert!(std::path::PathBuf::from(root).ends_with("meadow-upgrade-sandbox"));
@@ -2032,20 +2120,16 @@ fn old_meadow_override_becomes_embedded_without_settings_loss() {
     assert!(loaded.common == old_cfg.common);
     assert!(loaded.favorites == old_cfg.favorites);
     assert_eq!((loaded.fps, loaded.scale), (30, 75));
-    assert_eq!(
-        package("alpine-meadow").unwrap().as_ref(),
-        crate::pack::ALPINE_MEADOW
-    );
-    assert_eq!(available().unwrap().len(), 3);
-    assert!(removable().unwrap().is_empty());
-    assert!(validate_import(&m).is_err());
+    assert_eq!(package("alpine-meadow").unwrap().as_ref(), old.as_slice());
+    assert_eq!(available().unwrap().len(), 1);
+    assert_eq!(removable().unwrap().len(), 1);
     assert_eq!(std::fs::read(path("settings.json")).unwrap(), bytes);
     assert_eq!(
         std::fs::read(path("scene-alpine-meadow.atmos")).unwrap(),
         old
     );
     println!(
-        "actual old meadow v1 + configuration: one embedded v3, no mutation, stable selected ID/favorites"
+        "actual old meadow v1 + configuration: local package, no mutation, stable selected ID/favorites"
     );
 }
 
@@ -2309,6 +2393,7 @@ mod format7_season_tests {
             WallpaperPreferences {
                 no_tint: true,
                 sky: true,
+                ..Default::default()
             },
         );
         let mut cfg: Config = serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).unwrap();
@@ -2387,4 +2472,66 @@ mod workshop_transaction_tests {
         assert!(!path("workshop-transaction.json").exists());
         eprintln!("V7_WORKSHOP_TRANSACTION_PASS old_rollback=true committed_cleanup=true");
     }
+}
+
+#[test]
+fn sources_migrate_once_and_preserve_user_choices() {
+    let old=Config::parse_settings(br#"{"common":{},"screens":{"offline":{"package":"MoUnTaIn"},"right":{"package":"Other"}},"favorites":[{"package":""}],"weather_manual":true}"#).unwrap();
+    assert!(
+        old.onboarding_complete
+            && old.mountain_pending
+            && old.weather_manual
+            && !old.disable_accent_sync
+    );
+    assert_eq!(old.common.package, "mountain");
+    assert_eq!(old.screens["offline"].package, "mountain");
+    assert_eq!(old.screens["right"].package, "Other");
+    assert_eq!(old.favorites[0].package, "mountain");
+    let bytes = serde_json::to_vec(&old).unwrap();
+    assert_eq!(
+        serde_json::to_vec(&Config::parse_settings(&bytes).unwrap()).unwrap(),
+        bytes
+    );
+    let fresh = Config::fresh();
+    assert!(!fresh.onboarding_complete && fresh.disable_accent_sync && !fresh.mountain_pending);
+    assert_eq!(fresh.common.package, crate::pack::SYSTEM);
+    assert!(
+        Config {
+            read_error: true,
+            ..fresh
+        }
+        .store()
+        .is_err()
+    );
+    assert!(Config::parse_settings(b"[]").is_err());
+}
+
+#[test]
+fn glass_drops_override_precedence_and_fallback() {
+    use crate::pack::GlassDropsMode;
+    // Auto follows scene declaration; Mask falls back to Fullscreen when no mask exists.
+    assert_eq!(
+        effective_glass_drops(GlassDropsOverride::Auto, GlassDropsMode::Off, false),
+        GlassDropsMode::Off
+    );
+    assert_eq!(
+        effective_glass_drops(GlassDropsOverride::Auto, GlassDropsMode::Mask, true),
+        GlassDropsMode::Mask
+    );
+    assert_eq!(
+        effective_glass_drops(GlassDropsOverride::Mask, GlassDropsMode::Fullscreen, false),
+        GlassDropsMode::Fullscreen
+    );
+    // Explicit user override beats scene declaration.
+    assert_eq!(
+        effective_glass_drops(GlassDropsOverride::Fullscreen, GlassDropsMode::Off, true),
+        GlassDropsMode::Fullscreen
+    );
+    assert_eq!(
+        effective_glass_drops(GlassDropsOverride::Off, GlassDropsMode::Mask, true),
+        GlassDropsMode::Off
+    );
+    // Legacy settings without glass_drops default cleanly to Auto.
+    let s: Scene = serde_json::from_str("{}").unwrap();
+    assert_eq!(s.glass_drops, GlassDropsOverride::Auto);
 }

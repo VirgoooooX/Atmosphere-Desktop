@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Button,
   FluentProvider,
+  Switch,
   Menu,
   MenuDivider,
   MenuItem,
@@ -27,10 +28,11 @@ import {
 } from '@fluentui/react-icons';
 import brandMark from './assets/brand-mark.svg';
 import { DEV_MOCK_STATE, coverUrl, isWebViewHost, postAction, subscribeState } from './bridge';
-import { MainTab, UiState, WorkspaceTab, seasonTitle, weatherTitle } from './types';
+import { FloatingScroll } from './components/FloatingScroll';
+import { CityInfo, MainTab, UiState, WorkspaceTab, seasonTitle, weatherTitle } from './types';
 import { WallpaperStudio } from './components/WallpaperStudio';
 import { WorkshopPage } from './components/WorkshopPage';
-import { WeatherPage } from './components/WeatherPage';
+import { CitySearch, WeatherPage } from './components/WeatherPage';
 import { SettingsPage } from './components/SettingsPage';
 
 const win11Theme: Theme = {
@@ -54,6 +56,20 @@ export const App: React.FC = () => {
   const [hasRealState, setHasRealState] = useState<boolean>(() => !isWebViewHost());
   const [tab, setTab] = useState<MainTab>('wallpaper');
   const [workspaceTab, setWorkspaceTab] = useState<WorkspaceTab>('library');
+  const [effects, setEffects] = useState(false);
+  const explore = useRef(false);
+  const setup = Boolean(state.onboarding || state.settingsError);
+  const activeScreen = state.screens[state.activeMonitorIndex] ?? state.screens[0];
+  useEffect(() => {
+    setEffects(false);
+    explore.current = false;
+  }, [state.resumeSeq]);
+  useEffect(() => {
+    if (!setup && explore.current) {
+      explore.current = false;
+      requestAnimationFrame(() => document.querySelector<HTMLElement>('[data-scene="mountain"]')?.focus());
+    }
+  }, [setup]);
   const [fullscreen, setFullscreen] = useState(false);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [toastText, setToastText] = useState('');
@@ -102,7 +118,7 @@ export const App: React.FC = () => {
   const reportPreviewSlot = useCallback(() => {
     if (!hasRealState) return;
     const hasStage = tab === 'wallpaper' || (tab === 'workshop' && Boolean(state.workshop));
-    const visible = fullscreen || (hasStage && !dialogOpen);
+    const visible = setup ? effects && !state.settingsError : fullscreen || (hasStage && !dialogOpen);
     const el = fullscreen ? fsSlotRef.current : previewSlotRef.current;
     if (!visible || !el) {
       postAction('previewSlot', { visible: false, x: 0, y: 0, w: 0, h: 0, radius: 0 });
@@ -110,27 +126,28 @@ export const App: React.FC = () => {
     }
     const r = el.getBoundingClientRect();
     const dpr = window.devicePixelRatio || 1;
-    const w = Math.max(0, Math.round(r.width * dpr));
-    const h = Math.max(0, Math.round(r.height * dpr));
+    const aspect = activeScreen ? activeScreen.w / activeScreen.h : r.width / r.height;
+    const w = Math.round(Math.min(r.width, r.height * aspect) * dpr);
+    const h = Math.round(Math.min(r.height, r.width / aspect) * dpr);
     if (w < 8 || h < 8) {
       postAction('previewSlot', { visible: false, x: 0, y: 0, w: 0, h: 0, radius: 0 });
       return;
     }
     postAction('previewSlot', {
       visible: true,
-      x: Math.round(r.left * dpr),
-      y: Math.round(r.top * dpr),
+      x: Math.round((r.left + r.width / 2) * dpr - w / 2),
+      y: Math.round((r.top + r.height / 2) * dpr - h / 2),
       w,
       h,
       radius: fullscreen ? 0 : Math.round(4 * dpr),
     });
-  }, [hasRealState, tab, fullscreen, dialogOpen, Boolean(state.workshop)]);
+  }, [hasRealState, tab, fullscreen, dialogOpen, Boolean(state.workshop), setup, effects, activeScreen?.w, activeScreen?.h, state.activeMonitorIndex]);
 
   // Atomic cold-start reveal: while parent HWND is DWM-cloaked with WS_VISIBLE=1,
   // wait for 2 real rAF compositor commits after real state renders before uncloaking.
   useEffect(() => {
     if (!hasRealState || sentFirstPaintRef.current) return;
-    sentFirstPaintRef.current = true;
+
     reportPreviewSlot();
     let raf1 = 0;
     let raf2 = 0;
@@ -138,6 +155,7 @@ export const App: React.FC = () => {
       reportPreviewSlot();
       raf2 = requestAnimationFrame(() => {
         reportPreviewSlot();
+        sentFirstPaintRef.current = true;
         postAction('firstPaint');
       });
     });
@@ -163,6 +181,7 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (setup) { if (e.key === 'Escape') postAction('windowClose'); return; }
       if (e.key === 'Escape') {
         if (fullscreen) {
           setFullscreen(false);
@@ -182,11 +201,10 @@ export const App: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [fullscreen, state.hasCandidate]);
+  }, [fullscreen, state.hasCandidate, setup]);
 
-  const activeScreen = state.screens[state.activeMonitorIndex] ?? state.screens[0];
   const liveMeta = state.library.find((x) => x.id === state.livePackage);
-  const liveName = liveMeta?.name ?? (state.livePackage || '山谷林海');
+  const liveName = liveMeta?.name ?? state.livePackage;
 
   const dotClass = state.paused ? 'is-muted' : state.hasCandidate ? 'is-caution' : '';
 
@@ -233,7 +251,7 @@ export const App: React.FC = () => {
               <span className="app-identity-name">Atmosphere</span>
             </div>
 
-            <TabList
+            {!setup && <TabList
               selectedValue={tab}
               onTabSelect={(_, data) => {
                 setToastVisible(false);
@@ -252,13 +270,13 @@ export const App: React.FC = () => {
               <Tab value="settings" icon={<Settings20Regular />}>
                 设置
               </Tab>
-            </TabList>
+            </TabList>}
           </div>
 
           <div className="titlebar-drag-fill" />
 
           <div className="titlebar-right">
-            <div className="titlebar-tools">
+            <div className="titlebar-tools" style={setup ? {display:"none"} : undefined}>
               <Menu positioning="below-end">
                 <MenuTrigger disableButtonEnhancement>
                   <Button
@@ -363,9 +381,11 @@ export const App: React.FC = () => {
 
         {/* ==================== Main Content Area ==================== */}
         <main className="app-body">
+          {setup ? <Setup key={state.resumeSeq} state={state} effects={effects} onEffects={setEffects} preview={previewSlotRef} onExplore={() => { explore.current = true; setTab('wallpaper'); setWorkspaceTab('library'); }} /> : <>
           {tab === 'wallpaper' && (
             <WallpaperStudio
               state={state}
+              onWeather={() => setTab('weather')}
               workspaceTab={workspaceTab}
               onWorkspaceTab={setWorkspaceTab}
               previewSlotRef={previewSlotRef}
@@ -430,16 +450,17 @@ export const App: React.FC = () => {
               </div>
             </div>
           )}
+          </>}
         </main>
 
         {/* Fullscreen Live Preview Overlay */}
         {fullscreen && (
           <div className="fs-overlay">
             <div ref={fsSlotRef} className="fs-slot">
-              {coverUrl(state.scene.package, state.coverRev) && (
+              {coverUrl(state.scene.package, state.coverRev, activeScreen?.systemVersion) && (
                 <img
                   className="preview-fallback-img"
-                  src={coverUrl(state.scene.package, state.coverRev)}
+                  src={coverUrl(state.scene.package, state.coverRev, activeScreen?.systemVersion)}
                   alt={state.packageName}
                 />
               )}
@@ -479,3 +500,78 @@ export const App: React.FC = () => {
     </FluentProvider>
   );
 };
+
+const recommended = { tint: true, sky: false, icons: true, taskbar: true };
+
+function Setup({ state, effects, onEffects, preview, onExplore }: {
+  state: UiState;
+  effects: boolean;
+  onEffects: (value: boolean) => void;
+  preview: React.RefObject<HTMLDivElement | null>;
+  onExplore: () => void;
+}) {
+  const [draft, setDraft] = useState(recommended);
+  const [city, setCity] = useState<CityInfo | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const screen = state.screens[state.activeMonitorIndex];
+  const src = coverUrl('@system', state.coverRev, screen?.systemVersion);
+  const image = src && <img className="preview-fallback-img" src={src} alt="当前 Windows 壁纸" />;
+  const error = screen?.systemError && <div role="status">暂时无法读取系统壁纸 <Button size="small" onClick={() => postAction('retrySource')}>重试</Button></div>;
+  const finish = (defaults = false) => postAction('completeOnboarding', { ...(defaults ? recommended : draft), city: defaults ? null : city });
+  if (state.settingsError) return <section className="welcome">
+    <h1>暂时无法读取设置</h1>
+    <p>已保留原文件，暂时跟随系统壁纸。恢复默认设置会覆盖原配置。</p>
+    <div><Button appearance="primary" onClick={() => postAction('recoverSettings', { reset: false })}>重试读取</Button>
+    <Button onClick={() => confirm ? postAction('recoverSettings', { reset: true }) : setConfirm(true)}>{confirm ? '确认覆盖原配置' : '恢复默认设置'}</Button></div>
+  </section>;
+  if (!effects) return <section className="welcome" role="dialog" aria-labelledby="welcome-title">
+    <h1 id="welcome-title">欢迎使用 Atmosphere</h1>
+    <p>让桌面跟着时间与天气变化</p>
+    <div className="welcome-grid">
+      <article className="f-card">
+        <h2>使用我的壁纸 <small>推荐</small></h2>
+        <div className="welcome-image">{image}</div>
+        {error || <p>保留当前壁纸，在 Windows 换图时自动跟随。</p>}
+        <Button appearance="primary" onClick={() => { onEffects(true); postAction('previewOnboarding', draft); }}>设置效果</Button>
+      </article>
+      <article className="f-card">
+        <h2>探索官方场景</h2>
+        <div className="welcome-image collage">{state.library.filter(x => x.official).slice(0,4).map(x =>
+          <img key={x.id} src={coverUrl(x.id, state.coverRev) || undefined} alt={x.name} />)}</div>
+        <p>按需下载，预览后再应用。</p>
+        <Button onClick={() => { onExplore(); finish(true); }}>浏览场景</Button>
+      </article>
+    </div>
+    <Button appearance="transparent" onClick={() => finish(true)}>使用推荐设置直接开始</Button>
+  </section>;
+  const toggle = (key: keyof typeof draft, label: string) => <Switch label={label} checked={draft[key]} onChange={(_, data) => {
+    const next = { ...draft, [key]: data.checked };
+    setDraft(next);
+    if (key === 'sky' || key === 'tint') postAction('previewOnboarding', next);
+  }} />;
+  return <section className="setup-effects">
+    <header><h1>设置你的桌面氛围</h1><span>第 2 步，共 2 步</span></header>
+    <div className="setup-columns">
+      <article className="f-card setup-monitor">
+        <strong>显示器 {state.activeMonitorIndex + 1} · 预览</strong>
+        <div ref={preview} className="welcome-image">{image}</div>
+        {error || <span className="f-caption">桌面互动应用后在真实桌面可见。</span>}
+      </article>
+      <FloatingScroll className="f-card">
+        <div className="setup-options">
+          <strong>壁纸效果</strong>
+          {toggle('tint', '原图光影调色')}
+          {toggle('sky', '天空与云层特效')}
+          <span className="f-caption">天空特效覆盖画面上部，适合天空开阔的图片。</span>
+          <strong>桌面互动 · 所有显示器</strong>
+          {toggle('icons', '桌面图标天气')}
+          {toggle('taskbar', '任务栏天气融合')}
+          <strong>天气位置 · 选填</strong>
+          <CitySearch state={state} onSelect={i => setCity(state.cityResults[i])} />
+          {city ? <Button appearance="transparent" onClick={() => setCity(null)}>{city.name} · 清除</Button> : <span className="f-caption">{state.netStatus || '可跳过，先使用离线模拟。'}</span>}
+        </div>
+      </FloatingScroll>
+    </div>
+    <footer><Button onClick={() => onEffects(false)}>上一步</Button><Button appearance="primary" onClick={() => finish()}>完成并开始</Button></footer>
+  </section>;
+}

@@ -28,6 +28,9 @@ const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
 #[derive(Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScreenStateJson {
+    system_version: u64,
+    system_error: bool,
+    fallback: bool,
     id: String,
     name: String,
     package_id: String,
@@ -90,6 +93,7 @@ struct SceneJson {
     frozen_water: bool,
     custom_tint: bool,
     custom_sky: bool,
+    glass_drops: GlassDropsOverride,
     modified: bool,
 }
 
@@ -110,6 +114,7 @@ impl From<&Scene> for SceneJson {
             frozen_water: s.frozen_water,
             custom_tint: !s.custom_no_tint,
             custom_sky: s.custom_sky,
+            glass_drops: s.glass_drops,
             modified: s.modified(),
         }
     }
@@ -161,10 +166,16 @@ struct WorkshopJson {
     fallbacks: Vec<WorkshopFallbackJson>,
     fallback_description: String,
     apply_trial: bool,
+    effects: pack::SceneEffects,
 }
 #[derive(Clone, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct UiStateJson {
+    onboarding: bool,
+    settings_error: bool,
+    mountain_pending: bool,
+    recovery_error: String,
+    fallback_location: Option<City>,
     version: String,
     scenes_dir: String,
     window_maximized: bool,
@@ -190,6 +201,9 @@ struct UiStateJson {
     frozen_water: bool,
     is_custom_image: bool,
     custom_sky_available: bool,
+    scene_effects: pack::SceneEffects,
+    scene_has_weather_mask: bool,
+    scene_has_glass_mask: bool,
     workshop: Option<WorkshopJson>,
     weather_tag: String,
     net_status: String,
@@ -215,6 +229,24 @@ struct UiStateJson {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum WebAction {
+    PreviewOnboarding {
+        tint: bool,
+        sky: bool,
+    },
+    CompleteOnboarding {
+        tint: bool,
+        sky: bool,
+        icons: bool,
+        taskbar: bool,
+        city: Option<City>,
+    },
+    RecoverSettings {
+        reset: bool,
+    },
+    RetrySource,
+    SetFallback {
+        index: usize,
+    },
     Ready,
     FirstPaint,
     WindowDrag,
@@ -265,12 +297,16 @@ enum WebAction {
         name: String,
         discrete: bool,
         schedule: [u32; 4],
+        #[serde(default)]
+        effects: Option<pack::SceneEffects>,
     },
     SetCustomEffects {
         #[serde(default, rename = "customTint")]
         custom_tint: Option<bool>,
         #[serde(default, rename = "customSky")]
         custom_sky: Option<bool>,
+        #[serde(default, rename = "glassDrops")]
+        glass_drops: Option<GlassDropsOverride>,
     },
     RemoveWallpaper {
         id: String,
@@ -695,6 +731,7 @@ fn workshop_apply_scene(live: &Scene, trial: &Scene, apply_trial: bool) -> Scene
     next.package = trial.package.clone();
     next.custom_no_tint = trial.custom_no_tint;
     next.custom_sky = trial.custom_sky;
+    next.glass_drops = trial.glass_drops;
     next.frozen_water = false;
     next
 }
@@ -904,7 +941,7 @@ pub struct Panel {
     pub index: usize,
     pub preview: Option<gpu::Renderer>,
     pub candidate: Option<Draft>,
-    worker: loader::Worker,
+    pub worker: loader::Worker,
     pending_load: Option<ActiveLoad>,
     photo_load: Option<(
         String,
@@ -926,6 +963,11 @@ pub struct Panel {
     official_catalog: Vec<crate::catalog::OfficialScene>,
     catalog_sync: crate::catalog::CatalogSync,
     downloader: crate::catalog::SceneDownloader,
+    pub onboarding_preview: Option<(bool, bool)>,
+    recovery_attempted: bool,
+    restoring: bool,
+    recovery_error: String,
+    download_target: Option<String>,
     cover_prefetch: Option<std::sync::mpsc::Receiver<()>>,
     cover_rev: u64,
     pub sim: Simulation,
@@ -1035,6 +1077,11 @@ impl Panel {
             official_catalog: crate::catalog::initial_catalog(),
             catalog_sync: crate::catalog::CatalogSync::new(),
             downloader: crate::catalog::SceneDownloader::new(),
+            onboarding_preview: None,
+            recovery_attempted: false,
+            restoring: false,
+            recovery_error: String::new(),
+            download_target: None,
             cover_prefetch: None,
             cover_rev: 1,
             sim: Simulation::default(),
@@ -1391,11 +1438,16 @@ impl Panel {
         let supports_frozen = layers.is_some_and(|l| l.supports_frozen);
         let frozen_water = layers.is_some_and(|l| l.frozen_water);
         let is_custom_image = layers.is_some_and(|l| l.rules.modern);
-        let custom_sky_available =
-            layers.is_some_and(|l| l.rules.modern && l.available_layers() & (1 << pack::SKY) == 0);
+        let custom_sky_available = sc.package == pack::SYSTEM
+            || layers.is_some_and(|l| l.single_image) && !list[idx].wallpaper.fallback;
+        let scene_effects = layers.map_or_else(pack::SceneEffects::default, |l| l.effects);
+        let scene_has_weather_mask =
+            layers.is_some_and(|l| l.available_layers() & (1 << pack::WEATHER) != 0);
+        let scene_has_glass_mask =
+            layers.is_some_and(|l| l.available_layers() & (1 << pack::GLASS) != 0);
         let declared_location = location.is_some();
 
-        let weather_tag = if sc.mode == 2 || sc.kind != 0 && sc.mode != 3 {
+        let weather_tag = if sc.mode == 2 || sc.weather_override || sc.kind != 0 && sc.mode != 3 {
             "固定天气"
         } else if sc.mode == 3 || sc.mode == 1 {
             "随机天气"
@@ -1449,6 +1501,11 @@ impl Panel {
             .collect();
 
         let snapshot = UiStateJson {
+            onboarding: !cfg.onboarding_complete,
+            settings_error: cfg.read_error,
+            mountain_pending: cfg.mountain_pending,
+            recovery_error: self.recovery_error.clone(),
+            fallback_location: cfg.city.clone(),
             version: env!("CARGO_PKG_VERSION").to_owned(),
             scenes_dir: scenes_dir().display().to_string(),
             window_maximized: IsZoomed(self.h) != 0,
@@ -1456,6 +1513,9 @@ impl Panel {
             screens: list
                 .iter()
                 .map(|s| ScreenStateJson {
+                    system_version: s.wallpaper.version,
+                    system_error: s.wallpaper.failed,
+                    fallback: s.wallpaper.fallback,
                     id: s.mon.id.clone(),
                     name: s.gpu.layers.name.clone(),
                     package_id: cfg.scene(&s.mon.id).package.clone(),
@@ -1488,6 +1548,9 @@ impl Panel {
             frozen_water,
             is_custom_image,
             custom_sky_available,
+            scene_effects,
+            scene_has_weather_mask,
+            scene_has_glass_mask,
             workshop: self.workshop_json.clone().map(|mut workshop| {
                 workshop.fallback_description = if sc.custom_no_tint {
                     "保持当前底图".into()
@@ -1557,8 +1620,37 @@ impl Panel {
         self.state_dirty = true;
     }
 
+    pub unsafe fn system_updated(&mut self, screen: &Screen) {
+        if self
+            .candidate
+            .as_ref()
+            .is_some_and(|d| d.scene.package == pack::SYSTEM)
+        {
+            self.prepared_preview = screen.wallpaper.cached.clone();
+        } else if self.candidate.is_some() || screen.gpu.layers.scene_id != pack::SYSTEM {
+            return;
+        }
+        if screen.wallpaper.cached.is_none() {
+            self.preview = None;
+            self.preview_pending = true;
+            self.sync_preview_window();
+        } else if let Some(preview) = &mut self.preview {
+            if let Some((layers, _)) = &screen.wallpaper.cached {
+                preview.layers = layers.clone()
+            }
+        } else {
+            self.preview_pending = true
+        }
+        self.invalidate();
+    }
     pub unsafe fn prepare_preview(&mut self, screen: &Screen) -> Result<(), String> {
-        if !screen.gpu.scene_resident() && self.prepared_preview.is_none() {
+        if (!screen.gpu.scene_resident()
+            || self
+                .candidate
+                .as_ref()
+                .is_some_and(|d| d.scene.package == pack::SYSTEM))
+            && self.prepared_preview.is_none()
+        {
             return Ok(());
         }
         if !std::mem::take(&mut self.preview_pending) {
@@ -1606,8 +1698,7 @@ impl Panel {
                 .next()
                 .unwrap_or(&label)
                 .replace("&&", "&");
-            let builtin_entry = pack::builtin(&id);
-            let removable = builtin_entry.is_none() || label.contains("本地更新");
+            let removable = true;
             let official = self
                 .official_catalog
                 .iter()
@@ -1623,19 +1714,13 @@ impl Panel {
                 .map(|o| o.description.clone())
                 .filter(|d| !d.is_empty())
                 .unwrap_or_else(|| {
-                    if builtin_entry.is_some() {
-                        "云海群山与松林，经典离线内置全景".into()
-                    } else if custom_image {
+                    if custom_image {
                         "自定义单图壁纸 · 叠加实时天气粒子与桌面交互".into()
                     } else {
                         "本地 .atmos 动态壁纸包".into()
                     }
                 });
-            let installed_version = local_manifest
-                .as_ref()
-                .map(|m| m.version)
-                .or_else(|| builtin_entry.map(|b| b.version))
-                .unwrap_or(0);
+            let installed_version = local_manifest.as_ref().map(|m| m.version).unwrap_or(0);
             let latest_version = official
                 .as_ref()
                 .map(|o| o.version)
@@ -1664,7 +1749,7 @@ impl Panel {
                 size,
                 removable,
                 installed: true,
-                builtin: builtin_entry.is_some(),
+                builtin: false,
                 official,
             });
         }
@@ -1691,6 +1776,29 @@ impl Panel {
             });
         }
 
+        library.sort_by_key(|w| {
+            self.official_catalog
+                .iter()
+                .position(|e| pack::same_scene(&e.id, &w.id))
+                .unwrap_or(usize::MAX)
+        });
+        library.insert(
+            0,
+            Wallpaper {
+                id: pack::SYSTEM.into(),
+                name: "跟随系统壁纸".into(),
+                description: "在 Windows 更换图片时自动跟随".into(),
+                version: 0,
+                latest_version: 0,
+                update_available: false,
+                custom_image: false,
+                size: 0,
+                removable: false,
+                installed: true,
+                builtin: false,
+                official: None,
+            },
+        );
         let (send, recv) = std::sync::mpsc::channel();
         self.cover_prefetch = Some(recv);
         let ids = library.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
@@ -1838,6 +1946,20 @@ impl Panel {
         import: Option<Vec<u8>>,
     ) -> Result<(), String> {
         self.cancel_draft();
+        self.download_target = None;
+        if scene.package == pack::SYSTEM {
+            self.prepared_preview = screen.wallpaper.cached.clone();
+            self.candidate = Some(Draft {
+                scene,
+                effects_edited: false,
+                screen: screen.mon.id.clone(),
+                device: screen.gpu.device_key(),
+                name: "跟随系统壁纸".into(),
+                import: None,
+            });
+            self.refresh(screen);
+            return Ok(());
+        }
         let imported = import.map(std::sync::Arc::<[u8]>::from);
         let name = if let Some(data) = &imported {
             pack::parse(data)?.0.name
@@ -1846,7 +1968,6 @@ impl Panel {
                 .iter()
                 .find(|x| pack::same_scene(&x.id, &scene.package))
                 .map(|x| x.name.clone())
-                .or_else(|| pack::builtin(&scene.package).map(|b| b.name.to_owned()))
                 .unwrap_or_else(|| scene.package.clone())
         };
         let fixed_ice = scene.mode == 2 && scene.season == 4 && scene.frozen_water;
@@ -1898,6 +2019,41 @@ impl Panel {
         self.catalog_sync.busy() || self.downloader.active_id().is_some()
     }
 
+    pub fn recover_mountain(&mut self, cfg: &mut Config, list: &[Screen]) {
+        if !cfg.mountain_pending || cfg.rollback_pending || cfg.read_error {
+            return;
+        }
+        if !cfg.references_mountain() {
+            cfg.mountain_pending = false;
+            cfg.needs_save = true;
+            return;
+        }
+        let active = list
+            .iter()
+            .any(|s| cfg.scene(&s.mon.id).package == "mountain");
+        if !active || self.recovery_attempted || self.downloader.active_id().is_some() {
+            return;
+        }
+        if let Some(scene) = self
+            .official_catalog
+            .iter()
+            .find(|s| s.id == "mountain")
+            .cloned()
+        {
+            self.recovery_attempted = true;
+            self.restoring = true;
+            self.download_target = None;
+            self.recovery_error.clear();
+            self.downloader.start(scene);
+            self.invalidate();
+        }
+    }
+    fn begin_download(&mut self, scene: crate::catalog::OfficialScene, target: &str) {
+        self.restoring = false;
+        self.download_target = Some(target.to_owned());
+        self.downloader.start(scene);
+        self.invalidate();
+    }
     pub unsafe fn poll_catalog(&mut self, cfg: &mut Config, list: &mut [Screen]) -> bool {
         let mut activity = false;
         match self.catalog_sync.poll() {
@@ -1941,7 +2097,26 @@ impl Panel {
                     eprintln!("刷新壁纸库：{e}");
                 }
                 self.notify(&format!("已更新「{name}」"));
-                if self.candidate.is_none() && !list.is_empty() {
+                if self.restoring || id == "mountain" && cfg.mountain_pending {
+                    self.restoring = false;
+                    cfg.mountain_pending = false;
+                    cfg.needs_save = true;
+                    self.recovery_error.clear();
+                    for screen in list.iter_mut() {
+                        if cfg.scene(&screen.mon.id).package == "mountain"
+                            && screen.wallpaper.fallback
+                        {
+                            screen.wallpaper.fallback = false;
+                            screen.gpu.park_scene();
+                            screen.restore_retry = None;
+                        }
+                    }
+                } else if self.candidate.is_none()
+                    && IsWindowVisible(self.h) != 0
+                    && list
+                        .get(self.index)
+                        .is_some_and(|s| self.download_target.as_ref() == Some(&s.mon.id))
+                {
                     let idx = self.index.min(list.len() - 1);
                     let mut scene = cfg.scene(&list[idx].mon.id).clone();
                     scene.package = id;
@@ -1955,11 +2130,18 @@ impl Panel {
                 activity = true;
             }
             crate::catalog::DownloadEvent::Cancelled { name } => {
+                self.restoring = false;
+                self.download_target = None;
                 self.notify(&format!("已取消下载「{name}」"));
                 self.state_dirty = true;
                 activity = true;
             }
             crate::catalog::DownloadEvent::Failed { name, error } => {
+                if self.restoring {
+                    self.recovery_error = error.clone()
+                }
+                self.restoring = false;
+                self.download_target = None;
                 self.notify(&format!("下载「{name}」失败：{error}"));
                 self.state_dirty = true;
                 activity = true;
@@ -2087,7 +2269,7 @@ impl Panel {
         if cfg.owns_workshop(&manifest.id) {
             return Err("本机工坊作品只能从编辑入口覆盖".into());
         }
-        sc.package = pack::selection_id(&manifest.id).to_owned();
+        sc.package = manifest.id.clone();
         self.stage(screen, sc, Some(data))?;
         Ok(())
     }
@@ -2118,6 +2300,7 @@ impl Panel {
         let mut sc = sc;
         sc.custom_no_tint = false;
         sc.custom_sky = false;
+        sc.glass_drops = GlassDropsOverride::Auto;
         let id = self.new_workshop_id();
         self.queue_photo(PhotoRequest {
             screen_id: screen.mon.id.clone(),
@@ -2163,8 +2346,7 @@ impl Panel {
             .as_nanos();
         for serial in 0u32.. {
             let id = format!("custom-{now:x}-{serial:x}");
-            if pack::builtin(&id).is_none()
-                && find_scene_file(&id).is_none()
+            if find_scene_file(&id).is_none()
                 && !self.library.iter().any(|x| pack::same_scene(&x.id, &id))
             {
                 return id;
@@ -2198,6 +2380,7 @@ impl Panel {
             fallbacks: workshop_fallback_rows(m.slot_mask()),
             fallback_description: String::new(),
             apply_trial: origin.apply_trial,
+            effects: m.resolved_effects(),
         };
         let previous = crate::webview::take_draft_cover_cache();
         self.stage(screen, scene, Some(data))?;
@@ -2215,7 +2398,6 @@ impl Panel {
 
     fn editable_workshop(&self, cfg: &Config, id: &str) -> Result<Vec<u8>, String> {
         if !valid_id(id)
-            || pack::builtin(id).is_some()
             || self
                 .official_catalog
                 .iter()
@@ -2274,18 +2456,20 @@ impl Panel {
             .filter(|(_, b)| !b.is_empty())
             .map(|(i, b)| (i, b.to_vec()))
             .collect::<Vec<_>>();
-        let next = pack::build_custom_scene(
+        let next = pack::build_custom_scene_with_effects(
             id,
             &m.name,
             m.version.checked_add(1).ok_or("作品版本已达上限")?,
             &pieces,
             m.seasons.clone(),
+            m.effects,
         )?;
         if !pack::same_scene(&scene.package, id)
             && let Some(pref) = cfg.workshop_effects(id)
         {
             scene.custom_no_tint = pref.no_tint;
             scene.custom_sky = pref.sky;
+            scene.glass_drops = pref.glass_drops;
         }
         scene.package = id.to_owned();
         let origin = WorkshopOrigin {
@@ -2335,7 +2519,7 @@ impl Panel {
                     Some(pack::custom_image_dimensions(parts[0])?)
                 };
                 let (_, _, img) =
-                    pack::normalize_custom_image(&input, matches!(slot, 8 | 21), target)?;
+                    pack::normalize_custom_image(&input, pack::is_alpha_mask(slot), target)?;
                 let mut pieces = parts
                     .iter()
                     .enumerate()
@@ -2351,7 +2535,9 @@ impl Panel {
                         clear.1 = img;
                     }
                 }
-                pack::build_custom_scene(&m.id, &m.name, m.version, &pieces, m.seasons)
+                pack::build_custom_scene_with_effects(
+                    &m.id, &m.name, m.version, &pieces, m.seasons, m.effects,
+                )
             }),
         });
         Ok(())
@@ -2363,6 +2549,7 @@ impl Panel {
         mut scene: Scene,
         name: Option<String>,
         schedule: Option<(bool, [u32; 4])>,
+        effects: Option<pack::SceneEffects>,
         remove: Option<(usize, bool)>,
         copy: bool,
     ) -> Result<(), String> {
@@ -2417,19 +2604,45 @@ impl Panel {
                 omitted.push(21);
             }
         }
-        let pieces = parts
+        let mut pieces = parts
             .iter()
             .enumerate()
             .filter(|(i, b)| !b.is_empty() && !omitted.contains(i))
             .map(|(i, b)| (i, b.to_vec()))
             .collect::<Vec<_>>();
+        let has_mask = pieces
+            .iter()
+            .any(|(i, _)| matches!(*i, pack::WEATHER | pack::GLASS));
+        let mut next_effects = effects.or(m.effects);
+        if let Some(eff) = &mut next_effects {
+            if eff.glass_drops == pack::GlassDropsMode::Mask && !has_mask {
+                eff.glass_drops = pack::GlassDropsMode::Fullscreen;
+            }
+            if eff.is_default() {
+                next_effects = None;
+            }
+        }
+        if m.is_legacy_single()
+            && (seasons.is_some() || next_effects.is_some())
+            && let Some(clear) = pieces.iter_mut().find(|x| x.0 == 0)
+        {
+            let (_, _, img) = pack::normalize_custom_image(&clear.1, false, None)?;
+            clear.1 = img;
+        }
         let (id, version) = if copy {
             origin.previous = None;
             (self.new_workshop_id(), 1)
         } else {
             (m.id, m.version)
         };
-        let data = pack::build_custom_scene(&id, &name, version, &pieces, seasons)?;
+        let data = pack::build_custom_scene_with_effects(
+            &id,
+            &name,
+            version,
+            &pieces,
+            seasons,
+            next_effects,
+        )?;
         scene.package = id;
         self.stage_workshop(screen, scene, data, origin)
     }
@@ -2492,6 +2705,16 @@ impl Panel {
             return Ok(());
         }
         let draft = self.candidate.as_ref().ok_or("请先预览")?;
+        if draft.scene.package == pack::SYSTEM {
+            let id = &list[self.index].mon.id;
+            if &draft.screen != id {
+                return Err("目标显示器已更改".into());
+            }
+            let mut next = cfg.clone();
+            *next.edit(id) = draft.scene.clone();
+            next.remember_system(id);
+            return self.apply_config_scene_swap(cfg, next, None, list);
+        }
         let source = self.preview_source.clone().ok_or("场景资源尚未加载")?;
         let actual = &self.prepared_preview.as_ref().ok_or("场景资源尚未准备")?.0;
         let fixed_ice =
@@ -2660,10 +2883,7 @@ impl Panel {
         let install = if let Some(data) = draft.import.as_deref() {
             let m = pack::parse(data)?.0;
             validate_import(&m)?;
-            Some((
-                pack::builtin(&m.id).map_or(m.id.clone(), |b| b.id.to_owned()),
-                data,
-            ))
+            Some((m.id.clone(), data))
         } else {
             None
         };
@@ -2680,7 +2900,6 @@ impl Panel {
                         return Err("作品版本不匹配".into());
                     }
                 } else if find_scene_file(key).is_some()
-                    || pack::builtin(key).is_some()
                     || self
                         .official_catalog
                         .iter()
@@ -2748,12 +2967,18 @@ impl Panel {
         list: &mut [Screen],
     ) -> Result<(), String> {
         let mut prepared: Vec<(usize, PreparedScene)> = Vec::new();
+        let mut reveal = Vec::new();
         for (i, screen) in list.iter().enumerate() {
             let key = &next.scene(&screen.mon.id).package;
-            let forced = remove
-                .as_ref()
-                .is_some_and(|id| pack::same_scene(key, id) && pack::builtin(id).is_some());
-            if !forced && key == &cfg.scene(&screen.mon.id).package {
+            if key == &cfg.scene(&screen.mon.id).package {
+                continue;
+            }
+            if key == pack::SYSTEM {
+                if let Some(frame) = &screen.wallpaper.cached {
+                    prepared.push((i, frame.clone()))
+                } else {
+                    reveal.push(i)
+                }
                 continue;
             }
             let shared = prepared.iter().find(|(other, _)| {
@@ -2762,11 +2987,6 @@ impl Panel {
             });
             let scene = if let Some((_, scene)) = shared {
                 scene.clone()
-            } else if let Some(remove_id) = &remove
-                && pack::same_scene(key, remove_id)
-                && let Some(b) = pack::builtin(remove_id)
-            {
-                prepare_scene(&screen.gpu, b.bytes)?
             } else if let Some(peer) = list.iter().find(|other| {
                 other.gpu.scene_resident()
                     && screen.gpu.device_key() == other.gpu.device_key()
@@ -2793,6 +3013,15 @@ impl Panel {
             cfg.store()
                 .map_err(|restore| format!("场景保存失败：{e}。配置恢复失败：{restore}"))?;
             return Err(format!("场景文件操作失败，已保留原场景：{e}"));
+        }
+        for i in reveal {
+            let s = &mut list[i];
+            ShowWindow(s.h, SW_HIDE);
+            s.gpu.park_scene();
+            s.gpu.layers = Default::default();
+            s.gpu.layers.name = "跟随系统壁纸".into();
+            s.wallpaper.fallback = false;
+            s.last = None;
         }
         for (i, scene) in prepared {
             list[i].apply(scene);
@@ -2824,9 +3053,17 @@ impl Panel {
             wake_device(list, i)?;
         }
         let mut next = cfg.clone();
-        if pack::builtin(key).is_none() {
-            next.forget_package(key);
+        if self
+            .downloader
+            .active_id()
+            .is_some_and(|k| pack::same_scene(k, key))
+        {
+            self.downloader.cancel()
         }
+        if !valid_id(key) {
+            return Err("不可移除该来源".into());
+        }
+        next.forget_package(key);
         self.apply_config_scene_swap(cfg, next, Some(key.to_owned()), list)
     }
 
@@ -2851,6 +3088,7 @@ impl Panel {
         let mut next = cfg.clone();
         if !independent {
             next.common = sc;
+            self.index = 0;
         } else {
             for s in list.iter() {
                 next.screens
@@ -2859,6 +3097,19 @@ impl Panel {
             }
         }
         next.independent = independent;
+        for s in list.iter() {
+            let key = &s.mon.id;
+            if next.scene(key).package == pack::SYSTEM
+                && let Some(prefs) = next
+                    .system_preferences
+                    .get(if independent { key.as_str() } else { "" })
+                    .copied()
+            {
+                let scene = next.edit(key);
+                scene.custom_no_tint = prefs.no_tint;
+                scene.custom_sky = prefs.sky;
+            }
+        }
         self.apply_config_scene_swap(cfg, next, None, list)
     }
 
@@ -2913,18 +3164,10 @@ impl Panel {
                     return Ok(());
                 }
                 let (key, label) = &items[choice - 1];
-                let builtin = pack::builtin(key);
-                let question = if let Some(b) = builtin {
-                    format!(
-                        "移除「{}」的本地更新？\n使用它的显示器和收藏仍使用同名内置场景 v{}，不会移除内置资源。",
-                        b.name, b.version
-                    )
-                } else {
-                    format!(
-                        "移除本地场景包「{}」？\n使用它的显示器和收藏将改用内置山谷林海，保留模拟参数。只删除本机安装目录中的副本。",
-                        label.replace("&&", "&")
-                    )
-                };
+                let question = format!(
+                    "移除本地场景包「{}」？使用它的显示器和收藏将改用系统壁纸，保留模拟参数。",
+                    label.replace("&&", "&")
+                );
                 if MessageBoxW(
                     self.h,
                     w(&question).as_ptr(),
@@ -2934,9 +3177,7 @@ impl Panel {
                 {
                     return Ok(());
                 }
-                if builtin.is_none() {
-                    next.forget_package(key);
-                }
+                next.forget_package(key);
                 remove = Some(key.clone());
             }
             _ => unreachable!(),
@@ -2975,6 +3216,93 @@ impl Panel {
         let mut weather_now = false;
 
         match action {
+            WebAction::PreviewOnboarding { tint, sky } => {
+                if !cfg.onboarding_complete {
+                    self.onboarding_preview = Some((tint, sky));
+                }
+            }
+            WebAction::CompleteOnboarding {
+                tint,
+                sky,
+                icons,
+                taskbar,
+                city,
+            } => {
+                if !cfg.onboarding_complete {
+                    let mut next = cfg.clone();
+                    next.common.package = pack::SYSTEM.into();
+                    next.common.custom_no_tint = !tint;
+                    next.common.custom_sky = sky;
+                    next.remember_system(&id);
+                    next.disable_icon_weather = !icons;
+                    next.disable_taskbar_weather = !taskbar;
+                    next.disable_accent_sync = true;
+                    next.weather_manual = false;
+                    if let Some(city) = city {
+                        if !pack::valid_location(&city) {
+                            return Err("所选城市无效".into());
+                        }
+                        next.city = Some(city);
+                    }
+                    next.onboarding_complete = true;
+                    if let Err(e) = next.store() {
+                        self.notify(&format!("保存失败：{e}"));
+                        return Ok((false, false));
+                    }
+                    *cfg = next;
+                    self.onboarding_preview = None;
+                    self.city_results.clear();
+                    weather_now = true;
+                }
+            }
+            WebAction::RecoverSettings { reset } => {
+                if cfg.read_error {
+                    let mut next = if reset {
+                        Config::fresh()
+                    } else {
+                        Config::load()
+                    };
+                    if next.read_error {
+                        self.notify("配置仍无法读取，已保留原文件");
+                        return Ok((false, false));
+                    }
+                    if next.mountain_pending {
+                        crate::migration::restore(&mut next, None);
+                    }
+                    if reset {
+                        next.store()?
+                    }
+                    *cfg = next;
+                    self.recovery_attempted = false;
+                    PostMessageW(self.h, ACTION, 99, 0);
+                }
+            }
+            WebAction::RetrySource => {
+                let s = &mut list[self.index];
+                if cfg.mountain_pending && cfg.scene(&id).package == "mountain" {
+                    self.recovery_attempted = false
+                } else if s.wallpaper.fallback {
+                    let current = cfg.scene(&id);
+                    if let Ok(prepared) = s.prepare_for_cfg(&current.package, current, cfg) {
+                        s.apply(prepared);
+                        self.refresh(s)
+                    } else {
+                        self.notify("场景仍不可用，请检查本地场景包或重新下载")
+                    }
+                }
+                wallpaper::changed();
+            }
+            WebAction::SetFallback { index } => {
+                if !cfg.weather_manual
+                    && let Some(city) = self.city_results.get(index).cloned()
+                {
+                    weather_now = cfg.city.as_ref() != Some(&city);
+                    cfg.city = Some(city);
+                    self.city_results.clear();
+                    self.net.status.clear();
+                    persist_needed = weather_now;
+                }
+            }
             WebAction::Ready => {
                 self.state_dirty = true;
             }
@@ -3073,7 +3401,9 @@ impl Panel {
                         if cfg.owns_workshop(&scene.id) {
                             return Err("官方场景与本机工坊作品 ID 冲突，已取消下载".into());
                         }
-                        if self.downloader.active_id().is_some() {
+                        if self.downloader.active_id().is_some()
+                            && (!self.restoring || self.downloader.active_id() == Some(&scene.id))
+                        {
                             self.notify("已有场景正在下载，请稍候");
                         } else {
                             let verb = if entry.update_available {
@@ -3082,7 +3412,7 @@ impl Panel {
                                 "正在下载"
                             };
                             self.notify(&format!("{verb}「{}」…", scene.name));
-                            self.downloader.start(scene);
+                            self.begin_download(scene, &id);
                             self.state_dirty = true;
                         }
                     }
@@ -3119,6 +3449,7 @@ impl Panel {
                 sc,
                 None,
                 None,
+                None,
                 Some((slot, cascade)),
                 false,
             )?,
@@ -3126,11 +3457,13 @@ impl Panel {
                 name,
                 discrete,
                 schedule,
+                effects,
             } => self.rebuild_workshop(
                 &list[self.index],
                 sc,
                 Some(name),
                 Some((discrete, schedule)),
+                effects,
                 None,
                 false,
             )?,
@@ -3149,7 +3482,7 @@ impl Panel {
                 }
             }
             WebAction::SaveWorkshopAs => {
-                self.rebuild_workshop(&list[self.index], sc, None, None, None, true)?
+                self.rebuild_workshop(&list[self.index], sc, None, None, None, None, true)?
             }
             WebAction::ExportWorkshop { id } => {
                 self.export_workshop(cfg, &id)?;
@@ -3157,6 +3490,7 @@ impl Panel {
             WebAction::SetCustomEffects {
                 custom_tint,
                 custom_sky,
+                glass_drops,
             } => {
                 if self.is_applying() {
                     self.notify("正在应用，稍候调整效果或取消");
@@ -3168,6 +3502,9 @@ impl Panel {
                     if let Some(sky) = custom_sky {
                         next.custom_sky = sky;
                     }
+                    if let Some(glass) = glass_drops {
+                        next.glass_drops = glass;
+                    }
                     if next != sc {
                         if let Some(draft) = &mut self.candidate {
                             draft.scene = next;
@@ -3175,6 +3512,7 @@ impl Panel {
                         } else {
                             cfg.remember_workshop_effects(&next);
                             *cfg.edit(&id) = next;
+                            cfg.remember_system(&id);
                             persist_needed = true;
                         }
                         self.state_dirty = true;
@@ -3508,6 +3846,10 @@ impl Panel {
                 ],
             );
         }
+        if (!cfg.onboarding_complete || cfg.read_error) && !matches!(a, 0 | 1 | 3 | 5 | 8 | 9 | 50)
+        {
+            a = 1
+        }
         let id = list[self.index].mon.id.clone();
 
         let sc = self
@@ -3613,18 +3955,19 @@ impl Panel {
                 {
                     self.downloader.cancel();
                     self.state_dirty = true;
-                } else if self.downloader.active_id().is_some() {
+                } else if self.downloader.active_id().is_some() && !self.restoring {
                     self.notify("正在下载其他官方壁纸，请稍候或先点击取消");
                 } else if let Some(scene) = official {
                     if cfg.owns_workshop(&scene.id) {
                         return Err("官方场景与本机工坊作品 ID 冲突，已取消下载".into());
                     }
                     self.notify(&format!("开始下载「{}」", scene.name));
-                    self.downloader.start(scene);
+                    self.begin_download(scene, &id);
                     self.state_dirty = true;
                 }
                 return Ok(false);
             }
+            self.download_target = None;
             if pack::same_scene(&item.id, &cfg.scene(&id).package) {
                 if self.candidate.is_none() {
                     return Ok(false);
@@ -3633,9 +3976,15 @@ impl Panel {
             } else {
                 let mut scene = sc;
                 scene.package.clone_from(&item.id);
-                let prefs = cfg.workshop_effects(&item.id);
+                let prefs = if item.id == pack::SYSTEM {
+                    Some(cfg.system_effects(&id))
+                } else {
+                    cfg.workshop_effects(&item.id)
+                };
+                scene.frozen_water = false;
                 scene.custom_no_tint = prefs.is_some_and(|p| p.no_tint);
                 scene.custom_sky = prefs.is_some_and(|p| p.sky);
+                scene.glass_drops = prefs.map_or(GlassDropsOverride::Auto, |p| p.glass_drops);
                 wake_device(list, self.index)?;
                 self.stage(&list[self.index], scene, None)?;
                 return Ok(false);
@@ -3648,6 +3997,7 @@ impl Panel {
                     self.stage(&list[self.index], fav.clone(), None)?;
                 } else {
                     *cfg.edit(&id) = fav.clone();
+                    cfg.remember_system(&id);
                     self.sim = Simulation::default();
                     self.notify("已应用收藏");
                     return Ok(true);
@@ -3759,6 +4109,8 @@ impl Panel {
                 return Ok(false);
             }
             8 => {
+                self.onboarding_preview = None;
+                self.download_target = None;
                 KillTimer(h, RESTORE_TIMER);
                 let saved = self.capture_window_state(cfg);
                 self.pending_show = None;
@@ -3866,6 +4218,7 @@ impl Panel {
                 return Ok(false);
             }
             100..=199 => {
+                self.download_target = None;
                 self.index = (a - 100).min(list.len() - 1);
                 if self.candidate.is_none() {
                     self.refresh(&list[self.index]);
@@ -4115,6 +4468,9 @@ mod tests {
                 version: "qa".into(),
                 scenes_dir: "QA isolated".into(),
                 screens: vec![ScreenStateJson {
+                    system_version: 0,
+                    system_error: false,
+                    fallback: false,
                     id: "qa".into(),
                     name: "QA".into(),
                     package_id: scene.package.clone(),
@@ -4157,7 +4513,7 @@ mod tests {
             assert_eq!(
                 eval(
                     &host,
-                    r#"(()=>{let s=[...document.querySelectorAll('summary')].find(x=>x.textContent.includes('高级场景设置')); if(!s)return false;s.click();let r=[...document.querySelectorAll('summary')].find(x=>x.textContent.includes('查看实际图层来源'));if(!r)return false;r.click();return true})()"#
+                    r#"(()=>{const tab=[...document.querySelectorAll('[role=tab]')].find(x=>x.textContent.includes('图层来源与回退'));if(!tab)return false;tab.click();return true})()"#
                 ),
                 serde_json::Value::Bool(true)
             );
@@ -4181,7 +4537,8 @@ mod tests {
                         serde_json::from_str::<WebAction>(raw),
                         Ok(WebAction::SetCustomEffects {
                             custom_tint: Some(false),
-                            custom_sky: None
+                            custom_sky: None,
+                            glass_drops: None,
                         })
                     )
                 }) {
@@ -4209,7 +4566,7 @@ mod tests {
             DestroyWindow(hwnd);
             CoUninitialize();
             eprintln!(
-                "V7_WEBVIEW_DOM_PASS collapsed_single_to_advanced=true real_bridge_toggle=true native_source_matrix=true actual_mask_hides_sky_switch=true"
+                "V7_WEBVIEW_DOM_PASS fallback_tab=true real_bridge_toggle=true native_source_matrix=true actual_mask_hides_sky_switch=true"
             );
         }
     }
@@ -4341,6 +4698,7 @@ mod tests {
                 },
                 gpu: g,
                 thumbs: Rc::default(),
+                wallpaper: Default::default(),
                 layers_changed: false,
                 frames: 0,
                 t: 0.,
@@ -4350,7 +4708,7 @@ mod tests {
                 reason: "QA hidden".into(),
                 sim: Simulation::default(),
             }];
-            let initial = list[0].prepare("").unwrap();
+            let initial = prepare_scene(&list[0].gpu, pack::BUILTIN).unwrap();
             list[0].apply(initial);
             let mut cfg = Config {
                 fps: 60,
@@ -4359,7 +4717,9 @@ mod tests {
                 disable_update_check: true,
                 ..Default::default()
             };
+            cfg.onboarding_complete = true;
             cfg.common = Scene::preset(1);
+            cfg.common.package = "mountain".into();
             cfg.store().unwrap();
             let mut panel = Panel::new(hwnd);
             panel.refresh(&list[0]);
@@ -4372,6 +4732,34 @@ mod tests {
             let mut paused = false;
             panel.command(32, &mut cfg, &mut list, &mut paused).unwrap();
             assert!(panel.candidate.is_none());
+            assert_eq!(panel.library[0].id, pack::SYSTEM);
+            assert!(!panel.library[0].removable);
+            assert_eq!(panel.library[1].id, "mountain");
+            // A preview, then a failed save, must leave the previous file intact.
+            let original = std::fs::read(path("settings.json")).unwrap();
+            let mut fresh = Config::fresh();
+            panel.handle_web_message(r#"{"type":"previewOnboarding","tint":false,"sky":true,"icons":false,"taskbar":true}"#,&mut fresh,&mut list,&mut paused).unwrap();
+            assert_eq!(panel.onboarding_preview, Some((false, true)));
+            assert!(!fresh.common.custom_no_tint && !fresh.common.custom_sky);
+            let finish = r#"{"type":"completeOnboarding","tint":false,"sky":true,"icons":false,"taskbar":true,"city":null}"#;
+            let blocked = path("settings.json.tmp");
+            std::fs::create_dir(&blocked).unwrap();
+            panel
+                .handle_web_message(finish, &mut fresh, &mut list, &mut paused)
+                .unwrap();
+            assert!(!fresh.onboarding_complete);
+            assert_eq!(std::fs::read(path("settings.json")).unwrap(), original);
+            std::fs::remove_dir(blocked).unwrap();
+            panel
+                .handle_web_message(finish, &mut fresh, &mut list, &mut paused)
+                .unwrap();
+            let saved = Config::load();
+            assert!(
+                saved.onboarding_complete && saved.common.custom_no_tint && saved.common.custom_sky
+            );
+            assert!(saved.disable_icon_weather && !saved.disable_taskbar_weather);
+            assert_eq!(saved.common.package, pack::SYSTEM);
+            assert!(panel.onboarding_preview.is_none());
             drop(panel);
             DestroyWindow(background);
             DestroyWindow(hwnd);
@@ -4460,6 +4848,7 @@ mod tests {
                 },
                 gpu: g,
                 thumbs: Rc::default(),
+                wallpaper: Default::default(),
                 layers_changed: false,
                 frames: 0,
                 t: 0.,
@@ -4469,7 +4858,7 @@ mod tests {
                 reason: "QA hidden".into(),
                 sim: Simulation::default(),
             }];
-            let initial = list[0].prepare("").unwrap();
+            let initial = prepare_scene(&list[0].gpu, pack::BUILTIN).unwrap();
             list[0].apply(initial);
             let mut cfg = Config {
                 fps: 60,
@@ -4478,7 +4867,9 @@ mod tests {
                 disable_update_check: true,
                 ..Default::default()
             };
+            cfg.onboarding_complete = true;
             cfg.common = Scene::preset(1);
+            cfg.common.package = "mountain".into();
             cfg.store().unwrap();
             let mut panel = Panel::new(hwnd);
             panel.refresh(&list[0]);
@@ -4790,6 +5181,7 @@ mod tests {
         let root = std::env::var_os("ATMOSPHERE_QA_BUILTINS_ROOT").unwrap();
         assert_eq!(std::env::var_os("LOCALAPPDATA").as_ref(), Some(&root));
         assert!(std::path::PathBuf::from(root).ends_with("switch-two-devices-sandbox"));
+        save_scene("alpine-meadow", pack::ALPINE_MEADOW).unwrap();
         unsafe {
             let instance = GetModuleHandleW(null());
             let cls = w("AtmosphereLayer");
@@ -4835,6 +5227,7 @@ mod tests {
                     gpu: gpu::Renderer::for_screen(hwnd, w as _, h as _, peer.map(|p| &p.gpu))
                         .unwrap(),
                     thumbs: Rc::default(),
+                    wallpaper: Default::default(),
                     layers_changed: false,
                     frames: 0,
                     t: 0.,
@@ -4846,7 +5239,7 @@ mod tests {
                 };
                 let scene = match peer {
                     Some(p) => (p.gpu.layers.clone(), p.thumbs.clone()),
-                    None => screen.prepare("").unwrap(),
+                    None => prepare_scene(&screen.gpu, pack::BUILTIN).unwrap(),
                 };
                 screen.apply(scene);
                 list.push(screen);
@@ -4858,7 +5251,9 @@ mod tests {
                 disable_update_check: true,
                 ..Default::default()
             };
+            cfg.onboarding_complete = true;
             cfg.common = Scene::preset(1);
+            cfg.common.package = "mountain".into();
             let mut sim = Simulation::default();
             sim.tick(&cfg.common, &cfg, 0.);
             let mut params = sim.params;

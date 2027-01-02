@@ -69,8 +69,8 @@ fn valid_scene(s: &OfficialScene) -> bool {
         && s.size <= MAX_SCENE_BYTES
         && valid_url(&s.url)
         && (s.preview_url.is_empty() || valid_url(&s.preview_url))
-        && (s.sha256.is_empty()
-            || (s.sha256.len() == 64 && s.sha256.bytes().all(|b| b.is_ascii_hexdigit())))
+        && s.sha256.len() == 64
+        && s.sha256.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn parse_catalog(bytes: &[u8]) -> Option<Vec<OfficialScene>> {
@@ -82,7 +82,10 @@ fn parse_catalog(bytes: &[u8]) -> Option<Vec<OfficialScene>> {
     Some(scenes)
 }
 
-pub fn merge_catalog(mut base: Vec<OfficialScene>, incoming: Vec<OfficialScene>) -> Vec<OfficialScene> {
+pub fn merge_catalog(
+    mut base: Vec<OfficialScene>,
+    incoming: Vec<OfficialScene>,
+) -> Vec<OfficialScene> {
     for item in incoming {
         if let Some(existing) = base
             .iter_mut()
@@ -114,7 +117,9 @@ pub fn initial_catalog() -> Vec<OfficialScene> {
 }
 
 pub fn embedded_preview(id: &str) -> Option<&'static [u8]> {
-    if id.eq_ignore_ascii_case("lighthouse-coast") {
+    if id.eq_ignore_ascii_case("mountain") {
+        Some(include_bytes!("../assets/scenes/previews/mountain.webp"))
+    } else if id.eq_ignore_ascii_case("lighthouse-coast") {
         Some(PREVIEW_LIGHTHOUSE)
     } else if id.eq_ignore_ascii_case("alpine-meadow") {
         Some(PREVIEW_ALPINE)
@@ -342,7 +347,7 @@ impl CatalogSync {
 
 enum WorkerMsg {
     Progress { downloaded: u64, total: u64 },
-    Done,
+    Done(Verified),
     Cancelled,
     Failed(String),
 }
@@ -399,10 +404,10 @@ impl SceneDownloader {
         let task_scene = scene.clone();
         let total = scene.size;
         std::thread::spawn(move || {
-            let result = download_and_install(&task_scene, &flag, &tx);
+            let result = download_and_verify(&task_scene, &flag, &tx);
             match result {
-                Ok(()) => {
-                    let _ = tx.send(WorkerMsg::Done);
+                Ok(file) => {
+                    let _ = tx.send(WorkerMsg::Done(file));
                 }
                 Err(e) if flag.load(Ordering::Acquire) => {
                     let _ = e;
@@ -436,8 +441,18 @@ impl SceneDownloader {
                     }
                     progressed = true;
                 }
-                Ok(WorkerMsg::Done) => {
-                    let scene = self.active.take().unwrap().scene;
+                Ok(WorkerMsg::Done(file)) => {
+                    let job = self.active.take().unwrap();
+                    let scene = job.scene;
+                    if job.cancelled.load(Ordering::Acquire) {
+                        return DownloadEvent::Cancelled { name: scene.name };
+                    }
+                    if let Err(error) = install(&scene, &file) {
+                        return DownloadEvent::Failed {
+                            name: scene.name,
+                            error,
+                        };
+                    }
                     return DownloadEvent::Finished {
                         id: scene.id,
                         name: scene.name,
@@ -473,17 +488,31 @@ impl SceneDownloader {
     }
 }
 
-fn download_and_install(
+struct Verified(PathBuf);
+impl Drop for Verified {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn download_and_verify(
     scene: &OfficialScene,
     cancelled: &AtomicBool,
     tx: &mpsc::Sender<WorkerMsg>,
-) -> Result<(), String> {
+) -> Result<Verified, String> {
     if !valid_scene(scene) {
         return Err("官方场景元数据无效".into());
     }
     let dir = model::scenes_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("无法创建场景目录：{e}"))?;
-    let part = dir.join(format!(".{}.atmos.part", scene.id));
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let part = dir.join(format!(
+        ".{}.{}.{}.atmos.part",
+        scene.id,
+        std::process::id(),
+        SERIAL.fetch_add(1, Ordering::Relaxed)
+    ));
+    let verified = Verified(part.clone());
     let cleanup = |p: &PathBuf| {
         let _ = fs::remove_file(p);
     };
@@ -554,9 +583,8 @@ fn download_and_install(
             use std::os::windows::process::CommandExt;
             use std::process::{Command, Stdio};
             use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-            let gh = update::gh_path().ok_or_else(|| {
-                format!("连接 GitHub Releases 失败（{REPO}）：{http_err}")
-            })?;
+            let gh = update::gh_path()
+                .ok_or_else(|| format!("连接 GitHub Releases 失败（{REPO}）：{http_err}"))?;
             let asset_name = url_asset_name(&scene.url).ok_or("场景包 URL 无效")?;
             let asset = gh_find_scene_asset(&gh, asset_name)?;
             let mut child = Command::new(&gh)
@@ -582,7 +610,7 @@ fn download_and_install(
             if res.is_err() {
                 let _ = child.kill();
                 let _ = child.wait();
-                return res;
+                return Err(res.unwrap_err());
             }
             let status = child.wait().map_err(|e| e.to_string())?;
             if !status.success() {
@@ -601,7 +629,10 @@ fn download_and_install(
         cleanup(&part);
         format!("读取下载文件失败：{e}")
     })?;
-    if !scene.sha256.is_empty() {
+    if data.len() as u64 != scene.size {
+        return Err("场景包长度不符".into());
+    }
+    {
         let actual = update::sha256(&data).inspect_err(|_| cleanup(&part))?;
         if !actual.eq_ignore_ascii_case(&scene.sha256) {
             cleanup(&part);
@@ -617,7 +648,25 @@ fn download_and_install(
         return Err("场景包 ID 与官方清单不匹配".into());
     }
 
+    if manifest.version != scene.version {
+        return Err("场景版本不符".into());
+    }
+    Ok(verified)
+}
+
+// Only the UI thread commits a verified download, serialized with cancel and removal.
+fn install(scene: &OfficialScene, file: &Verified) -> Result<(), String> {
+    let part = &file.0;
     let target = model::scene_path(&scene.id);
+    if let Some(path) = model::find_scene_file(&scene.id)
+        && model::read_manifest_header(&path).is_some_and(|m| m.version > scene.version)
+        && model::package(&scene.id).is_ok()
+    {
+        return Err("已保留本地更高版本".into());
+    }
+    if scene.id.eq_ignore_ascii_case("mountain") && !crate::migration::usable(&target) {
+        crate::migration::protect(&target)?
+    }
     unsafe {
         if MoveFileExW(
             crate::w(&part.to_string_lossy()).as_ptr(),
@@ -626,13 +675,8 @@ fn download_and_install(
         ) == 0
         {
             let err = std::io::Error::last_os_error();
-            cleanup(&part);
             return Err(format!("安装场景文件失败：{err}"));
         }
-    }
-    let legacy = model::legacy_scene_path(&scene.id);
-    if legacy.is_file() {
-        let _ = fs::remove_file(legacy);
     }
     Ok(())
 }
@@ -642,16 +686,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancellation_before_commit_discards_queued_result() {
+        let (tx, rx) = mpsc::channel();
+        let mut loader = SceneDownloader::new();
+        let mut scene = embedded_catalog().remove(0);
+        scene.id = format!("cancel-test-{}", std::process::id());
+        let part = std::env::temp_dir().join(format!("{}.atmos.part", scene.id));
+        fs::File::create_new(&part).unwrap();
+        loader.active = Some(ActiveDownload {
+            scene,
+            downloaded: 1,
+            total: 1,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            rx,
+        });
+        tx.send(WorkerMsg::Done(Verified(part.clone()))).unwrap();
+        loader.cancel();
+        assert!(matches!(loader.poll(), DownloadEvent::Cancelled { .. }));
+        assert!(loader.active_id().is_none());
+        assert!(!part.exists());
+    }
+
+    #[test]
     fn embedded_catalog_is_valid() {
         let list = embedded_catalog();
-        assert!(list.len() >= 2);
-        assert_eq!(list[0].id, "lighthouse-coast");
-        assert_eq!(list[1].id, "alpine-meadow");
+        assert_eq!(
+            list.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            [
+                "mountain",
+                "lighthouse-coast",
+                "alpine-meadow",
+                "forbidden-city-corner-tower"
+            ]
+        );
+        let mut bad = list[0].clone();
+        bad.sha256.clear();
+        assert!(!valid_scene(&bad));
         for item in &list {
             assert!(valid_scene(item));
             let prefix = format!("https://github.com/{REPO}/releases/download/scenes/");
             assert_eq!(item.url, format!("{prefix}{}.atmos", item.id));
-            assert_eq!(item.preview_url, format!("{prefix}{}-preview.webp", item.id));
+            assert_eq!(
+                item.preview_url,
+                format!("{prefix}{}-preview.webp", item.id)
+            );
             let preview = embedded_preview(&item.id).expect("embedded preview");
             let (w, h, rgba) = pack::decode_preview(preview).expect("decode embedded preview");
             assert_eq!((w, h), (320, 180));

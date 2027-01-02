@@ -1,3 +1,28 @@
+export type GlassDropsMode = 'fullscreen' | 'mask' | 'off';
+export type GlassDropsOverride = 'auto' | 'mask' | 'fullscreen' | 'off';
+
+export interface SceneEffects {
+  glassDrops: GlassDropsMode;
+  petals: boolean;
+  leaves: boolean;
+  fireflies: boolean;
+  dust: boolean;
+  fog: boolean;
+  cloudShadows: boolean;
+  lightning: boolean;
+}
+
+export const DEFAULT_SCENE_EFFECTS: SceneEffects = {
+  glassDrops: 'fullscreen',
+  petals: true,
+  leaves: true,
+  fireflies: true,
+  dust: true,
+  fog: true,
+  cloudShadows: true,
+  lightning: true,
+};
+
 export interface SceneState {
   mode: number;
   pick: number;
@@ -13,10 +38,14 @@ export interface SceneState {
   frozen_water: boolean;
   custom_tint: boolean;
   custom_sky: boolean;
+  glass_drops?: GlassDropsOverride;
   modified?: boolean;
 }
 
 export interface ScreenState {
+  systemVersion?: number;
+  systemError?: boolean;
+  fallback?: boolean;
   id: string;
   name: string;
   packageId: string;
@@ -65,6 +94,11 @@ export interface UpdaterInfo {
 }
 
 export interface UiState {
+  onboarding?: boolean;
+  settingsError?: boolean;
+  mountainPending?: boolean;
+  recoveryError?: string;
+  fallbackLocation?: CityInfo | null;
   version: string;
   scenesDir: string;
   windowMaximized: boolean;
@@ -90,6 +124,9 @@ export interface UiState {
   frozenWater: boolean;
   isCustomImage: boolean;
   customSkyAvailable?: boolean;
+  sceneEffects?: SceneEffects;
+  sceneHasWeatherMask?: boolean;
+  sceneHasGlassMask?: boolean;
   workshop?: {
     name: string;
     size: number;
@@ -107,6 +144,7 @@ export interface UiState {
     }[];
     fallbackDescription: string;
     applyTrial: boolean;
+    effects?: SceneEffects;
   } | null;
   weatherTag: string;
   netStatus: string;
@@ -222,7 +260,7 @@ export const MOON_PHASES = [
 export function sameSceneId(a: string, b: string): boolean {
   const norm = (s: string) => {
     const t = s.trim().toLowerCase();
-    return t === '' || t === 'mountain' ? '' : t;
+    return t;
   };
   return norm(a) === norm(b);
 }
@@ -279,6 +317,7 @@ export function sceneEqual(a: SceneState, b: SceneState): boolean {
     a.day === b.day &&
     a.frozen_water === b.frozen_water &&
     a.custom_tint === b.custom_tint &&
-    a.custom_sky === b.custom_sky
+    a.custom_sky === b.custom_sky &&
+    (a.glass_drops ?? 'auto') === (b.glass_drops ?? 'auto')
   );
 }

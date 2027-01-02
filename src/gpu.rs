@@ -23,6 +23,7 @@ pub struct SceneMeta {
     pub freeze_policy: Option<Policy>,
     pub frozen_water: bool,
     pub rules: crate::model::SeasonRules,
+    pub effects: pack::SceneEffects,
 }
 impl SceneMeta {
     pub fn new(data: &[u8], manifest: &pack::Manifest, frozen_water: bool) -> Self {
@@ -38,6 +39,7 @@ impl SceneMeta {
             freeze_policy: manifest.freeze_policy(),
             frozen_water,
             rules: scene_rules(manifest),
+            effects: manifest.resolved_effects(),
         }
     }
 }
@@ -92,6 +94,7 @@ pub struct Layers {
     rich_snow: bool,
     pub single_image: bool,
     pub rules: crate::model::SeasonRules,
+    pub effects: pack::SceneEffects,
     modern: bool,
     image_aspect: f32,
     pool: Rc<RefCell<LayerPool>>,
@@ -114,6 +117,7 @@ impl Default for Layers {
             rich_snow: false,
             single_image: false,
             rules: Default::default(),
+            effects: Default::default(),
             modern: false,
             image_aspect: 16. / 9.,
             pool: Rc::new(RefCell::new(LayerPool::default())),
@@ -140,6 +144,7 @@ impl Layers {
             freeze_policy: self.freeze_policy,
             frozen_water: self.frozen_water,
             rules: self.rules,
+            effects: self.effects,
         }
     }
     // Rebuilt/parked screens retain only identity, never old device resources.
@@ -151,6 +156,7 @@ impl Layers {
         self.supports_frozen = meta.freeze_policy.is_some();
         self.frozen_water = meta.frozen_water;
         self.rules = meta.rules;
+        self.effects = meta.effects;
     }
     pub fn pool_id(&self) -> usize {
         self.pool.borrow().id
@@ -625,7 +631,8 @@ fn v7_cells(params: &[f32; 32], available: u32, snow: f32) -> FramePlan {
     }
     // A real sky mask is never replaced by simulated sky. Only request the
     // second mask while the actual visual snow amount is above zero.
-    plan.masks = available & (1 << pack::SKY);
+    // Optional weather/glass occlusion masks stay resident whenever declared.
+    plan.masks = available & ((1 << pack::SKY) | (1 << pack::WEATHER) | (1 << pack::GLASS));
     if plan.snow > 0. {
         plan.masks |= available & (1 << pack::SNOW_SKY);
     }
@@ -732,7 +739,7 @@ pub fn prepare_pixels(i: usize, format: u32, w: u32, h: u32, p: &mut Vec<u8>) {
             }
         }
     }
-    if i == pack::SKY || i == pack::SNOW_SKY {
+    if pack::is_alpha_mask(i) {
         let n = p.len() / 4;
         for j in 0..n {
             p[j] = p[j * 4];
@@ -757,7 +764,16 @@ pub fn prepare_depth_masked(data: &[u8], m: &pack::Manifest, mask: u8) -> DepthM
     let first = maps.iter().position(Option::is_some);
     let mut out: DepthMaps = [None, None, None, None];
     if let Some(ref_idx) = first {
-        let reference = Arc::new(maps[ref_idx].take().unwrap());
+        let mut ref_map = maps[ref_idx].take().unwrap();
+        if m.format == 7
+            && m.slot_mask() & (1 << pack::WEATHER) != 0
+            && let Ok((_, parts)) = pack::parse(data)
+            && !parts[pack::WEATHER].is_empty()
+            && let Ok((mw, mh, mp)) = pack::decode_for_format(7, parts[pack::WEATHER], true)
+        {
+            ref_map.apply_weather_mask(mw, mh, &mp, 4);
+        }
+        let reference = Arc::new(ref_map);
         out[ref_idx] = Some(reference.clone());
         for i in 0..4 {
             if let Some(mut map) = maps[i].take() {
@@ -918,6 +934,7 @@ impl SceneUpload {
             rich_snow: (3..=6).contains(&self.format),
             single_image: self.format == 7 && available_layers == 1 && available_depths == 0,
             rules: self.meta.rules,
+            effects: self.meta.effects,
             modern: self.format == 7,
             image_aspect: self.image_aspect,
             exposure: self.exposure,
@@ -943,7 +960,7 @@ const GRADIENT_BANDS: usize = 13;
 const BAND_SIZE: u32 = 128;
 const MAP_HEIGHT: u32 = BAND_SIZE * GRADIENT_BANDS as u32;
 const WEATHER_SIZE: usize = 96 + 4 * GRADIENT_BANDS;
-const FRAME_FLOATS: usize = WEATHER_SIZE + 4;
+const FRAME_FLOATS: usize = WEATHER_SIZE + 8;
 type GradientOffsets = [f32; 4 * GRADIENT_BANDS];
 
 // Centers only place the lookup windows. All actual noise coordinates and
@@ -1173,6 +1190,7 @@ pub struct Renderer {
     pub size: [f32; 2],
     custom_tint: bool,
     custom_sky: bool,
+    glass_drops_override: crate::model::GlassDropsOverride,
     visual_snow: Option<f32>,
     cut: crate::scene_runtime::CutTransition,
     cut_source: (usize, u32),
@@ -1412,6 +1430,7 @@ impl Renderer {
             viewport: [width as _, height as _],
             custom_tint: true,
             custom_sky: false,
+            glass_drops_override: Default::default(),
             visual_snow: None,
             cut: Default::default(),
             cut_source: (0, 0),
@@ -1452,7 +1471,7 @@ impl Renderer {
             gpu.weather_pass = None;
             gpu.bg_stable_frames = 0;
             unsafe {
-                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 34]));
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 37]));
             }
         }
     }
@@ -1527,6 +1546,7 @@ impl Renderer {
             size: [width as _, height as _],
             custom_tint: self.custom_tint,
             custom_sky: self.custom_sky,
+            glass_drops_override: self.glass_drops_override,
             visual_snow: self.visual_snow,
             cut: Default::default(),
             cut_source: (0, 0),
@@ -1787,7 +1807,7 @@ impl Renderer {
         h: u32,
         data: &[u8],
     ) -> Result<Option<ID3D11ShaderResourceView>> {
-        let sky = index == pack::SKY || index == pack::SNOW_SKY;
+        let sky = pack::is_alpha_mask(index);
         if sky {
             // Legacy format < 3 samples sky mip 7 in snowMask(); richSnow only samples mip 0.
             if format >= 3 && w >= 4 && h >= 4 && w % 4 == 0 && h % 4 == 0 {
@@ -1917,7 +1937,7 @@ impl Renderer {
             let (w, h, mut p) = pack::decode_for_format(
                 m.format,
                 b,
-                i == pack::FIELD || (m.format == 7 && matches!(i, pack::SKY | pack::SNOW_SKY)),
+                i == pack::FIELD || (m.format == 7 && pack::is_alpha_mask(i)),
             )?;
             on_layer(i, w, h, &p);
             prepare_pixels(i, m.format, w, h, &mut p);
@@ -1940,7 +1960,7 @@ impl Renderer {
             gpu.bg_cache = None;
             gpu.weather_pass = None;
             gpu.bg_stable_frames = 0;
-            gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 34]));
+            gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 37]));
         }
         // Detach this renderer's Rc<LayerPool> without clobbering any sibling
         // monitor or preview still sharing the pool. When the last holder
@@ -1960,6 +1980,24 @@ impl Renderer {
     pub fn set_custom_options(&mut self, tint: bool, sky: bool) {
         self.custom_tint = tint;
         self.custom_sky = sky;
+    }
+
+    pub fn set_glass_drops_override(&mut self, mode: crate::model::GlassDropsOverride) {
+        self.glass_drops_override = mode;
+    }
+
+    pub fn resolved_effects(&self) -> pack::SceneEffects {
+        let mut e = self.layers.effects;
+        let avail = self.layers.available_layers();
+        let has_mask = avail & ((1 << pack::WEATHER) | (1 << pack::GLASS)) != 0;
+        e.glass_drops =
+            crate::model::effective_glass_drops(self.glass_drops_override, e.glass_drops, has_mask);
+        e
+    }
+
+    fn wants_atlas(&self, params: &[f32; 32]) -> bool {
+        self.resolved_effects().glass_drops != pack::GlassDropsMode::Off
+            && needs_atlas(params, self.has_glass_drops())
     }
 
     /// Prepare the actual next image. For a discrete base change only begin
@@ -2201,7 +2239,7 @@ impl Renderer {
             }
         }
         let mut missing = need_layers & !resident_layers;
-        if needs_atlas(params, self.has_glass_drops())
+        if self.wants_atlas(params)
             && self
                 .pipeline
                 .as_ref()
@@ -2239,7 +2277,7 @@ impl Renderer {
             color_need | mask_need
         };
         let depths = plan.depths(pool.available_depths);
-        let atlas = needs_atlas(params, self.has_glass_drops());
+        let atlas = self.wants_atlas(params);
         let (mut sl, mut sd) = (0, 0);
         if self.layers.rules.discrete
             && (self.pending_keep != (0, 0) || self.cut_brightness < 0.999)
@@ -2431,7 +2469,7 @@ impl Renderer {
         }
         if evicted {
             if let Some(gpu) = &self.pipeline {
-                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 34]));
+                gpu.ctx.PSSetShaderResources(0, Some(&[const { None }; 37]));
             }
             self.trim();
         }
@@ -2784,7 +2822,11 @@ impl Renderer {
             frame[88 + i] = c.weight;
         }
         // Separate v7 outer crop policy from selected inner format5 shader.
-        frame[95] = (self.layers.rules.modern || self.layers.modern) as u8 as f32;
+        frame[95] = if self.layers.scene_id == pack::SYSTEM {
+            2.
+        } else {
+            (self.layers.rules.modern || self.layers.modern) as u8 as f32
+        };
         frame[39] = params[0]; // diffuse overcast light
         frame[40] = params[1]; // wet-weather exposure
         params[..2].copy_from_slice(&self.size);
@@ -2793,6 +2835,8 @@ impl Renderer {
         if plan.modern {
             frame[11] = plan.snow;
         }
+        let resolved = self.resolved_effects();
+        self.weather.effects = resolved;
         frame[32..36].copy_from_slice(&self.weather.update_with_anchor_depth(
             &params,
             self.viewport,
@@ -2825,7 +2869,7 @@ impl Renderer {
         frame[42] = self.layers.rich_snow as u8 as f32;
 
         let has_glass = self.has_glass_drops();
-        let need_atlas = needs_atlas(&params, has_glass);
+        let need_atlas = self.wants_atlas(&params);
         let atlas_view = if need_atlas {
             self.pipeline
                 .as_ref()
@@ -2838,7 +2882,7 @@ impl Renderer {
         };
 
         // Mark touched layers/depths in the shared pool for LRU cold eviction.
-        let (bind_views, has_field, has_sky, has_snow_sky) = {
+        let (bind_views, has_field, has_sky, has_snow_sky, has_weather_mask, has_glass_mask) = {
             let mut pool = self.layers.pool.borrow_mut();
             pool.tick = pool.tick.wrapping_add(1);
             let tick = pool.tick;
@@ -2857,12 +2901,24 @@ impl Renderer {
             let hf = views[pack::FIELD].is_some();
             let hs = views[pack::SKY].is_some();
             let hss = views[pack::SNOW_SKY].is_some();
-            (views, hf, hs, hss)
+            let hwm = views[pack::WEATHER].is_some();
+            let hgm = views[pack::GLASS].is_some();
+            (views, hf, hs, hss, hwm, hgm)
         };
         frame[36] = has_field as u8 as f32;
         frame[37] = has_sky as u8 as f32;
         frame[38] = self.layers.legacy as u8 as f32;
         frame[43] = has_snow_sky as u8 as f32;
+        frame[WEATHER_SIZE + 2] = has_weather_mask as u8 as f32;
+        frame[WEATHER_SIZE + 3] = has_glass_mask as u8 as f32;
+        frame[WEATHER_SIZE + 4] = match resolved.glass_drops {
+            pack::GlassDropsMode::Fullscreen => 0.,
+            pack::GlassDropsMode::Mask => 1.,
+            pack::GlassDropsMode::Off => 2.,
+        };
+        frame[WEATHER_SIZE + 5] = resolved.fog as u8 as f32;
+        frame[WEATHER_SIZE + 6] = resolved.cloud_shadows as u8 as f32;
+        frame[WEATHER_SIZE + 7] = 0.;
 
         // Legacy fully blended frames have no inactive color image to skip.
         let full_mix =
@@ -2947,7 +3003,8 @@ impl Renderer {
                 if let Some(cache) = &mut gpu.bg_cache {
                     gpu.ctx.PSSetShaderResources(25, Some(&[None]));
                     gpu.ctx.PSSetShaderResources(0, Some(&bind_views[..22]));
-                    gpu.ctx.PSSetShaderResources(27, Some(&bind_views[22..]));
+                    gpu.ctx.PSSetShaderResources(27, Some(&bind_views[22..26]));
+                    gpu.ctx.PSSetShaderResources(35, Some(&bind_views[26..]));
                     gpu.ctx
                         .UpdateSubresource(&gpu.constants, 0, None, frame.as_ptr().cast(), 0, 0);
                     gpu.ctx
@@ -2973,7 +3030,7 @@ impl Renderer {
         };
 
         let gpu = self.pipeline.as_mut().ok_or_else(asleep)?;
-        let needs_noise = frame[28] > 0.01 || frame[29] > 0.025;
+        let needs_noise = frame[28] > 0.01 || (resolved.fog && frame[29] > 0.025);
         if needs_noise && self.weather_scale < 100 {
             let size = [w_u32, h_u32].map(|v| (v * self.weather_scale / 100).max(1));
             if gpu
@@ -3067,7 +3124,8 @@ impl Renderer {
                 .PSSetShaderResources(34, Some(&[Some(noise.srv.clone())]));
         }
         gpu.ctx.PSSetShaderResources(0, Some(&bind_views[..22]));
-        gpu.ctx.PSSetShaderResources(27, Some(&bind_views[22..]));
+        gpu.ctx.PSSetShaderResources(27, Some(&bind_views[22..26]));
+        gpu.ctx.PSSetShaderResources(35, Some(&bind_views[26..]));
         if let Some(pass) = &gpu.weather_pass {
             pass.draw(&gpu.ctx);
         }
@@ -3214,7 +3272,7 @@ impl Drop for Pipeline {
         unsafe {
             self.ctx.OMSetRenderTargets(None, None);
             self.ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 34]));
+                .PSSetShaderResources(0, Some(&[const { None }; 37]));
         }
     }
 }
@@ -4021,7 +4079,7 @@ fn rendered_formal_depth_particles() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 34]));
+                .PSSetShaderResources(0, Some(&[const { None }; 37]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -4035,7 +4093,7 @@ fn rendered_formal_depth_particles() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 34]));
+                .PSSetShaderResources(0, Some(&[const { None }; 37]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(&legacy_format4, |_, _, _, _| {}).unwrap();
@@ -4265,7 +4323,7 @@ fn rendered_real_snow_anchor_presets() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 34]));
+                .PSSetShaderResources(0, Some(&[const { None }; 37]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r
@@ -4280,7 +4338,7 @@ fn rendered_real_snow_anchor_presets() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 34]));
+                .PSSetShaderResources(0, Some(&[const { None }; 37]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -4314,7 +4372,7 @@ fn rendered_real_snow_anchor_presets() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 34]));
+                .PSSetShaderResources(0, Some(&[const { None }; 37]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(&package, |_, _, _, _| {}).unwrap();
@@ -4593,7 +4651,7 @@ fn rendered_ambient_sky_and_ripple() {
                 .as_mut()
                 .unwrap()
                 .ctx
-                .PSSetShaderResources(0, Some(&[const { None }; 34]));
+                .PSSetShaderResources(0, Some(&[const { None }; 37]));
             r.layers = Layers::default();
             r.reset_weather_for_scene();
             r.layers = r.prepare_layers(pack::BUILTIN, |_, _, _, _| {}).unwrap();
@@ -5576,6 +5634,7 @@ fn runtime_freeze_reclaim_probe() {
                 },
                 gpu: r,
                 thumbs: std::rc::Rc::default(),
+                wallpaper: Default::default(),
                 layers_changed: false,
                 frames: 90,
                 t: 1.5,
@@ -7019,6 +7078,159 @@ fn native_wallpaper_at_every_weather_scale() {
             }
             assert!(snow != background);
         }
+        drop(r);
+        DestroyWindow(hwnd);
+    }
+}
+
+#[test]
+fn v7_plan_includes_weather_and_glass_masks() {
+    let p = [0f32; 32];
+    let avail = (1 << 0) | (1 << pack::SKY) | (1 << pack::WEATHER) | (1 << pack::GLASS);
+    let plan = resolve_plan(&p, false, false, false, true, false, avail, 0, false, 0.);
+    assert_eq!(
+        plan.masks,
+        (1 << pack::SKY) | (1 << pack::WEATHER) | (1 << pack::GLASS)
+    );
+}
+
+#[test]
+#[ignore = "real D3D11 pixel verification of weather/glass occlusion masks and effects overrides"]
+fn v7_actual_weather_and_glass_mask_occlusion() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let (mw, mh) = (64u32, 64u32);
+    let encode = |rgba: &[u8]| -> Vec<u8> {
+        let mut out = Vec::new();
+        image_webp::WebPEncoder::new(&mut out)
+            .encode(rgba, mw, mh, image_webp::ColorType::Rgba8)
+            .unwrap();
+        out
+    };
+    let clear = encode(&[24u8, 48, 84, 255].repeat((mw * mh) as usize));
+    let mut weather_rgba = vec![0u8; (mw * mh * 4) as usize];
+    let mut glass_rgba = vec![0u8; (mw * mh * 4) as usize];
+    for y in 0..mh as usize {
+        for x in 0..mw as usize {
+            let o = (y * mw as usize + x) * 4;
+            let wv = if x >= mw as usize / 2 { 255 } else { 0 };
+            weather_rgba[o..o + 4].copy_from_slice(&[wv, wv, wv, 255]);
+            let gv = if x >= mw as usize / 2 && y >= mh as usize / 2 {
+                255
+            } else {
+                0
+            };
+            glass_rgba[o..o + 4].copy_from_slice(&[gv, gv, gv, 255]);
+        }
+    }
+    let effects = pack::SceneEffects {
+        glass_drops: pack::GlassDropsMode::Mask,
+        lightning: false,
+        ..Default::default()
+    };
+    let bytes: Arc<[u8]> = pack::build_custom_scene_with_effects(
+        "qa-weather-glass-mask",
+        "遮蔽校验",
+        1,
+        &[
+            (0, clear),
+            (pack::WEATHER, encode(&weather_rgba)),
+            (pack::GLASS, encode(&glass_rgba)),
+        ],
+        None,
+        Some(effects),
+    )
+    .unwrap()
+    .into();
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            crate::w("Static").as_ptr(),
+            crate::w("").as_ptr(),
+            WS_POPUP,
+            -4000,
+            -4000,
+            320,
+            180,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        );
+        let mut r = Renderer::new(hwnd, 320, 180).unwrap();
+        r.set_custom_options(true, false);
+        r.layers = r
+            .prepare_layers_masked(
+                &bytes,
+                pack::BackingData::Owned(bytes.clone()),
+                false,
+                (1 << 0) | (1 << pack::WEATHER) | (1 << pack::GLASS),
+                0,
+                |_, _, _, _| {},
+            )
+            .unwrap();
+        // Pure overcast baseline (same diffuse overcast tint, zero rain/fog/drops).
+        let mut base_p = [0f32; 32];
+        base_p[0] = 1.;
+        base_p[3] = 1.;
+        base_p[4] = 1.;
+        base_p[12] = 3.; // overcast
+        base_p[22] = -1.;
+        r.ensure_resident_sync(&base_p);
+        r.draw(base_p, false).unwrap();
+        let baseline = r.capture_rgba8().unwrap();
+
+        // Heavy rain + dense fog + thunderstorm (lightning disabled by scene effects).
+        let mut storm_p = base_p;
+        storm_p[1] = 1.;
+        storm_p[2] = 10.0;
+        storm_p[12] = 8.;
+        storm_p[13] = 3.;
+        storm_p[14] = 1.;
+        storm_p[15] = 1.;
+        storm_p[28] = 1.;
+        storm_p[29] = 0.85;
+        r.ensure_resident_sync(&storm_p);
+        for step in 0..4 {
+            storm_p[2] = 10.0 + step as f32 / 30.;
+            r.draw(storm_p, false).unwrap();
+        }
+        assert!(r.has_glass_drops());
+        assert_eq!(r.last_flash, 0., "scene disabled lightning");
+        let storm = r.capture_rgba8().unwrap();
+        let (mut indoor_diff, mut outdoor_diff) = (0usize, 0usize);
+        for y in 16..164 {
+            for x in 16..140 {
+                let i = (y * 320 + x) * 4;
+                if storm[i..i + 3] != baseline[i..i + 3] {
+                    indoor_diff += 1;
+                }
+            }
+            for x in 180..304 {
+                let i = (y * 320 + x) * 4;
+                if storm[i..i + 3] != baseline[i..i + 3] {
+                    outdoor_diff += 1;
+                }
+            }
+        }
+        assert_eq!(
+            indoor_diff, 0,
+            "sheltered indoor half must have zero rain/fog/glass pixels"
+        );
+        assert!(
+            outdoor_diff > 500,
+            "outdoor half must show rain/fog/glass effects: {outdoor_diff}"
+        );
+        println!(
+            "V7_WEATHER_GLASS_MASK_PASS indoor_diff={indoor_diff} outdoor_diff={outdoor_diff}"
+        );
+
+        // User override to Off suppresses glass drops and atlas demand immediately
+        r.set_glass_drops_override(crate::model::GlassDropsOverride::Off);
+        storm_p[2] += 1. / 30.;
+        r.draw(storm_p, false).unwrap();
+        assert!(!r.has_glass_drops());
+        assert!(!r.wants_atlas(&storm_p));
+
         drop(r);
         DestroyWindow(hwnd);
     }

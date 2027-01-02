@@ -1,6 +1,6 @@
 # 场景制作与包格式
 
-播放器从本地或[官方场景](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/scenes)载入 `.atmos`。可参考[深度与粒子](depth-particles.md)、[地点与冻河](scene-weather-location-ice.md)和[统一弹性场景包与离散切季规范（Format 7）](scene-format-v7.md)制作独立场景。官方成品与场景源工程分开管理。
+播放器从本地或[官方场景](https://github.com/VirgoooooX/Atmosphere-Desktop/releases/tag/scenes)载入 `.atmos`。可参考[深度与粒子](depth-particles.md)、[地点与冻河](scene-weather-location-ice.md)、[统一弹性场景包与离散切季规范（Format 7）](scene-format-v7.md)和[场景自定义声明与空间遮蔽遮罩规范](scene-effects-contract.md)制作独立场景。官方成品与场景源工程分开管理。
 
 ## 1. 规则等级
 

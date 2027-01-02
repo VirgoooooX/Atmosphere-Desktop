@@ -1225,7 +1225,8 @@ impl AmbientParticles {
 
 #[derive(Default)]
 pub struct Weather {
-    key: Option<(usize, usize, usize, bool, bool)>,
+    key: Option<(usize, usize, usize, bool, bool, bool, bool)>,
+    pub effects: crate::pack::SceneEffects,
     rng: Random,
     extra_rng: Random,
     base_counts: [usize; 3],
@@ -1296,6 +1297,9 @@ impl Weather {
         self.seed_override = seed;
     }
     pub fn glass_opacity(&self) -> f32 {
+        if self.effects.glass_drops == crate::pack::GlassDropsMode::Off {
+            return 0.;
+        }
         crate::model::layer_ease(self.previous - self.glass_start, 0.48)
     }
 
@@ -1578,7 +1582,16 @@ impl Weather {
         );
         let rain = (5..=8).contains(&k);
         let lvl = if rain { l } else { 0 };
-        let key = (k, l, p[31] as usize, p[30] > 0., !rain && residue > 0.06);
+        let glass_on = self.effects.glass_drops != crate::pack::GlassDropsMode::Off;
+        let botanical = match p[31] as usize {
+            4 if !self.effects.petals => 0,
+            1..=3 if !self.effects.leaves => 0,
+            b => b,
+        };
+        let flies_on = p[30] > 0. && self.effects.fireflies;
+        let lingering = glass_on && !rain && residue > 0.06;
+        let dust_on = self.effects.dust;
+        let key = (k, l, botanical, flies_on, lingering, dust_on, glass_on);
         let init = self.key != Some(key) || t < self.previous;
         if init {
             let mut previous_sprites = Vec::new();
@@ -1606,13 +1619,19 @@ impl Weather {
             }
             // Keep stationary beads in place as rain becomes residual condensation.
             let drying = key.4 && self.key.is_some_and(|(kind, ..)| (5..=8).contains(&kind));
-            let keep_glass = self.key.is_some_and(|(kind, level, _, _, lingering)| {
-                if rain {
-                    (5..=8).contains(&kind) && level == lvl
-                } else {
-                    (lingering && key.4) || drying
-                }
-            });
+            let keep_glass = glass_on
+                && self
+                    .key
+                    .is_some_and(|(kind, level, _, _, lingering, _, prev_glass)| {
+                        if !prev_glass {
+                            return false;
+                        }
+                        if rain {
+                            (5..=8).contains(&kind) && level == lvl
+                        } else {
+                            (lingering && key.4) || drying
+                        }
+                    });
             let mut drops = if keep_glass {
                 std::mem::take(&mut self.drops)
             } else {
@@ -1638,6 +1657,7 @@ impl Weather {
                 extra_rng: Random(0x4593d27a),
                 drops,
                 children,
+                effects: self.effects,
                 icons: std::mem::take(&mut self.icons).reset_flights(),
                 taskbar: self.taskbar.take().map(|mut bar| {
                     bar.reset_flights();
@@ -1688,7 +1708,7 @@ impl Weather {
         let out = &mut self.batch;
         out.clear();
         self.ambient_slots.clear();
-        if init && self.drops.is_empty() && (rain || residue > 0.06) {
+        if init && glass_on && self.drops.is_empty() && (rain || residue > 0.06) {
             for (g, count) in [
                 [residual_count(residue), 580, 380, 440][lvl],
                 [0, 0, 18, 54][lvl],
@@ -1825,7 +1845,7 @@ impl Weather {
         out[..trails + beads].rotate_left(trails);
         let glass_count = out.len();
         let mut r = || rng.next();
-        if k == 8 {
+        if k == 8 && self.effects.lightning {
             if t > self.next_flash {
                 self.flash = 0.2 + r() * 0.12;
                 self.flash_center = [0.12 + 0.76 * r(), 0.025 + 0.25 * r()];
@@ -1841,6 +1861,9 @@ impl Weather {
                 self.echo = 0.;
             }
             self.flash *= 0.81f32.powf(step);
+        } else if !self.effects.lightning {
+            self.flash = 0.;
+            self.echo = 0.;
         }
 
         if init {
@@ -1950,7 +1973,7 @@ impl Weather {
                     ]);
                 }
             }
-            if k <= 2 {
+            if k <= 2 && dust_on {
                 for _ in 0..(22. * density) as usize {
                     let d = r();
                     self.lights.push([
@@ -3868,4 +3891,60 @@ fn alpine_clear_natural_landing_180s() {
             assert!(vis > 0 && hidden > 0);
         }
     }
+}
+
+#[test]
+fn scene_effects_toggle_particles_and_glass_cleanly() {
+    let mut p = [0f32; 32];
+    p[2] = 10.0;
+    p[12] = 8.0; // Thunderstorm
+    p[13] = 3.0; // Heavy
+    p[14] = 1.0;
+    p[15] = 1.0; // Residue
+    let mut w = Weather::default();
+    w.effects.glass_drops = crate::pack::GlassDropsMode::Off;
+    w.effects.lightning = false;
+    let out = w.update(&p, [1920., 1080.]);
+    assert_eq!(w.glass_opacity(), 0.);
+    assert!(
+        !w.batch.iter().any(|s| s[5] >= 0.),
+        "glass drops should be disabled"
+    );
+    assert!(
+        w.batch.iter().any(|s| s[5] == -1.),
+        "rain streaks should still render"
+    );
+    assert_eq!(out[0], 0., "lightning flash should be suppressed");
+
+    // Spring petals disabled
+    let mut p_spring = [0f32; 32];
+    p_spring[2] = 1.0;
+    p_spring[12] = 0.0;
+    p_spring[14] = 0.6;
+    p_spring[31] = 4.0;
+    let mut w2 = Weather::default();
+    w2.effects.petals = false;
+    w2.effects.dust = false;
+    w2.update(&p_spring, [1920., 1080.]);
+    assert!(!w2.batch.iter().any(|s| s[5] == -9.), "petals disabled");
+    assert!(!w2.batch.iter().any(|s| s[5] == -8.), "dust disabled");
+
+    // Autumn leaves disabled
+    let mut p_autumn = p_spring;
+    p_autumn[31] = 2.0;
+    let mut w3 = Weather::default();
+    w3.effects.leaves = false;
+    w3.update(&p_autumn, [1920., 1080.]);
+    assert!(!w3.batch.iter().any(|s| s[5] == -10.), "leaves disabled");
+
+    // Summer night fireflies disabled
+    let mut p_night = [0f32; 32];
+    p_night[2] = 1.0;
+    p_night[8] = 1.0;
+    p_night[12] = 0.0;
+    p_night[30] = 1.0;
+    let mut w4 = Weather::default();
+    w4.effects.fireflies = false;
+    w4.update(&p_night, [1920., 1080.]);
+    assert!(!w4.batch.iter().any(|s| s[5] == -7.), "fireflies disabled");
 }

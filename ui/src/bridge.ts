@@ -40,14 +40,15 @@ export function subscribeState(onState: (state: UiState) => void): () => void {
   return () => webview.removeEventListener('message', handler);
 }
 
-export function coverUrl(id: string, rev: number): string {
+export function coverUrl(id: string, rev: number, systemVersion?: number): string {
   if (!isWebViewHost()) return '';
-  const key = id === '' ? 'mountain' : id;
+  if (id === '@system') return systemVersion ? 'https://atmosphere.app/cover/system/' + systemVersion : '';
+  const key = id;
   return `https://atmosphere.app/cover/${encodeURIComponent(key)}.webp?r=${rev}`;
 }
 
 export const DEV_MOCK_STATE: UiState = {
-  version: '0.8.6',
+  version: '0.3.0',
   scenesDir: 'C:\\Program Files\\Atmosphere\\scenes',
   windowMaximized: false,
   activeMonitorIndex: 0,
@@ -73,6 +74,7 @@ export const DEV_MOCK_STATE: UiState = {
     frozen_water: false,
     custom_tint: true,
     custom_sky: false,
+    glass_drops: 'auto',
     modified: false,
   },
   livePackage: 'forbidden-city-corner-tower',
@@ -81,17 +83,18 @@ export const DEV_MOCK_STATE: UiState = {
   loading: false,
   applying: false,
   library: [
+    { id: '@system', name: '跟随系统壁纸', description: '自动跟随 Windows 换图', version: 0, latestVersion: 0, updateAvailable: false, customImage: false, size: 0, removable: false, installed: true, builtin: false, official: false, downloadDone: null, downloadTotal: null },
     {
-      id: 'forbidden-city-corner-tower',
-      name: '故宫角楼',
-      description: '紫禁城角楼与护城河',
+      id: 'mountain',
+      name: '山谷林海',
+      description: '云海群山与松林',
       version: 5,
       latestVersion: 5,
       updateAvailable: false,
       customImage: false,
-      size: 45408227,
-      removable: true,
-      installed: true,
+      size: 27788939,
+      removable: false,
+      installed: false,
       builtin: false,
       official: true,
       downloadDone: null,
@@ -114,22 +117,6 @@ export const DEV_MOCK_STATE: UiState = {
       downloadTotal: null,
     },
     {
-      id: 'mountain',
-      name: '山谷林海',
-      description: '云海群山与松林',
-      version: 5,
-      latestVersion: 5,
-      updateAvailable: false,
-      customImage: false,
-      size: 0,
-      removable: false,
-      installed: true,
-      builtin: true,
-      official: false,
-      downloadDone: null,
-      downloadTotal: null,
-    },
-    {
       id: 'alpine-meadow',
       name: '雪山草甸',
       description: '雪山湖泊与草甸',
@@ -140,6 +127,22 @@ export const DEV_MOCK_STATE: UiState = {
       size: 48553811,
       removable: false,
       installed: false,
+      builtin: false,
+      official: true,
+      downloadDone: null,
+      downloadTotal: null,
+    },
+    {
+      id: 'forbidden-city-corner-tower',
+      name: '故宫角楼',
+      description: '紫禁城角楼与护城河',
+      version: 5,
+      latestVersion: 5,
+      updateAvailable: false,
+      customImage: false,
+      size: 45408227,
+      removable: true,
+      installed: true,
       builtin: false,
       official: true,
       downloadDone: null,

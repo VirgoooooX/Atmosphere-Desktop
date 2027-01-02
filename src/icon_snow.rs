@@ -1331,6 +1331,7 @@ mod tests {
                 mon,
                 gpu: gpu::Renderer::new(h, r.right as u32, r.bottom as u32).unwrap(),
                 thumbs: Rc::default(),
+                wallpaper: Default::default(),
                 layers_changed: false,
                 frames: 0,
                 t: 0.,
