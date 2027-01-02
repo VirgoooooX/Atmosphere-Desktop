@@ -368,6 +368,12 @@ impl WebViewHost {
                                 filter,
                                 COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
                             );
+                            // Folder mappings take precedence over WebResourceRequested.
+                            // Keep in-memory previews on an unmapped, local-only origin.
+                            let _ = webview.AddWebResourceRequestedFilter(
+                                w!("https://preview.atmosphere.invalid/cover/*"),
+                                COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+                            );
                             let mut res_token = 0i64;
                             let env_cb = env_for_req.clone();
                             let _ = webview.add_WebResourceRequested(
@@ -539,12 +545,15 @@ impl Drop for WebViewHost {
 
 fn serve_virtual_uri(uri: &str) -> (i32, &'static str, &'static str, Vec<u8>) {
     let prefix = format!("https://{VIRTUAL_HOST}");
-    let path = uri
-        .strip_prefix(&prefix)
-        .unwrap_or("/")
-        .split('?')
-        .next()
-        .unwrap_or("/");
+    let memory = uri.strip_prefix("https://preview.atmosphere.invalid");
+    let Some(path) = memory.or_else(|| uri.strip_prefix(&prefix)) else {
+        return (404, "Not Found", "Content-Type: text/plain", Vec::new());
+    };
+    let path = path.split('?').next().unwrap_or("/");
+    if memory.is_some() && !path.starts_with("/cover/system/") && !path.starts_with("/cover/draft/")
+    {
+        return (404, "Not Found", "Content-Type: text/plain", Vec::new());
+    }
     if path == "/" || path == "/index.html" {
         return (
             200,

@@ -42,7 +42,7 @@ export function subscribeState(onState: (state: UiState) => void): () => void {
 
 export function coverUrl(id: string, rev: number, systemVersion?: number): string {
   if (!isWebViewHost()) return '';
-  if (id === '@system') return systemVersion ? 'https://atmosphere.app/cover/system/' + systemVersion : '';
+  if (id === '@system') return systemVersion ? 'https://preview.atmosphere.invalid/cover/system/' + systemVersion : '';
   const key = id;
   return `https://atmosphere.app/cover/${encodeURIComponent(key)}.webp?r=${rev}`;
 }

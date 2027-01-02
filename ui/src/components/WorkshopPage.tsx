@@ -368,7 +368,7 @@ export const WorkshopPage: React.FC<WorkshopPageProps> = ({
   const has = (slot: number) => w.slots.includes(slot);
   const hasSeasonSlots = [1, 2, 3].some(has);
   const thumb = (slot: number) =>
-    `https://atmosphere.app/cover/draft/${w.revision}/${slot}.webp?r=${state.coverRev}`;
+    `https://preview.atmosphere.invalid/cover/draft/${w.revision}/${slot}.webp?r=${state.coverRev}`;
   const busy = state.loading || state.applying;
   const validName =
     !!name.trim() &&

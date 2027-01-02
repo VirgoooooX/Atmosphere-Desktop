@@ -4562,6 +4562,19 @@ mod tests {
                 &host,
                 r#"document.body.innerText.includes('保持当前底图') && document.body.innerText.includes('地面积雪最多到中雪') && !document.body.innerText.includes('天空与云层特效') && document.querySelectorAll('tbody tr').length===5"#,
             );
+            // Test the actual WebView2 routing, including the virtual folder mapping.
+            let cover =
+                wallpaper::test_cover(crate::catalog::embedded_preview("mountain").unwrap());
+            state.workshop = None;
+            state.onboarding = true;
+            state.has_candidate = false;
+            state.screens[0].system_version = cover.version;
+            host.post_state(serde_json::to_string(&state).unwrap());
+            wait_js(
+                &host,
+                r#"document.querySelector('.welcome .preview-fallback-img')?.naturalWidth > 0"#,
+            );
+            drop(cover);
             host.close();
             DestroyWindow(hwnd);
             CoUninitialize();

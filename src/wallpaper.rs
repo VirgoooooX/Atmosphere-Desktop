@@ -31,6 +31,14 @@ pub fn cover(rev: u64) -> Option<Vec<u8>> {
         .map(|x| x.1.clone())
 }
 
+#[cfg(test)]
+pub fn test_cover(bytes: &[u8]) -> State {
+    let mut state = State::default();
+    state.version = VERSION.fetch_add(1, Ordering::Relaxed);
+    COVERS.lock().unwrap().push((state.version, bytes.to_vec()));
+    state
+}
+
 #[derive(Clone, PartialEq)]
 struct Stamp {
     file: Option<(PathBuf, u64, SystemTime)>,
